@@ -136,7 +136,7 @@ Two subtle concurrency hazards were discovered under ThreadSanitizer chaos testi
 
 ### 4.2 Lock-Free Parallel Overflow Page Reads
 
-Values exceeding ~1/4 page size are stored in `CBTREE_PAGE_OVERFLOW` chains (up to 1 GiB). Rather than holding `cache_mu` across `pread()` and CRC32, `bt_pager_read_overflow_page()` locks `cache_mu` for ~10 ns solely to query `wal_index_get()`, releases the lock, and executes `pread()` + PCLMULQDQ CRC32 into a 64B-aligned 4KB stack buffer completely in parallel across all reader threads. If a concurrent checkpoint truncates the WAL mid-read, a checksum/short-read mismatch cleanly retries under `cache_mu`.
+Values exceeding ~1/2 page size (`cbtree_max_leaf_record_size`) are stored in `CBTREE_PAGE_OVERFLOW` chains (up to 1 GiB). Rather than holding `cache_mu` across `pread()` and CRC32, `bt_pager_read_overflow_page()` locks `cache_mu` for ~10 ns solely to query `wal_index_get()`, releases the lock, and executes `pread()` + PCLMULQDQ CRC32 into a 64B-aligned 4KB stack buffer completely in parallel across all reader threads. To prevent ABA page-ID reuse under concurrent overwrites, freed page IDs are quarantined across 3 EBR epochs; if a concurrent writer frees an overflow chain mid-read (`CBTREE_PAGE_FREE` with valid CRC32), the reader transparently retries from the fresh root.
 
 ---
 
@@ -192,20 +192,21 @@ Coalescing `SET`s across all ready connections in the same `epoll_wait` tick amo
 
 ### 7.1 Machine-Checked Proofs in Lean 4 (`proofs/CbtreeProofs.lean`)
 
-Seven core safety theorems are formally verified in Lean 4.33.1 with **0 `sorry`**:
+Eight abstract-model safety theorems are formally verified in Lean 4.33.1 with **0 `sorry`** (modeling core algebraic invariants rather than C11 memory-model details or dual-mode WAL interleaving):
 
-| Theorem | Verified Invariant |
+| Theorem | Verified Abstract Invariant |
 |---|---|
 | `wal_recover_torn_tail_invariance` | Arbitrary WAL tail truncation/corruption preserves deterministic recovery of all committed prefix transactions |
-| `checkpoint_crash_before_wal_reset_safe` | Crash after DB write but before WAL reset recovers consistently |
-| `mid_checkpoint_torn_meta_recoverable` | Torn DB/Meta page mid-checkpoint is fully recoverable via Doublewrite |
+| `checkpoint_crash_before_wal_reset_safe` | Crash after DB meta update but before WAL reset selects the DB meta cleanly |
+| `mid_checkpoint_torn_meta_recoverable` | Torn DB meta page mid-checkpoint recovers via the WAL overlay when WAL meta is intact |
 | `active_wal_always_recovered` | Valid active WAL transactions are never skipped on restart |
 | `leaf_split_always_exists` | Every overflowing leaf admits a valid split point honoring fill invariants |
-| `prefix_stripping_preserves_order` | Per-node prefix stripping strictly preserves lexicographical byte order |
-| `ebr_reclaim_no_use_after_free` & `swizzle_retire_preserves_safety` | 3-Epoch EBR guarantees zero UAF and retiring nodes preserve swizzle safety |
+| `prefix_stripping_preserves_order` | Per-node prefix stripping preserves lexicographical byte order for keys sharing the node prefix |
+| `ebr_reclaim_no_use_after_free` | 3-epoch arithmetic condition guarantees a bucket two epochs behind active readers is disjoint from active epochs |
+| `swizzle_retire_preserves_safety` | Clearing parent swizzle links on node retirement preserves global swizzle safety |
 
 ### 7.2 Dynamic Sanitizer & Chaos Verification
-- **25 unit/crash/concurrency tests:** 25/25 PASS under ASan+UBSan and ThreadSanitizer (0 leaks, 0 UB, 0 data races).
+- **33 unit/crash/concurrency tests:** 33/33 PASS under ASan+UBSan and ThreadSanitizer (0 leaks, 0 UB, 0 data races), including regression tests for mixed WALL/WALF recovery, small-cache batch No-Steal, concurrent 40KB overflow ABA reads, nested EBR callbacks, and 300-thread TLS slot recycling.
 - **5 chaos fault-injection suites (ASan+UBSan & TSan):** (1) 16-round real `SIGKILL` storm (0 lost ACKed writes); (2) 30-round WAL torn-write & bit-flip storm (100% recovery); (3) Doublewrite mid-checkpoint torn-DB & torn-DW recovery; (4) 13-thread concurrent storm under a tiny 24-page cache (>339K ops, 0 corruption); (5) 5,000-step differential fuzzing against an in-memory oracle (inline + overflow + rollback + restart).
 
 ---

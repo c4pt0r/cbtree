@@ -81,7 +81,7 @@ inductive RecoverySource where
   | corruptUnrecoverable
   deriving Repr, DecidableEq
 
-/-- Exact decision rule implemented in `pager.c:pager_init_or_recover`. -/
+/-- Exact decision rule implemented in `cbtree.c:pager_init_or_recover`. -/
 def chooseRecoverySource (s : RecoveryState) : RecoverySource :=
   if s.walValid then
     if s.dbMetaValid && decide (s.walSalt ≤ s.dbCheckpointEp) then
@@ -226,7 +226,7 @@ theorem prefix_stripping_preserves_order (p a b : List UInt8) :
 
 /-! ## 5. 3-Epoch Memory Reclamation (EBR) Zero-UAF Safety -/
 
-/-- Models an EBR reclamation step from `ebr.c:bt_ebr_try_reclaim`:
+/-- Models an EBR reclamation step from `cbtree.c:bt_ebr_try_reclaim`:
     - `g` is the current `global_epoch` (≥ 1).
     - Every active reader holds an epoch `r ≥ g` (checked before advancing).
     - An object retired in epoch `e_ret` can only be observed by readers whose
