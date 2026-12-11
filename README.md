@@ -62,11 +62,12 @@ Comparison against [`XiangpengHao/bbtree`](https://github.com/XiangpengHao/bbtre
 
 ## Key Features
 
-- **Single-File Amalgamated C11 Library:** Drop `cbtree.h` and `cbtree.c` into any C/C++ project, or link `libcbtree.a` / `libcbtree.so` (27 exported `cbtree_*` symbols, zero third-party dependencies).
+- **Single-File Amalgamated C11 Library:** Drop `cbtree.h` and `cbtree.c` into any C/C++ project, or link `libcbtree.a` / `libcbtree.so` (51 exported `cbtree_*` symbols, zero third-party dependencies).
+- **Rich Ergonomic KV API:** Pull-based bidirectional iterators (`CbtreeIter`: `Seek`/`Next`/`Prev`), mixed atomic `CbtreeWriteBatch` (`PUT` + `DELETE` in one compact Logical WAL frame), cross-process `flock()` safety + `read_only` mode, `cbtree_exists()`, `cbtree_sync()`, `cbtree_try_begin()`, online `cbtree_backup()`, and online `cbtree_compact()`.
 - **Cache-Conscious & SIMD-Accelerated:** 128B (2-cacheline) `BtNode`, 4B per-node prefix-stripped `key_prefixes[]` (16 keys/cacheline), 8B `BtLeafSlot` over interleaved `[key][val]` 64B-aligned slabs, AVX2 8-way scan (`n <= 64`), and branchless `cmov` binary search (`n > 64`).
 - **Lock-Free Multi-Core Reads:** Atomic pointer swizzling (internal children + leaf `swizzled_next`), high-water 3-Epoch Memory Reclamation (`BtEbr`), and lock-free parallel overflow page reads (up to 1 GiB values).
 - **Zero-Data-Loss NVMe Persistence:** Physical (`WALF`) + compact 59B/entry Logical (`WALL`) WAL, Doublewrite (`<db>.dw`) torn-page guard, `fallocate` extent preallocation, adaptive Group Commit, `pwritev2(RWF_DSYNC)`, PCLMULQDQ CRC32, and native Linux `io_uring` (QD=64) checkpointing.
-- **Verified Correctness:** 25 unit/crash/concurrency tests (ASan+UBSan & TSan), 5 chaos fault-injection suites (real `SIGKILL` storm, WAL bit-flip/truncation, Doublewrite crash, 13-thread eviction storm, 5,000-step differential fuzz), and 7 Lean 4 machine-checked theorems (0 `sorry`).
+- **Verified Correctness:** 29 unit/crash/concurrency tests (ASan+UBSan & TSan), 5 chaos fault-injection suites (real `SIGKILL` storm, WAL bit-flip/truncation, Doublewrite crash, 13-thread eviction storm, 5,000-step differential fuzz), and 7 Lean 4 machine-checked theorems (0 `sorry`).
 
 ---
 
@@ -75,8 +76,8 @@ Comparison against [`XiangpengHao/bbtree`](https://github.com/XiangpengHao/bbtre
 ```bash
 make             # builds libcbtree.a and libcbtree.so
 make server      # builds cbtree-redis (RESP2 server example)
-make test        # 25 unit/crash/concurrency tests under ASan + UBSan
-make test-tsan   # 25 tests under ThreadSanitizer (0 data races)
+make test        # 29 unit/crash/concurrency tests under ASan + UBSan
+make test-tsan   # 29 tests under ThreadSanitizer (0 data races)
 make chaos       # 5 chaos fault-injection suites under ASan + UBSan
 make chaos-tsan  # 5 chaos suites under ThreadSanitizer (0 data races)
 make bench       # builds and runs bench_cbtree
@@ -136,10 +137,9 @@ redis-benchmark -p 6379 -c 32 -n 50000 -P 32 -t set,get -q
 ## API Limitations (User Perspective)
 
 - **Key / Value Sizes & Ordering:** Keys must be non-empty and `<= 512` bytes (at default 4 KiB pages), ordered strictly by unsigned bytewise `memcmp` (no custom comparators). Values can be empty and up to `1 GiB` (stored in overflow chains when exceeding ~half a page).
-- **Scans & Isolation:** Forward callback-based inclusive range/prefix scans only (no pull-based `Seek`/`Next`/`Prev` iterators or reverse scans). Point reads are linearizable; multi-page scans provide Read-Committed semantics rather than frozen MVCC snapshots.
-- **`cbtree_get_into()` Truncation:** Copies up to `buf_cap` bytes and always writes the true length to `*out_len` while returning `CBTREE_OK`; callers must check `*out_len > buf_cap` if values may exceed `buf_cap`.
-- **Transactions & Concurrency:** Single-writer model with at most one active explicit `CbtreeTx` at a time (concurrent auto-commit writes return `CBTREE_ERR_TX_ACTIVE`). `cbtree_put_batch()` supports `PUT`-only logical batches; mixed `PUT`/`DELETE` batches use explicit transactions.
-- **Process & Feature Scope:** Single-process multi-threaded only (up to 256 concurrent EBR thread slots; no multi-process file locking). Pure byte KV store (no native TTL, secondary indexes, or atomic `INCR`/`CAS`). Page size is fixed at DB creation, and full hardware acceleration targets Linux x86-64.
+- **Isolation:** Point reads (`cbtree_get` / `cbtree_get_into` / `cbtree_exists`) are linearizable; multi-page scans (`cbtree_scan` / `CbtreeIter`) provide Read-Committed semantics rather than frozen MVCC snapshots.
+- **Concurrency & Process Model:** Single-writer serialization on `write_mu` (one active explicit `CbtreeTx` at a time; use `cbtree_try_begin()` for non-blocking acquire). Cross-process safety is enforced via `flock()` (`CBTREE_ERR_LOCKED` on conflict; concurrent multi-process sharing is supported in `read_only` mode). Up to 256 concurrent threads per process.
+- **Feature & Platform Scope:** Pure byte KV store (no native TTL, secondary indexes, or atomic `INCR`/`CAS`). Page size is fixed at DB creation, and full hardware acceleration targets Linux x86-64.
 
 See [`docs/design.md`](docs/design.md#8-user-facing-api-limitations--practical-constraints) for full details.
 

@@ -1670,6 +1670,290 @@ static void test_logical_wal_batch_crash_recovery(void) {
     tests_run++;
 }
 
+static void test_bidirectional_iterator(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "iter");
+    CbtreeOptions opts = cbtree_options_default();
+    opts.page_size = 512;
+    opts.cache_size = 32;
+    opts.disable_sync = true;
+
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+
+    /* Empty DB iterator */
+    CbtreeIter *it = cbtree_iter_new(db);
+    ASSERT_TRUE(it != NULL);
+    ASSERT_OK(cbtree_iter_seek_first(it));
+    ASSERT_TRUE(!cbtree_iter_valid(it));
+    ASSERT_OK(cbtree_iter_seek_last(it));
+    ASSERT_TRUE(!cbtree_iter_valid(it));
+
+    /* Insert 120 keys + 1 overflow value */
+    for (int i = 0; i < 120; i++) {
+        char k[24], v[32];
+        snprintf(k, sizeof(k), "key-%04d", i * 2);
+        snprintf(v, sizeof(v), "val-%04d", i * 2);
+        ASSERT_OK(cbtree_put(db, k, strlen(k), v, strlen(v)));
+    }
+    uint8_t big[1500];
+    memset(big, 'Z', sizeof(big));
+    ASSERT_OK(cbtree_put(db, "key-0101", 8, big, sizeof(big)));
+
+    /* Full forward walk */
+    int fwd = 0;
+    ASSERT_OK(cbtree_iter_seek_first(it));
+    while (cbtree_iter_valid(it)) {
+        size_t kl = 0, vl = 0;
+        const uint8_t *kp = cbtree_iter_key(it, &kl);
+        const uint8_t *vp = cbtree_iter_val(it, &vl);
+        ASSERT_TRUE(kp != NULL && kl == 8);
+        if (memcmp(kp, "key-0101", 8) == 0) {
+            ASSERT_TRUE(vl == sizeof(big) && memcmp(vp, big, sizeof(big)) == 0);
+        }
+        fwd++;
+        ASSERT_OK(cbtree_iter_next(it));
+    }
+    ASSERT_TRUE(fwd == 121);
+
+    /* Full reverse walk */
+    int rev = 0;
+    ASSERT_OK(cbtree_iter_seek_last(it));
+    while (cbtree_iter_valid(it)) {
+        rev++;
+        ASSERT_OK(cbtree_iter_prev(it));
+    }
+    ASSERT_TRUE(rev == 121);
+
+    /* Seek exact, between keys, and past end */
+    ASSERT_OK(cbtree_iter_seek(it, "key-0051", 8));
+    ASSERT_TRUE(cbtree_iter_valid(it));
+    size_t kl = 0;
+    const uint8_t *kp = cbtree_iter_key(it, &kl);
+    ASSERT_TRUE(kl == 8 && memcmp(kp, "key-0052", 8) == 0);
+    ASSERT_OK(cbtree_iter_prev(it));
+    kp = cbtree_iter_key(it, &kl);
+    ASSERT_TRUE(kl == 8 && memcmp(kp, "key-0050", 8) == 0);
+
+    /* Concurrent modification mid-iteration */
+    ASSERT_OK(cbtree_put(db, "key-0051", 8, "mid", 3));
+    ASSERT_OK(cbtree_iter_next(it));
+    kp = cbtree_iter_key(it, &kl);
+    ASSERT_TRUE(kl == 8 && memcmp(kp, "key-0051", 8) == 0);
+
+    ASSERT_OK(cbtree_iter_seek(it, "zzz", 3));
+    ASSERT_TRUE(!cbtree_iter_valid(it));
+
+    cbtree_iter_free(it);
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
+static void test_write_batch_mixed_and_recovery(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "wbatch");
+    CbtreeOptions opts = cbtree_options_default();
+    opts.page_size = 4096;
+    opts.cache_size = 256;
+    opts.disable_sync = false;
+
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+
+    CbtreeWriteBatch *b = cbtree_batch_new();
+    ASSERT_TRUE(b != NULL);
+    for (int i = 0; i < 100; i++) {
+        char k[24], v[32];
+        snprintf(k, sizeof(k), "wb-%04d", i);
+        snprintf(v, sizeof(v), "v1-%04d", i);
+        ASSERT_OK(cbtree_batch_put(b, k, strlen(k), v, strlen(v)));
+    }
+    /* Delete even keys, then re-insert key 0 and overwrite key 1 in the SAME atomic batch! */
+    for (int i = 0; i < 100; i += 2) {
+        char k[24];
+        snprintf(k, sizeof(k), "wb-%04d", i);
+        ASSERT_OK(cbtree_batch_delete(b, k, strlen(k)));
+    }
+    ASSERT_OK(cbtree_batch_put(b, "wb-0000", 7, "reborn", 6));
+    ASSERT_OK(cbtree_batch_put(b, "wb-0001", 7, "updated", 7));
+    ASSERT_TRUE(cbtree_batch_count(b) == 152);
+    ASSERT_OK(cbtree_batch_commit(db, b));
+    cbtree_batch_clear(b);
+    ASSERT_TRUE(cbtree_batch_count(b) == 0);
+    cbtree_batch_free(b);
+
+    /* Reopen WITHOUT checkpoint to test WALL logical WAL replay of both PUT and DELETE! */
+    ASSERT_OK(cbtree_close(db));
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+
+    char err[256];
+    ASSERT_OK(cbtree_verify(db, err, sizeof(err)));
+
+    char got[64];
+    size_t gl = 0;
+    ASSERT_OK(cbtree_get_into(db, "wb-0000", 7, got, sizeof(got), &gl));
+    ASSERT_TRUE(gl == 6 && memcmp(got, "reborn", 6) == 0);
+    ASSERT_OK(cbtree_get_into(db, "wb-0001", 7, got, sizeof(got), &gl));
+    ASSERT_TRUE(gl == 7 && memcmp(got, "updated", 7) == 0);
+
+    bool ex = true;
+    ASSERT_OK(cbtree_exists(db, "wb-0002", 7, &ex));
+    ASSERT_TRUE(!ex);
+    ASSERT_OK(cbtree_exists(db, "wb-0003", 7, &ex));
+    ASSERT_TRUE(ex);
+
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
+static void test_flock_readonly_and_api_ergonomics(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "ergo");
+    CbtreeOptions opts = cbtree_options_default();
+    opts.disable_sync = true;
+
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    ASSERT_OK(cbtree_put(db, "alpha", 5, "0123456789", 10));
+    ASSERT_OK(cbtree_sync(db));
+
+    /* Second RW open on the same file must fail with CBTREE_ERR_LOCKED */
+    CbtreeDB *db2 = NULL;
+    ASSERT_TRUE(cbtree_open(path, &opts, &db2) == CBTREE_ERR_LOCKED);
+    ASSERT_TRUE(db2 == NULL);
+
+    /* cbtree_get_into truncation returns CBTREE_ERR_BUFFER_TOO_SMALL while setting true length */
+    char small[4];
+    size_t true_len = 0;
+    ASSERT_TRUE(cbtree_get_into(db, "alpha", 5, small, sizeof(small), &true_len) == CBTREE_ERR_BUFFER_TOO_SMALL);
+    ASSERT_TRUE(true_len == 10 && memcmp(small, "0123", 4) == 0);
+
+    /* cbtree_exists */
+    bool ex = false;
+    ASSERT_OK(cbtree_exists(db, "alpha", 5, &ex));
+    ASSERT_TRUE(ex);
+    ASSERT_OK(cbtree_exists(db, "missing", 7, &ex));
+    ASSERT_TRUE(!ex);
+
+    /* cbtree_try_begin returns CBTREE_ERR_TX_ACTIVE when another tx is active */
+    CbtreeTx *tx1 = NULL, *tx2 = NULL;
+    ASSERT_OK(cbtree_try_begin(db, &tx1));
+    ASSERT_TRUE(cbtree_try_begin(db, &tx2) == CBTREE_ERR_TX_ACTIVE);
+    ASSERT_OK(cbtree_tx_put(tx1, "beta", 4, "hello", 5));
+    ASSERT_OK(cbtree_tx_commit(tx1));
+
+    ASSERT_OK(cbtree_close(db));
+
+    /* Read-only mode allows multiple concurrent shared readers and rejects writes */
+    CbtreeOptions ro = cbtree_options_default();
+    ro.read_only = true;
+    CbtreeDB *r1 = NULL, *r2 = NULL;
+    ASSERT_OK(cbtree_open(path, &ro, &r1));
+    ASSERT_OK(cbtree_open(path, &ro, &r2));
+    ASSERT_TRUE(cbtree_open(path, &opts, &db2) == CBTREE_ERR_LOCKED);
+
+    ASSERT_TRUE(cbtree_put(r1, "x", 1, "y", 1) == CBTREE_ERR_READ_ONLY);
+    ASSERT_TRUE(cbtree_delete(r1, "alpha", 5, NULL) == CBTREE_ERR_READ_ONLY);
+    ASSERT_TRUE(cbtree_checkpoint(r1) == CBTREE_ERR_READ_ONLY);
+    ASSERT_TRUE(cbtree_sync(r1) == CBTREE_ERR_READ_ONLY);
+
+    char got[32];
+    size_t gl = 0;
+    ASSERT_OK(cbtree_get_into(r2, "beta", 4, got, sizeof(got), &gl));
+    ASSERT_TRUE(gl == 5 && memcmp(got, "hello", 5) == 0);
+
+    ASSERT_OK(cbtree_close(r2));
+    ASSERT_OK(cbtree_close(r1));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
+static void test_online_backup_and_compact(void) {
+    char path[256], bak_path[264];
+    make_temp_db_path(path, sizeof(path), "comp");
+    snprintf(bak_path, sizeof(bak_path), "%s.bak", path);
+    unlink(bak_path);
+
+    CbtreeOptions opts = cbtree_options_default();
+    opts.page_size = 1024;
+    opts.cache_size = 128;
+    opts.disable_sync = true;
+
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+
+    for (int i = 0; i < 400; i++) {
+        char k[24], v[64];
+        snprintf(k, sizeof(k), "ck-%04d", i);
+        snprintf(v, sizeof(v), "compact-value-payload-%04d", i);
+        ASSERT_OK(cbtree_put(db, k, strlen(k), v, strlen(v)));
+    }
+    uint8_t big[3000];
+    memset(big, 'Q', sizeof(big));
+    ASSERT_OK(cbtree_put(db, "ck-big", 6, big, sizeof(big)));
+
+    /* Delete 350 keys to leave substantial free pages */
+    for (int i = 0; i < 350; i++) {
+        char k[24];
+        snprintf(k, sizeof(k), "ck-%04d", i);
+        bool del = false;
+        ASSERT_OK(cbtree_delete(db, k, strlen(k), &del));
+        ASSERT_TRUE(del);
+    }
+    ASSERT_OK(cbtree_checkpoint(db));
+
+    CbtreeStats before_st;
+    ASSERT_OK(cbtree_stats(db, &before_st));
+    ASSERT_TRUE(before_st.free_page_count > 0);
+
+    /* Online backup produces a valid standalone copy */
+    ASSERT_OK(cbtree_backup(db, bak_path));
+    CbtreeDB *bdb = NULL;
+    CbtreeOptions ro = cbtree_options_default();
+    ro.read_only = true;
+    ASSERT_OK(cbtree_open(bak_path, &ro, &bdb));
+    char err[256];
+    ASSERT_OK(cbtree_verify(bdb, err, sizeof(err)));
+    CbtreeStats bak_st;
+    ASSERT_OK(cbtree_stats(bdb, &bak_st));
+    ASSERT_TRUE(bak_st.entry_count == 51);
+    ASSERT_OK(cbtree_close(bdb));
+    unlink(bak_path);
+
+    /* Online compact reclaims free pages and shrinks DB file */
+    ASSERT_OK(cbtree_compact(db));
+    CbtreeStats after_st;
+    ASSERT_OK(cbtree_stats(db, &after_st));
+    ASSERT_TRUE(after_st.entry_count == 51);
+    ASSERT_TRUE(after_st.free_page_count == 0);
+    ASSERT_TRUE(after_st.db_file_bytes < before_st.db_file_bytes);
+    ASSERT_OK(cbtree_verify(db, err, sizeof(err)));
+
+    /* Reopen compacted DB and verify all remaining keys + overflow value */
+    ASSERT_OK(cbtree_close(db));
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    ASSERT_OK(cbtree_verify(db, err, sizeof(err)));
+    for (int i = 350; i < 400; i++) {
+        char k[24], want[64], got[64];
+        snprintf(k, sizeof(k), "ck-%04d", i);
+        snprintf(want, sizeof(want), "compact-value-payload-%04d", i);
+        size_t gl = 0;
+        ASSERT_OK(cbtree_get_into(db, k, strlen(k), got, sizeof(got), &gl));
+        ASSERT_TRUE(gl == strlen(want) && memcmp(got, want, gl) == 0);
+    }
+    uint8_t *big_got = NULL;
+    size_t big_len = 0;
+    ASSERT_OK(cbtree_get(db, "ck-big", 6, &big_got, &big_len));
+    ASSERT_TRUE(big_len == sizeof(big) && memcmp(big_got, big, sizeof(big)) == 0);
+    free(big_got);
+
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
 int main(void) {
     test_crc32_pclmul_matches_reference();
     test_basic_crud_and_validation();
@@ -1696,6 +1980,10 @@ int main(void) {
     test_explicit_tx_commit_and_rollback();
     test_auto_checkpoint();
     test_randomized_differential_fuzz();
+    test_bidirectional_iterator();
+    test_write_batch_mixed_and_recovery();
+    test_flock_readonly_and_api_ergonomics();
+    test_online_backup_and_compact();
 
     printf("ALL %d CBTREE LIBRARY TESTS PASSED!\n", tests_run);
     return 0;

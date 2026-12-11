@@ -37,6 +37,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -769,9 +770,10 @@ typedef struct {
     pthread_cond_t sync_cv;
     uint64_t durable_lsn;
     bool sync_in_progress;
+    bool read_only;
 } BtWAL;
 
-static CbtreeStatus bt_wal_open(const char *path, BtWAL **out_wal);
+static CbtreeStatus bt_wal_open(const char *path, bool read_only, BtWAL **out_wal);
 static void bt_wal_close(BtWAL *w);
 
 /* Scans and recovers committed transactions. Sets *out_has_header. */
@@ -971,17 +973,24 @@ static uint32_t wal_frame_checksum(const uint8_t *hdr, const uint8_t *payload, u
     return bt_crc32_final(c);
 }
 
-static CbtreeStatus bt_wal_open(const char *path, BtWAL **out_wal) {
-    int fd = open(path, O_CREAT | O_RDWR, 0644);
-    if (fd < 0) return CBTREE_ERR_IO;
+static CbtreeStatus bt_wal_open(const char *path, bool read_only, BtWAL **out_wal) {
+    int fd = -1;
+    if (read_only) {
+        fd = open(path, O_RDONLY);
+        if (fd < 0 && errno != ENOENT) return CBTREE_ERR_IO;
+    } else {
+        fd = open(path, O_CREAT | O_RDWR, 0644);
+        if (fd < 0) return CBTREE_ERR_IO;
+    }
 
     BtWAL *w = calloc(1, sizeof(BtWAL));
     if (!w) {
-        close(fd);
+        if (fd >= 0) close(fd);
         return CBTREE_ERR_NOMEM;
     }
     snprintf(w->path, sizeof(w->path), "%s", path);
     w->fd = fd;
+    w->read_only = read_only;
     atomic_init(&w->written_lsn, 0);
     atomic_init(&w->active_sync_threads, 0);
     pthread_mutex_init(&w->sync_mu, NULL);
@@ -1060,6 +1069,7 @@ static CbtreeStatus bt_wal_recover(BtWAL *w, uint32_t expected_page_size, bool *
     wal_clear_mem(w);
     w->last_lsn = 0;
     w->valid_end = 0;
+    if (w->fd < 0) return CBTREE_OK;
 
     struct stat st;
     if (fstat(w->fd, &st) != 0) return CBTREE_ERR_IO;
@@ -1297,7 +1307,7 @@ static CbtreeStatus bt_wal_recover(BtWAL *w, uint32_t expected_page_size, bool *
     }
 
     /* Truncate trailing uncommitted/torn bytes; in prealloc mode, zero-sentinel the next header. */
-    if (file_size > w->valid_end) {
+    if (!w->read_only && file_size > w->valid_end) {
         if (w->prealloc_chunk == 0) {
             if (ftruncate(w->fd, (off_t)w->valid_end) != 0) return CBTREE_ERR_IO;
             if (fsync(w->fd) != 0) return CBTREE_ERR_IO;
@@ -3390,6 +3400,7 @@ static CbtreeStatus pager_init_or_recover(BtPager *p, uint32_t explicit_page_siz
             if (wst != CBTREE_OK) return wst;
         }
 
+        if (p->opts.read_only) return CBTREE_ERR_CORRUPT_META;
         uint32_t ps = p->opts.page_size;
         p->page_size = ps;
         memset(&p->meta, 0, sizeof(p->meta));
@@ -3433,8 +3444,10 @@ static CbtreeStatus pager_init_or_recover(BtPager *p, uint32_t explicit_page_siz
         if (db_meta_ok && p->wal->salt <= db_meta.checkpoint_epoch) {
             p->meta = db_meta;
             p->page_size = db_meta.page_size;
-            CbtreeStatus rst = bt_wal_reset(p->wal, p->page_size, p->meta.checkpoint_epoch + 1, !p->opts.disable_sync);
-            if (rst != CBTREE_OK) return rst;
+            if (!p->opts.read_only) {
+                CbtreeStatus rst = bt_wal_reset(p->wal, p->page_size, p->meta.checkpoint_epoch + 1, !p->opts.disable_sync);
+                if (rst != CBTREE_OK) return rst;
+            }
         } else {
             uint8_t *buf = bt_alloc_aligned64(p->wal->page_size);
             if (!buf) return CBTREE_ERR_NOMEM;
@@ -3462,7 +3475,7 @@ static CbtreeStatus pager_init_or_recover(BtPager *p, uint32_t explicit_page_siz
         if (!db_meta_ok) return CBTREE_ERR_CORRUPT_META;
         p->meta = db_meta;
         p->page_size = db_meta.page_size;
-        if (!has_wal || p->wal->salt != p->meta.checkpoint_epoch + 1) {
+        if (!p->opts.read_only && (!has_wal || p->wal->salt != p->meta.checkpoint_epoch + 1)) {
             CbtreeStatus rst = bt_wal_reset(p->wal, p->page_size, p->meta.checkpoint_epoch + 1, !p->opts.disable_sync);
             if (rst != CBTREE_OK) return rst;
         }
@@ -3633,15 +3646,23 @@ static CbtreeStatus bt_pager_open(const char *db_path, const CbtreeOptions *raw_
         return CBTREE_ERR_INVALID_ARG;
     }
 
-    p->db_fd = open(p->db_path, O_CREAT | O_RDWR, 0644);
+    p->db_fd = norm.read_only ? open(p->db_path, O_RDONLY)
+                              : open(p->db_path, O_CREAT | O_RDWR, 0644);
     if (p->db_fd < 0) {
         free(p);
         return CBTREE_ERR_IO;
     }
+    /* Cross-process lock: exclusive for read-write, shared for read-only. */
+    if (flock(p->db_fd, (norm.read_only ? LOCK_SH : LOCK_EX) | LOCK_NB) != 0) {
+        int e = errno;
+        close(p->db_fd);
+        free(p);
+        return (e == EWOULDBLOCK || e == EAGAIN) ? CBTREE_ERR_LOCKED : CBTREE_ERR_IO;
+    }
     /* NVMe hint: disable OS sequential readahead to eliminate random B+Tree read amplification. */
     (void)posix_fadvise(p->db_fd, 0, 0, POSIX_FADV_RANDOM);
 
-    CbtreeStatus st = bt_wal_open(p->wal_path, &p->wal);
+    CbtreeStatus st = bt_wal_open(p->wal_path, norm.read_only, &p->wal);
     if (st != CBTREE_OK) {
         bt_pager_close(p);
         return st;
@@ -3654,10 +3675,12 @@ static CbtreeStatus bt_pager_open(const char *db_path, const CbtreeOptions *raw_
         return st;
     }
 
-    st = pager_recover_doublewrite(p);
-    if (st != CBTREE_OK) {
-        bt_pager_close(p);
-        return st;
+    if (!norm.read_only) {
+        st = pager_recover_doublewrite(p);
+        if (st != CBTREE_OK) {
+            bt_pager_close(p);
+            return st;
+        }
     }
 
     st = pager_init_or_recover(p, explicit_ps);
@@ -4693,8 +4716,24 @@ const char *cbtree_status_str(CbtreeStatus st) {
         case CBTREE_ERR_NOMEM: return "out of memory";
         case CBTREE_ERR_TX_ACTIVE: return "transaction state conflict";
         case CBTREE_ERR_VERIFY: return "tree verification failed";
+        case CBTREE_ERR_LOCKED: return "database file is locked by another process or handle";
+        case CBTREE_ERR_READ_ONLY: return "database opened in read-only mode";
+        case CBTREE_ERR_BUFFER_TOO_SMALL: return "output buffer too small for value";
         default: return "unknown error";
     }
+}
+
+CbtreeOptions cbtree_options_default(void) {
+    CbtreeOptions o;
+    memset(&o, 0, sizeof(o));
+    o.page_size = 0; /* 4096 on create, auto-detect on reopen */
+    o.cache_size = CBTREE_DEFAULT_CACHE_SIZE;
+    o.auto_checkpoint_frames = CBTREE_DEFAULT_AUTO_CHECKPOINT;
+    o.underflow_divisor = CBTREE_DEFAULT_UNDERFLOW_DIVISOR;
+    o.leaf_slot_headroom = CBTREE_DEFAULT_LEAF_SLOT_HEADROOM;
+    o.leaf_arena_headroom = CBTREE_DEFAULT_LEAF_ARENA_HEADROOM;
+    o.ebr_reclaim_threshold = CBTREE_DEFAULT_EBR_RECLAIM_THRESH;
+    return o;
 }
 
 const char *cbtree_op_str(CbtreeOpType op) {
@@ -4873,7 +4912,7 @@ static CbtreeStatus read_overflow_into(ReadCtx *ctx, const uint8_t *stub,
     }
     if (off != total_len) return CBTREE_ERR_CORRUPT_PAGE;
     if (buf && total_len < buf_cap) buf[total_len] = '\0';
-    return CBTREE_OK;
+    return (total_len > buf_cap) ? CBTREE_ERR_BUFFER_TOO_SMALL : CBTREE_OK;
 }
 
 static uint8_t *alloc_copy(const void *src, size_t len) {
@@ -4970,7 +5009,7 @@ static CbtreeStatus tree_get_into(ReadCtx *ctx, const uint8_t *key, size_t key_l
             if (copy_n > 0) memcpy(buf, leaf->arena + sl.v_off, copy_n);
             if (vlen < buf_cap) buf[vlen] = '\0';
         }
-        return CBTREE_OK;
+        return CBTREE_UNLIKELY(vlen > buf_cap) ? CBTREE_ERR_BUFFER_TOO_SMALL : CBTREE_OK;
     }
 
     size_t idx = 0;
@@ -4988,7 +5027,7 @@ static CbtreeStatus tree_get_into(ReadCtx *ctx, const uint8_t *key, size_t key_l
         if (copy_n > 0) memcpy(buf, leaf->vals[idx], copy_n);
         if (vlen < buf_cap) buf[vlen] = '\0';
     }
-    return CBTREE_OK;
+    return CBTREE_UNLIKELY(vlen > buf_cap) ? CBTREE_ERR_BUFFER_TOO_SMALL : CBTREE_OK;
 }
 
 static CbtreeStatus tree_get(ReadCtx *ctx, const uint8_t *key, size_t key_len,
@@ -6407,6 +6446,14 @@ static CbtreeStatus replay_logical_wal_batches(BtPager *p) {
                     bt_tx_state_destroy(&ts);
                     return st;
                 }
+            } else if (op == 2) {
+                bool deleted = false;
+                st = tree_delete(&ts, k, klen, &deleted);
+                if (st != CBTREE_OK) {
+                    free(pay);
+                    bt_tx_state_destroy(&ts);
+                    return st;
+                }
             }
         }
         free(pay);
@@ -6418,7 +6465,7 @@ static CbtreeStatus replay_logical_wal_batches(BtPager *p) {
     if (st != CBTREE_OK) return st;
 
     /* Checkpoint immediately if dirty pages exceed half cache capacity to preserve No-Steal. */
-    if (p->logical_dirty_count * 2 >= p->cache.cap) {
+    if (!p->opts.read_only && p->logical_dirty_count * 2 >= p->cache.cap) {
         return bt_pager_checkpoint(p);
     }
     return CBTREE_OK;
@@ -6635,6 +6682,7 @@ static CbtreeStatus bt_put_fast(BtPager *p, const uint8_t *key, size_t key_len,
 
 CbtreeStatus cbtree_put(CbtreeDB *db, const void *key, size_t key_len, const void *val, size_t val_len) {
     if (!db) return CBTREE_ERR_INVALID_ARG;
+    if (db->pager->opts.read_only) return CBTREE_ERR_READ_ONLY;
 
     CbtreeStatus vst = validate_kv(db->pager->page_size, key, key_len, val_len);
     if (vst != CBTREE_OK) return vst;
@@ -6799,6 +6847,7 @@ CbtreeStatus cbtree_put_batch(CbtreeDB *db,
                               const void *const *vals, const size_t *val_lens,
                               size_t count) {
     if (!db) return CBTREE_ERR_INVALID_ARG;
+    if (db->pager->opts.read_only) return CBTREE_ERR_READ_ONLY;
     if (count == 0) return CBTREE_OK;
     if (!keys || !key_lens || !vals || !val_lens) return CBTREE_ERR_INVALID_ARG;
 
@@ -7097,6 +7146,7 @@ CbtreeStatus cbtree_get_into(CbtreeDB *db, const void *key, size_t key_len, void
 
 CbtreeStatus cbtree_delete(CbtreeDB *db, const void *key, size_t key_len, bool *out_deleted) {
     if (!db) return CBTREE_ERR_INVALID_ARG;
+    if (db->pager->opts.read_only) return CBTREE_ERR_READ_ONLY;
 
     pthread_mutex_lock(&db->write_mu);
     if (db->tx_active) {
@@ -7167,6 +7217,7 @@ CbtreeStatus cbtree_prefix_scan(CbtreeDB *db, const void *prefix, size_t prefix_
 
 CbtreeStatus cbtree_checkpoint(CbtreeDB *db) {
     if (!db) return CBTREE_ERR_INVALID_ARG;
+    if (db->pager->opts.read_only) return CBTREE_ERR_READ_ONLY;
     pthread_mutex_lock(&db->write_mu);
     if (db->tx_active) {
         pthread_mutex_unlock(&db->write_mu);
@@ -7365,6 +7416,7 @@ CbtreeStatus cbtree_verify(CbtreeDB *db, char *err_buf, size_t err_buf_len) {
 
 CbtreeStatus cbtree_begin(CbtreeDB *db, CbtreeTx **out_tx) {
     if (!db || !out_tx) return CBTREE_ERR_INVALID_ARG;
+    if (db->pager->opts.read_only) return CBTREE_ERR_READ_ONLY;
     pthread_mutex_lock(&db->write_mu);
     if (db->tx_active) {
         pthread_mutex_unlock(&db->write_mu);
@@ -7462,4 +7514,899 @@ void cbtree_tx_rollback(CbtreeTx *tx) {
         pthread_mutex_unlock(&db->write_mu);
     }
     free(tx);
+}
+
+/* ==================== Convenience, Exists, Sync & Try-Begin ==================== */
+
+CbtreeStatus cbtree_try_begin(CbtreeDB *db, CbtreeTx **out_tx) {
+    if (!db || !out_tx) return CBTREE_ERR_INVALID_ARG;
+    if (db->pager->opts.read_only) return CBTREE_ERR_READ_ONLY;
+    if (pthread_mutex_trylock(&db->write_mu) != 0) {
+        return CBTREE_ERR_TX_ACTIVE;
+    }
+    if (db->tx_active) {
+        pthread_mutex_unlock(&db->write_mu);
+        return CBTREE_ERR_TX_ACTIVE;
+    }
+    CbtreeTx *tx = calloc(1, sizeof(CbtreeTx));
+    if (!tx) {
+        pthread_mutex_unlock(&db->write_mu);
+        return CBTREE_ERR_NOMEM;
+    }
+    CbtreeStatus st = bt_tx_state_init(&tx->ts, db->pager);
+    if (st != CBTREE_OK) {
+        free(tx);
+        pthread_mutex_unlock(&db->write_mu);
+        return st;
+    }
+    tx->db = db;
+    db->tx_active = true;
+    *out_tx = tx;
+    return CBTREE_OK;
+}
+
+CbtreeStatus cbtree_exists(CbtreeDB *db, const void *key, size_t key_len, bool *out_exists) {
+    if (!db || !out_exists) return CBTREE_ERR_INVALID_ARG;
+    if (!key || key_len == 0) return CBTREE_ERR_KEY_EMPTY;
+    *out_exists = false;
+
+    int slot = bt_ebr_enter(&db->pager->ebr);
+    uint32_t kpfx = bt_key_prefix((const uint8_t *)key, key_len);
+    BtNode *leaf = NULL;
+    CbtreeStatus st = descend_swizzled_leaf(db->pager, (const uint8_t *)key, key_len, kpfx,
+                                            &leaf, NULL, NULL);
+    if (st == CBTREE_ERR_NOT_FOUND) {
+        bt_ebr_exit(&db->pager->ebr, slot);
+        return CBTREE_OK;
+    }
+    if (st != CBTREE_OK) {
+        bt_ebr_exit(&db->pager->ebr, slot);
+        return st;
+    }
+
+    if (CBTREE_LIKELY(leaf->slots != NULL && leaf->arena_cap <= 65535U)) {
+        BtLeafSlot sl;
+        *out_exists = bt_node_find_leaf_slot(leaf, (const uint8_t *)key, key_len, kpfx, &sl);
+    } else {
+        size_t idx = 0;
+        *out_exists = bt_node_find_leaf_exact(leaf, (const uint8_t *)key, key_len, kpfx, &idx);
+    }
+    bt_ebr_exit(&db->pager->ebr, slot);
+    return CBTREE_OK;
+}
+
+CbtreeStatus cbtree_sync(CbtreeDB *db) {
+    if (!db) return CBTREE_ERR_INVALID_ARG;
+    if (db->pager->opts.read_only) return CBTREE_ERR_READ_ONLY;
+
+    pthread_mutex_lock(&db->write_mu);
+    if (db->tx_active) {
+        pthread_mutex_unlock(&db->write_mu);
+        return CBTREE_ERR_TX_ACTIVE;
+    }
+    BtPager *p = db->pager;
+    int err = 0;
+    if (p->wal && p->wal->fd >= 0) {
+        if (fdatasync(p->wal->fd) != 0) err = 1;
+    }
+    if (p->db_fd >= 0) {
+        if (fdatasync(p->db_fd) != 0) err = 1;
+    }
+    pthread_mutex_unlock(&db->write_mu);
+    return err ? CBTREE_ERR_IO : CBTREE_OK;
+}
+
+/* ==================== Mixed Atomic WriteBatch (PUT + DELETE) ==================== */
+
+typedef struct {
+    uint8_t op; /* 1 = PUT, 2 = DELETE */
+    uint32_t k_off;
+    uint32_t k_len;
+    uint32_t v_off;
+    uint32_t v_len;
+} BtBatchOp;
+
+struct CbtreeWriteBatch {
+    BtBatchOp *ops;
+    size_t count;
+    size_t cap;
+    uint8_t *buf;
+    size_t buf_len;
+    size_t buf_cap;
+};
+
+CbtreeWriteBatch *cbtree_batch_new(void) {
+    return calloc(1, sizeof(CbtreeWriteBatch));
+}
+
+void cbtree_batch_clear(CbtreeWriteBatch *batch) {
+    if (!batch) return;
+    batch->count = 0;
+    batch->buf_len = 0;
+}
+
+void cbtree_batch_free(CbtreeWriteBatch *batch) {
+    if (!batch) return;
+    free(batch->ops);
+    free(batch->buf);
+    free(batch);
+}
+
+size_t cbtree_batch_count(const CbtreeWriteBatch *batch) {
+    return batch ? batch->count : 0;
+}
+
+static CbtreeStatus batch_append_op(CbtreeWriteBatch *b, uint8_t op,
+                                    const void *key, size_t klen,
+                                    const void *val, size_t vlen) {
+    if (!b) return CBTREE_ERR_INVALID_ARG;
+    if (!key || klen == 0) return CBTREE_ERR_KEY_EMPTY;
+    if (klen > CBTREE_MAX_KEY_LIMIT) return CBTREE_ERR_KEY_TOO_LARGE;
+    if (vlen > 0x3FFFFFFFU) return CBTREE_ERR_VALUE_TOO_LARGE;
+
+    if (b->count == b->cap) {
+        size_t ncap = b->cap == 0 ? 32 : b->cap * 2;
+        BtBatchOp *no = realloc(b->ops, ncap * sizeof(BtBatchOp));
+        if (!no) return CBTREE_ERR_NOMEM;
+        b->ops = no;
+        b->cap = ncap;
+    }
+    size_t need = b->buf_len + klen + vlen;
+    if (need > b->buf_cap) {
+        size_t ncap = b->buf_cap == 0 ? 4096 : b->buf_cap * 2;
+        while (ncap < need) ncap *= 2;
+        uint8_t *nb = realloc(b->buf, ncap);
+        if (!nb) return CBTREE_ERR_NOMEM;
+        b->buf = nb;
+        b->buf_cap = ncap;
+    }
+
+    uint32_t k_off = (uint32_t)b->buf_len;
+    memcpy(b->buf + b->buf_len, key, klen);
+    b->buf_len += klen;
+
+    uint32_t v_off = (uint32_t)b->buf_len;
+    if (vlen > 0 && val) {
+        memcpy(b->buf + b->buf_len, val, vlen);
+        b->buf_len += vlen;
+    }
+
+    b->ops[b->count++] = (BtBatchOp){
+        .op = op, .k_off = k_off, .k_len = (uint32_t)klen,
+        .v_off = v_off, .v_len = (uint32_t)vlen,
+    };
+    return CBTREE_OK;
+}
+
+CbtreeStatus cbtree_batch_put(CbtreeWriteBatch *batch, const void *key, size_t key_len,
+                              const void *val, size_t val_len) {
+    return batch_append_op(batch, 1, key, key_len, val, val_len);
+}
+
+CbtreeStatus cbtree_batch_delete(CbtreeWriteBatch *batch, const void *key, size_t key_len) {
+    return batch_append_op(batch, 2, key, key_len, NULL, 0);
+}
+
+static CbtreeStatus bt_wal_append_write_batch(BtWAL *w, uint64_t lsn, const CbtreeWriteBatch *b) {
+    if (b->count == 0) return CBTREE_OK;
+    size_t payload_len = 0;
+    for (size_t i = 0; i < b->count; i++) {
+        payload_len += 7U + b->ops[i].k_len + b->ops[i].v_len;
+    }
+    size_t total_bytes = (size_t)CBTREE_WAL_LOGICAL_HDR_SIZE + payload_len;
+    uint8_t *buf = NULL;
+    CbtreeStatus st = bt_wal_prepare_txn_bytes(w, total_bytes, &buf);
+    if (st != CBTREE_OK) return st;
+
+    uint8_t *hdr = buf;
+    uint8_t *pay = buf + CBTREE_WAL_LOGICAL_HDR_SIZE;
+    size_t off = 0;
+    for (size_t i = 0; i < b->count; i++) {
+        BtBatchOp op = b->ops[i];
+        pay[off++] = op.op;
+        bt_put_u16(pay + off, (uint16_t)op.k_len);
+        off += 2;
+        bt_put_u32(pay + off, op.v_len);
+        off += 4;
+        if (op.k_len > 0) {
+            memcpy(pay + off, b->buf + op.k_off, op.k_len);
+            off += op.k_len;
+        }
+        if (op.v_len > 0) {
+            memcpy(pay + off, b->buf + op.v_off, op.v_len);
+            off += op.v_len;
+        }
+    }
+
+    bt_put_u32(hdr + 0, CBTREE_WAL_LOGICAL_MAGIC);
+    bt_put_u64(hdr + 4, w->salt);
+    bt_put_u64(hdr + 12, lsn);
+    bt_put_u32(hdr + 20, (uint32_t)b->count);
+    bt_put_u32(hdr + 24, (uint32_t)payload_len);
+    uint32_t c = bt_crc32_init();
+    c = bt_crc32_update(c, hdr, 28);
+    c = bt_crc32_update(c, pay, payload_len);
+    bt_put_u32(hdr + 28, bt_crc32_final(c));
+
+    int64_t start_offset = w->valid_end;
+    wal_ensure_prealloc(w, start_offset + (int64_t)total_bytes);
+
+    if (bt_pwrite_full(w->fd, buf, total_bytes, (off_t)start_offset) != 0) {
+        if (w->prealloc_chunk == 0) {
+            if (ftruncate(w->fd, (off_t)start_offset) != 0) {}
+        }
+        return CBTREE_ERR_IO;
+    }
+
+    CbtreePageID dummy_pid = CBTREE_META_PAGE_ID;
+    st = wal_record_txn_summary(w, lsn, CBTREE_OP_BATCH, start_offset, &dummy_pid, 1);
+    if (st != CBTREE_OK) return st;
+
+    w->valid_end = start_offset + (int64_t)total_bytes;
+    w->committed_frames++;
+    w->last_lsn = lsn;
+    atomic_store_explicit(&w->written_lsn, lsn, memory_order_release);
+    return CBTREE_OK;
+}
+
+CbtreeStatus cbtree_batch_commit(CbtreeDB *db, const CbtreeWriteBatch *batch) {
+    if (!db || !batch) return CBTREE_ERR_INVALID_ARG;
+    if (db->pager->opts.read_only) return CBTREE_ERR_READ_ONLY;
+    if (batch->count == 0) return CBTREE_OK;
+
+    uint32_t page_size = db->pager->page_size;
+    bool has_overflow = false;
+    for (size_t i = 0; i < batch->count; i++) {
+        BtBatchOp op = batch->ops[i];
+        CbtreeStatus vst = validate_kv(page_size, batch->buf + op.k_off, op.k_len, op.v_len);
+        if (vst != CBTREE_OK) return vst;
+        if (op.op == 1 && needs_overflow(page_size, op.k_len, op.v_len)) has_overflow = true;
+    }
+
+    /* Fall back to transactional path if any entry requires overflow pages. */
+    if (has_overflow) {
+        CbtreeTx *tx = NULL;
+        CbtreeStatus st = cbtree_begin(db, &tx);
+        if (st != CBTREE_OK) return st;
+        for (size_t i = 0; i < batch->count; i++) {
+            BtBatchOp op = batch->ops[i];
+            if (op.op == 1) {
+                st = cbtree_tx_put(tx, batch->buf + op.k_off, op.k_len, batch->buf + op.v_off, op.v_len);
+            } else {
+                st = cbtree_tx_delete(tx, batch->buf + op.k_off, op.k_len, NULL);
+            }
+            if (st != CBTREE_OK) {
+                cbtree_tx_rollback(tx);
+                return st;
+            }
+        }
+        return cbtree_tx_commit(tx);
+    }
+
+    uint64_t sync_lsn = 0;
+    pthread_mutex_lock(&db->write_mu);
+    if (db->tx_active) {
+        pthread_mutex_unlock(&db->write_mu);
+        return CBTREE_ERR_TX_ACTIVE;
+    }
+
+    BtPager *p = db->pager;
+    if (p->logical_dirty_count * 4 >= p->cache.cap * 3) {
+        CbtreeStatus cst = bt_pager_checkpoint(p);
+        if (cst != CBTREE_OK) {
+            pthread_mutex_unlock(&db->write_mu);
+            return cst;
+        }
+    }
+
+    uint64_t next_lsn = p->meta.last_lsn + 1;
+    pthread_mutex_lock(&p->cache_mu);
+    CbtreeStatus st = bt_wal_append_write_batch(p->wal, next_lsn, batch);
+    pthread_mutex_unlock(&p->cache_mu);
+    if (st != CBTREE_OK) {
+        pthread_mutex_unlock(&db->write_mu);
+        return st;
+    }
+
+    BtTxState ts;
+    st = bt_tx_state_init(&ts, p);
+    if (st == CBTREE_OK) {
+        int ebr_slot = bt_ebr_enter(&p->ebr);
+        for (size_t i = 0; i < batch->count; i++) {
+            BtBatchOp op = batch->ops[i];
+            if (op.op == 1) {
+                st = tree_put(&ts, batch->buf + op.k_off, op.k_len, batch->buf + op.v_off, op.v_len);
+            } else {
+                bool deleted = false;
+                st = tree_delete(&ts, batch->buf + op.k_off, op.k_len, &deleted);
+            }
+            if (st != CBTREE_OK) break;
+        }
+        if (st == CBTREE_OK) {
+            st = bt_tx_state_publish_logical(&ts, next_lsn);
+        }
+        bt_ebr_exit(&p->ebr, ebr_slot);
+        bt_tx_state_destroy(&ts);
+    }
+
+    bool need_ckpt = (st == CBTREE_OK && (p->logical_dirty_count * 4 >= p->cache.cap * 3));
+    if (need_ckpt) {
+        st = bt_pager_checkpoint(p);
+    } else if (st == CBTREE_OK && !p->opts.disable_sync) {
+        sync_lsn = next_lsn;
+    }
+    pthread_mutex_unlock(&db->write_mu);
+
+    if (st == CBTREE_OK && sync_lsn > 0) {
+        st = bt_wal_wait_durable(p->wal, sync_lsn);
+    }
+    return st;
+}
+
+/* ==================== Pull-Based Bidirectional Iterator ==================== */
+
+struct CbtreeIter {
+    CbtreeDB *db;
+    bool valid;
+    CbtreePageID leaf_id;
+    size_t leaf_idx;
+    uint8_t *kbuf;
+    size_t klen;
+    size_t kcap;
+    uint8_t *vbuf;
+    size_t vlen;
+    size_t vcap;
+};
+
+static bool iter_ensure_buf(uint8_t **buf, size_t *cap, size_t need) {
+    if (need + 1 <= *cap) return true;
+    size_t ncap = *cap == 0 ? 256 : *cap * 2;
+    while (ncap < need + 1) ncap *= 2;
+    uint8_t *nb = realloc(*buf, ncap);
+    if (!nb) return false;
+    *buf = nb;
+    *cap = ncap;
+    return true;
+}
+
+static CbtreeStatus iter_load_entry(CbtreeIter *it, const BtNode *leaf, size_t idx) {
+    const uint8_t *kp = NULL;
+    size_t kl = 0;
+    const uint8_t *vp = NULL;
+    uint16_t raw_vl = 0;
+    if (leaf->slots && leaf->arena_cap <= 65535U) {
+        BtLeafSlot sl = leaf->slots[idx];
+        kp = leaf->arena + sl.k_off;
+        kl = sl.k_len;
+        vp = leaf->arena + sl.v_off;
+        raw_vl = sl.raw_vlen;
+    } else {
+        kp = leaf->keys[idx];
+        kl = leaf->key_lens[idx];
+        vp = leaf->vals[idx];
+        raw_vl = leaf->val_lens[idx];
+    }
+    if (!iter_ensure_buf(&it->kbuf, &it->kcap, kl)) return CBTREE_ERR_NOMEM;
+    if (kl > 0) memcpy(it->kbuf, kp, kl);
+    it->kbuf[kl] = '\0';
+    it->klen = kl;
+
+    if (bt_val_is_overflow(raw_vl)) {
+        uint32_t total_len = bt_get_u32(vp);
+        if (!iter_ensure_buf(&it->vbuf, &it->vcap, total_len)) return CBTREE_ERR_NOMEM;
+        ReadCtx rctx = {.pager = it->db->pager, .ts = NULL};
+        size_t got = 0;
+        CbtreeStatus st = read_overflow_into(&rctx, vp, it->vbuf, total_len, &got);
+        if (st != CBTREE_OK) return st;
+        it->vbuf[got] = '\0';
+        it->vlen = got;
+    } else {
+        size_t vl = raw_vl;
+        if (!iter_ensure_buf(&it->vbuf, &it->vcap, vl)) return CBTREE_ERR_NOMEM;
+        if (vl > 0) memcpy(it->vbuf, vp, vl);
+        it->vbuf[vl] = '\0';
+        it->vlen = vl;
+    }
+
+    it->leaf_id = leaf->id;
+    it->leaf_idx = idx;
+    it->valid = true;
+    return CBTREE_OK;
+}
+
+static bool iter_leaf_matches_cur(const CbtreeIter *it, const BtNode *leaf) {
+    if (!leaf || leaf->type != CBTREE_PAGE_LEAF || it->leaf_idx >= leaf->count) return false;
+    const uint8_t *kp = NULL;
+    size_t kl = 0;
+    if (leaf->slots && leaf->arena_cap <= 65535U) {
+        BtLeafSlot sl = leaf->slots[it->leaf_idx];
+        kp = leaf->arena + sl.k_off;
+        kl = sl.k_len;
+    } else {
+        kp = leaf->keys[it->leaf_idx];
+        kl = leaf->key_lens[it->leaf_idx];
+    }
+    return kl == it->klen && (kl == 0 || memcmp(kp, it->kbuf, kl) == 0);
+}
+
+static CbtreeStatus iter_descend_ge(BtPager *p, const uint8_t *key, size_t key_len,
+                                    const BtNode **out_leaf, size_t *out_idx) {
+    uint32_t kpfx = bt_key_prefix(key, key_len);
+    BtNode *leaf = NULL;
+    CbtreeStatus st = descend_swizzled_leaf(p, key, key_len, kpfx, &leaf, NULL, NULL);
+    if (st != CBTREE_OK) return st;
+
+    while (leaf) {
+        size_t idx = bt_node_find_leaf(leaf, key, key_len, kpfx, NULL);
+        if (idx < leaf->count) {
+            *out_leaf = leaf;
+            *out_idx = idx;
+            return CBTREE_OK;
+        }
+        if (leaf->next_page == 0) return CBTREE_ERR_NOT_FOUND;
+        const BtNode *next = NULL;
+        st = bt_pager_pin_next_leaf(p, leaf, &next);
+        if (st != CBTREE_OK) return st;
+        leaf = (BtNode *)next;
+    }
+    return CBTREE_ERR_NOT_FOUND;
+}
+
+CbtreeIter *cbtree_iter_new(CbtreeDB *db) {
+    if (!db) return NULL;
+    CbtreeIter *it = calloc(1, sizeof(CbtreeIter));
+    if (!it) return NULL;
+    it->db = db;
+    return it;
+}
+
+void cbtree_iter_free(CbtreeIter *it) {
+    if (!it) return;
+    free(it->kbuf);
+    free(it->vbuf);
+    free(it);
+}
+
+bool cbtree_iter_valid(const CbtreeIter *it) {
+    return it && it->valid;
+}
+
+const uint8_t *cbtree_iter_key(const CbtreeIter *it, size_t *out_len) {
+    if (!it || !it->valid) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
+    if (out_len) *out_len = it->klen;
+    return it->kbuf;
+}
+
+const uint8_t *cbtree_iter_val(const CbtreeIter *it, size_t *out_len) {
+    if (!it || !it->valid) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
+    if (out_len) *out_len = it->vlen;
+    return it->vbuf;
+}
+
+CbtreeStatus cbtree_iter_seek_first(CbtreeIter *it) {
+    if (!it) return CBTREE_ERR_INVALID_ARG;
+    it->valid = false;
+    BtPager *p = it->db->pager;
+    int slot = bt_ebr_enter(&p->ebr);
+
+    BtNode *cur = NULL;
+    CbtreeStatus st = bt_pager_pin_root(p, &cur);
+    if (st == CBTREE_ERR_NOT_FOUND) {
+        bt_ebr_exit(&p->ebr, slot);
+        return CBTREE_OK;
+    }
+    while (st == CBTREE_OK && cur->type == CBTREE_PAGE_INTERNAL) {
+        st = bt_pager_pin_child_mut(p, cur, 0, &cur);
+    }
+    while (st == CBTREE_OK && cur && cur->count == 0) {
+        if (cur->next_page == 0) { cur = NULL; break; }
+        const BtNode *nxt = NULL;
+        st = bt_pager_pin_next_leaf(p, cur, &nxt);
+        cur = (BtNode *)nxt;
+    }
+    if (st == CBTREE_OK && cur && cur->count > 0) {
+        st = iter_load_entry(it, cur, 0);
+    }
+    bt_ebr_exit(&p->ebr, slot);
+    return st;
+}
+
+CbtreeStatus cbtree_iter_seek_last(CbtreeIter *it) {
+    if (!it) return CBTREE_ERR_INVALID_ARG;
+    it->valid = false;
+    BtPager *p = it->db->pager;
+    int slot = bt_ebr_enter(&p->ebr);
+
+    BtNode *cur = NULL;
+    CbtreeStatus st = bt_pager_pin_root(p, &cur);
+    if (st == CBTREE_ERR_NOT_FOUND) {
+        bt_ebr_exit(&p->ebr, slot);
+        return CBTREE_OK;
+    }
+    while (st == CBTREE_OK && cur->type == CBTREE_PAGE_INTERNAL) {
+        st = bt_pager_pin_child_mut(p, cur, cur->count, &cur);
+    }
+    while (st == CBTREE_OK && cur && cur->count == 0) {
+        if (cur->prev_page == 0) { cur = NULL; break; }
+        const BtNode *prv = NULL;
+        st = bt_pager_pin_node(p, cur->prev_page, &prv);
+        cur = (BtNode *)prv;
+    }
+    if (st == CBTREE_OK && cur && cur->count > 0) {
+        st = iter_load_entry(it, cur, cur->count - 1);
+    }
+    bt_ebr_exit(&p->ebr, slot);
+    return st;
+}
+
+CbtreeStatus cbtree_iter_seek(CbtreeIter *it, const void *key, size_t key_len) {
+    if (!it) return CBTREE_ERR_INVALID_ARG;
+    if (!key || key_len == 0) return cbtree_iter_seek_first(it);
+    it->valid = false;
+    BtPager *p = it->db->pager;
+    int slot = bt_ebr_enter(&p->ebr);
+
+    const BtNode *leaf = NULL;
+    size_t idx = 0;
+    CbtreeStatus st = iter_descend_ge(p, (const uint8_t *)key, key_len, &leaf, &idx);
+    if (st == CBTREE_ERR_NOT_FOUND) {
+        bt_ebr_exit(&p->ebr, slot);
+        return CBTREE_OK;
+    }
+    if (st == CBTREE_OK) {
+        st = iter_load_entry(it, leaf, idx);
+    }
+    bt_ebr_exit(&p->ebr, slot);
+    return st;
+}
+
+CbtreeStatus cbtree_iter_next(CbtreeIter *it) {
+    if (!it) return CBTREE_ERR_INVALID_ARG;
+    if (!it->valid) return CBTREE_OK;
+    BtPager *p = it->db->pager;
+    int slot = bt_ebr_enter(&p->ebr);
+
+    const BtNode *leaf = NULL;
+    CbtreeStatus st = bt_pager_pin_node(p, it->leaf_id, &leaf);
+    if (st == CBTREE_OK && iter_leaf_matches_cur(it, leaf)) {
+        if (it->leaf_idx + 1 < leaf->count) {
+            st = iter_load_entry(it, leaf, it->leaf_idx + 1);
+            bt_ebr_exit(&p->ebr, slot);
+            return st;
+        }
+        while (leaf->next_page != 0) {
+            const BtNode *nxt = NULL;
+            st = bt_pager_pin_next_leaf(p, leaf, &nxt);
+            if (st != CBTREE_OK) {
+                it->valid = false;
+                bt_ebr_exit(&p->ebr, slot);
+                return st;
+            }
+            leaf = nxt;
+            if (leaf->count > 0) {
+                st = iter_load_entry(it, leaf, 0);
+                bt_ebr_exit(&p->ebr, slot);
+                return st;
+            }
+        }
+        it->valid = false;
+        bt_ebr_exit(&p->ebr, slot);
+        return CBTREE_OK;
+    }
+
+    /* Fallback if concurrent writes modified/split the leaf: re-seek strictly > cur key. */
+    size_t idx = 0;
+    st = iter_descend_ge(p, it->kbuf, it->klen, &leaf, &idx);
+    if (st == CBTREE_ERR_NOT_FOUND) {
+        it->valid = false;
+        bt_ebr_exit(&p->ebr, slot);
+        return CBTREE_OK;
+    }
+    if (st != CBTREE_OK) {
+        it->valid = false;
+        bt_ebr_exit(&p->ebr, slot);
+        return st;
+    }
+    /* Skip current key if still present. */
+    if (bt_bytes_cmp(leaf->keys[idx], leaf->key_lens[idx], it->kbuf, it->klen) == 0) {
+        if (idx + 1 < leaf->count) {
+            idx++;
+        } else {
+            leaf = NULL;
+            while (true) {
+                const BtNode *cur_l = NULL;
+                st = bt_pager_pin_node(p, it->leaf_id, &cur_l);
+                (void)st;
+                break;
+            }
+            /* Re-descend and step to next_page cleanly */
+            const BtNode *l2 = NULL;
+            size_t i2 = 0;
+            st = iter_descend_ge(p, it->kbuf, it->klen, &l2, &i2);
+            if (st == CBTREE_OK && l2->next_page != 0) {
+                const BtNode *nxt = NULL;
+                st = bt_pager_pin_next_leaf(p, l2, &nxt);
+                while (st == CBTREE_OK && nxt && nxt->count == 0) {
+                    if (nxt->next_page == 0) { nxt = NULL; break; }
+                    st = bt_pager_pin_next_leaf(p, nxt, &nxt);
+                }
+                leaf = nxt;
+                idx = 0;
+            }
+        }
+    }
+    if (st == CBTREE_OK && leaf && idx < leaf->count) {
+        st = iter_load_entry(it, leaf, idx);
+    } else {
+        it->valid = false;
+    }
+    bt_ebr_exit(&p->ebr, slot);
+    return st;
+}
+
+CbtreeStatus cbtree_iter_prev(CbtreeIter *it) {
+    if (!it) return CBTREE_ERR_INVALID_ARG;
+    if (!it->valid) return CBTREE_OK;
+    BtPager *p = it->db->pager;
+    int slot = bt_ebr_enter(&p->ebr);
+
+    const BtNode *leaf = NULL;
+    CbtreeStatus st = bt_pager_pin_node(p, it->leaf_id, &leaf);
+    if (st == CBTREE_OK && iter_leaf_matches_cur(it, leaf)) {
+        if (it->leaf_idx > 0) {
+            st = iter_load_entry(it, leaf, it->leaf_idx - 1);
+            bt_ebr_exit(&p->ebr, slot);
+            return st;
+        }
+        while (leaf->prev_page != 0) {
+            const BtNode *prv = NULL;
+            st = bt_pager_pin_node(p, leaf->prev_page, &prv);
+            if (st != CBTREE_OK) {
+                it->valid = false;
+                bt_ebr_exit(&p->ebr, slot);
+                return st;
+            }
+            leaf = prv;
+            if (leaf->count > 0) {
+                st = iter_load_entry(it, leaf, leaf->count - 1);
+                bt_ebr_exit(&p->ebr, slot);
+                return st;
+            }
+        }
+        it->valid = false;
+        bt_ebr_exit(&p->ebr, slot);
+        return CBTREE_OK;
+    }
+
+    /* Fallback if concurrent writes modified/split the leaf: descend to cur key and step back 1. */
+    uint32_t kpfx = bt_key_prefix(it->kbuf, it->klen);
+    BtNode *mleaf = NULL;
+    st = descend_swizzled_leaf(p, it->kbuf, it->klen, kpfx, &mleaf, NULL, NULL);
+    if (st == CBTREE_ERR_NOT_FOUND) {
+        it->valid = false;
+        bt_ebr_exit(&p->ebr, slot);
+        return CBTREE_OK;
+    }
+    if (st != CBTREE_OK) {
+        it->valid = false;
+        bt_ebr_exit(&p->ebr, slot);
+        return st;
+    }
+    size_t idx = bt_node_find_leaf(mleaf, it->kbuf, it->klen, kpfx, NULL);
+    if (idx > 0) {
+        st = iter_load_entry(it, mleaf, idx - 1);
+    } else {
+        const BtNode *cur_l = mleaf;
+        it->valid = false;
+        while (cur_l->prev_page != 0) {
+            const BtNode *prv = NULL;
+            st = bt_pager_pin_node(p, cur_l->prev_page, &prv);
+            if (st != CBTREE_OK) break;
+            cur_l = prv;
+            if (cur_l->count > 0) {
+                st = iter_load_entry(it, cur_l, cur_l->count - 1);
+                break;
+            }
+        }
+    }
+    bt_ebr_exit(&p->ebr, slot);
+    return st;
+}
+
+/* ==================== Online Backup & Compaction ==================== */
+
+CbtreeStatus cbtree_backup(CbtreeDB *db, const char *dst_path) {
+    if (!db || !dst_path || dst_path[0] == '\0') return CBTREE_ERR_INVALID_ARG;
+    char tmp_path[540];
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", dst_path);
+    if (n < 0 || (size_t)n >= sizeof(tmp_path)) return CBTREE_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&db->write_mu);
+    if (db->tx_active) {
+        pthread_mutex_unlock(&db->write_mu);
+        return CBTREE_ERR_TX_ACTIVE;
+    }
+    BtPager *p = db->pager;
+    if (!p->opts.read_only) {
+        CbtreeStatus cst = bt_pager_checkpoint(p);
+        if (cst != CBTREE_OK) {
+            pthread_mutex_unlock(&db->write_mu);
+            return cst;
+        }
+    }
+
+    int out_fd = open(tmp_path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (out_fd < 0) {
+        pthread_mutex_unlock(&db->write_mu);
+        return CBTREE_ERR_IO;
+    }
+
+    size_t total = (size_t)(p->meta.page_count * (uint64_t)p->page_size);
+    size_t chunk = 256U * 1024U;
+    uint8_t *buf = malloc(chunk);
+    if (!buf) {
+        close(out_fd);
+        unlink(tmp_path);
+        pthread_mutex_unlock(&db->write_mu);
+        return CBTREE_ERR_NOMEM;
+    }
+
+    CbtreeStatus st = CBTREE_OK;
+    size_t off = 0;
+    while (off < total) {
+        size_t take = (total - off) < chunk ? (total - off) : chunk;
+        if (bt_pread_full(p->db_fd, buf, take, (off_t)off) != (ssize_t)take ||
+            bt_pwrite_full(out_fd, buf, take, (off_t)off) != 0) {
+            st = CBTREE_ERR_IO;
+            break;
+        }
+        off += take;
+    }
+    free(buf);
+
+    if (st == CBTREE_OK && fdatasync(out_fd) != 0) st = CBTREE_ERR_IO;
+    close(out_fd);
+    if (st == CBTREE_OK) {
+        if (rename(tmp_path, dst_path) != 0) {
+            st = CBTREE_ERR_IO;
+        } else {
+            sync_parent_dir(dst_path);
+        }
+    }
+    if (st != CBTREE_OK) unlink(tmp_path);
+
+    pthread_mutex_unlock(&db->write_mu);
+    return st;
+}
+
+typedef struct {
+    CbtreeDB *dst;
+    CbtreeStatus err;
+} CompactCtx;
+
+static bool compact_scan_cb(const uint8_t *k, size_t kl, const uint8_t *v, size_t vl, void *ud) {
+    CompactCtx *cc = (CompactCtx *)ud;
+    cc->err = cbtree_put(cc->dst, k, kl, v, vl);
+    return cc->err == CBTREE_OK;
+}
+
+CbtreeStatus cbtree_compact(CbtreeDB *db) {
+    if (!db) return CBTREE_ERR_INVALID_ARG;
+    if (db->pager->opts.read_only) return CBTREE_ERR_READ_ONLY;
+
+    pthread_mutex_lock(&db->write_mu);
+    if (db->tx_active) {
+        pthread_mutex_unlock(&db->write_mu);
+        return CBTREE_ERR_TX_ACTIVE;
+    }
+
+    BtPager *p = db->pager;
+    CbtreeStatus st = bt_pager_checkpoint(p);
+    if (st != CBTREE_OK) {
+        pthread_mutex_unlock(&db->write_mu);
+        return st;
+    }
+
+    char tmp_db_path[540], tmp_wal_path[550];
+    int n = snprintf(tmp_db_path, sizeof(tmp_db_path), "%s.compact", p->db_path);
+    if (n < 0 || (size_t)n >= sizeof(tmp_db_path)) {
+        pthread_mutex_unlock(&db->write_mu);
+        return CBTREE_ERR_INVALID_ARG;
+    }
+    snprintf(tmp_wal_path, sizeof(tmp_wal_path), "%s.wal", tmp_db_path);
+    unlink(tmp_db_path);
+    unlink(tmp_wal_path);
+
+    CbtreeOptions copts = p->opts;
+    copts.page_size = p->page_size;
+    copts.wal_prealloc_bytes = 0;
+    copts.disable_sync = true; /* we will explicitly checkpoint + fdatasync before rename */
+    copts.read_only = false;
+
+    CbtreeDB *tmp_db = NULL;
+    st = cbtree_open(tmp_db_path, &copts, &tmp_db);
+    if (st != CBTREE_OK) {
+        pthread_mutex_unlock(&db->write_mu);
+        return st;
+    }
+
+    /* Stream all live KV pairs into compact temporary DB. */
+    CompactCtx cctx = {.dst = tmp_db, .err = CBTREE_OK};
+    int ebr_slot = bt_ebr_enter(&p->ebr);
+    ReadCtx rctx = {.pager = p, .ts = NULL};
+    st = tree_scan_impl(&rctx, NULL, 0, NULL, 0, NULL, 0, 0, compact_scan_cb, &cctx);
+    bt_ebr_exit(&p->ebr, ebr_slot);
+    if (st == CBTREE_OK) st = cctx.err;
+
+    if (st == CBTREE_OK) {
+        tmp_db->pager->opts.disable_sync = p->opts.disable_sync;
+        /* Preserve monotonic checkpoint_epoch and last_lsn across compaction. */
+        uint64_t next_epoch = p->meta.checkpoint_epoch + 1;
+        uint64_t next_lsn = p->meta.last_lsn + 1;
+        tmp_db->pager->meta.checkpoint_epoch = next_epoch;
+        tmp_db->pager->meta.last_lsn = next_lsn;
+        tmp_db->pager->meta.checkpoint_lsn = next_lsn;
+        st = cbtree_checkpoint(tmp_db);
+        if (st == CBTREE_OK && !p->opts.disable_sync) {
+            if (fdatasync(tmp_db->pager->db_fd) != 0) st = CBTREE_ERR_IO;
+        }
+    }
+    BtMetaPage new_meta = tmp_db->pager->meta;
+    cbtree_close(tmp_db);
+    unlink(tmp_wal_path);
+
+    if (st != CBTREE_OK) {
+        unlink(tmp_db_path);
+        pthread_mutex_unlock(&db->write_mu);
+        return st;
+    }
+
+    /* Swap compacted DB file into place under cache_mu, retiring all old cached nodes via EBR. */
+    pthread_mutex_lock(&p->cache_mu);
+    if (rename(tmp_db_path, p->db_path) != 0) {
+        pthread_mutex_unlock(&p->cache_mu);
+        unlink(tmp_db_path);
+        pthread_mutex_unlock(&db->write_mu);
+        return CBTREE_ERR_IO;
+    }
+    if (!p->opts.disable_sync) sync_parent_dir(p->db_path);
+
+    int new_fd = open(p->db_path, O_RDWR);
+    if (new_fd < 0) {
+        pthread_mutex_unlock(&p->cache_mu);
+        pthread_mutex_unlock(&db->write_mu);
+        return CBTREE_ERR_IO;
+    }
+    (void)flock(new_fd, LOCK_EX | LOCK_NB);
+    (void)posix_fadvise(new_fd, 0, 0, POSIX_FADV_RANDOM);
+
+    if (p->db_mmap) {
+        munmap((void *)p->db_mmap, p->db_mmap_len);
+        p->db_mmap = NULL;
+        p->db_mmap_len = 0;
+    }
+    close(p->db_fd);
+    p->db_fd = new_fd;
+
+    /* Evict & EBR-retire all cached nodes from the pre-compaction file. */
+    atomic_store_explicit(&p->root_cache_node, NULL, memory_order_release);
+    atomic_store_explicit(&p->root_cache_id, 0, memory_order_relaxed);
+    while (p->cache.head) {
+        cache_evict_if_present(&p->cache, &p->ebr, p->cache.head->id);
+    }
+    logical_dirty_clear(p);
+    p->meta = new_meta;
+    pager_remap_db_locked(p);
+    st = bt_wal_reset(p->wal, p->page_size, p->meta.checkpoint_epoch + 1, !p->opts.disable_sync);
+    bt_ebr_try_reclaim(&p->ebr);
+    pthread_mutex_unlock(&p->cache_mu);
+
+    pthread_mutex_unlock(&db->write_mu);
+    return st;
 }

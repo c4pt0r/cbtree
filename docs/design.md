@@ -8,7 +8,7 @@ This document describes the internal data structures, on-disk file formats, conc
 
 ```text
 cbtree/
-├── cbtree.h                 # Single public C/C++ header (27 exported cbtree_* symbols)
+├── cbtree.h                 # Single public C/C++ header (51 exported cbtree_* symbols)
 ├── cbtree.c                 # Amalgamated C11 implementation (zero third-party deps)
 ├── Makefile                 # Targets: lib, server, test, test-tsan, chaos, chaos-tsan, bench, proof
 ├── docs/
@@ -17,7 +17,7 @@ cbtree/
 ├── examples/
 │   ├── redis_server.c       # Multi-threaded RESP2 server (cbtree-redis)
 │   ├── bench_cbtree.c       # Parameterized micro & durability benchmark
-│   ├── test_cbtree.c        # 25 unit, crash, concurrency & NVMe tests
+│   ├── test_cbtree.c        # 29 unit, crash, concurrency & API tests
 │   └── chaos_cbtree.c       # 5 chaos fault-injection suites
 └── proofs/
     └── CbtreeProofs.lean    # Lean 4.33.1 machine-checked safety proofs
@@ -230,21 +230,28 @@ Recovery on cbtree_open():
 
 ## 7. Public API & Configuration (`CbtreeOptions`)
 
-`cbtree.h` exports 27 `cbtree_*` symbols covering lifecycle (`cbtree_open`, `cbtree_close`), point operations (`cbtree_put`, `cbtree_put_batch`, `cbtree_get`, `cbtree_get_into`, `cbtree_delete`), scans (`cbtree_scan`, `cbtree_prefix_scan`), explicit transactions (`cbtree_begin`, `cbtree_tx_put`, `cbtree_tx_get`, `cbtree_tx_delete`, `cbtree_tx_commit`, `cbtree_tx_rollback`), and maintenance (`cbtree_checkpoint`, `cbtree_verify`, `cbtree_stats`).
+`cbtree.h` exports 51 `cbtree_*` symbols covering:
+- **Lifecycle & Defaults:** `cbtree_options_default`, `cbtree_open` (with cross-process `flock()` exclusive/shared locking), `cbtree_close`.
+- **Point Operations:** `cbtree_put`, `cbtree_put_batch`, `cbtree_get`, `cbtree_get_into` (returns `CBTREE_ERR_BUFFER_TOO_SMALL` on truncation), `cbtree_exists`, `cbtree_delete`.
+- **Mixed Atomic WriteBatch:** `cbtree_batch_new`, `cbtree_batch_put`, `cbtree_batch_delete`, `cbtree_batch_count`, `cbtree_batch_clear`, `cbtree_batch_commit` (single compact `WALL` logical WAL frame supporting both `PUT` and `DELETE`), `cbtree_batch_free`.
+- **Bidirectional Pull Iterator & Callback Scans:** `cbtree_iter_new`, `cbtree_iter_seek_first`, `cbtree_iter_seek_last`, `cbtree_iter_seek`, `cbtree_iter_next`, `cbtree_iter_prev`, `cbtree_iter_valid`, `cbtree_iter_key`, `cbtree_iter_val`, `cbtree_iter_free`, plus `cbtree_scan` and `cbtree_prefix_scan`.
+- **Explicit Transactions:** `cbtree_begin` (blocks on `write_mu`), `cbtree_try_begin` (non-blocking), `cbtree_tx_put`, `cbtree_tx_get`, `cbtree_tx_delete`, `cbtree_tx_scan`, `cbtree_tx_prefix_scan`, `cbtree_tx_commit`, `cbtree_tx_rollback`.
+- **Maintenance & Operations:** `cbtree_checkpoint`, `cbtree_sync`, `cbtree_backup` (atomic crash-consistent standalone copy), `cbtree_compact` (online space reclamation & file shrinking), `cbtree_verify`, `cbtree_stats`, `cbtree_wal_info`, `cbtree_dump_tree`.
 
 Key tuning knobs in `CbtreeOptions`:
-- `page_size`: Page size in bytes (`256..65536`, power of 2, default `4096`).
-- `cache_size`: LRU page cache capacity in pages (default `16384`).
-- `auto_checkpoint_frames`: WAL frame threshold for automatic checkpointing (default `10000`).
+- `page_size`: Page size in bytes (`256..65536`, power of 2, `0` => `4096` on create / auto-detect on reopen).
+- `cache_size`: LRU page cache capacity in pages (default `256`).
+- `auto_checkpoint_frames`: WAL frame threshold for automatic checkpointing (default `1000`).
 - `wal_prealloc_bytes`: Preallocated WAL extent size in bytes (e.g., `32 MiB`–`64 MiB` for optimal NVMe `--sync` latency).
-- `disable_sync`: Skips `fdatasync` on commit (survives process `SIGKILL` via OS page cache, does not survive power loss; default `false`).
+- `read_only`: Opens an existing DB read-only with a shared `flock(LOCK_SH | LOCK_NB)`; mutating APIs return `CBTREE_ERR_READ_ONLY` (default `false`).
+- `disable_sync`: Skips `fdatasync` on commit (survives process `SIGKILL` via OS page cache, does not survive power loss; call `cbtree_sync()` to flush on demand; default `false`).
 - `disable_pointer_swizzling`: Disables atomic pointer swizzling (diagnostic/testing flag; default `false`).
 
 ---
 
 ## 8. User-Facing API Limitations & Practical Constraints
 
-Application developers integrating `cbtree` should be aware of the following constraints:
+Application developers integrating `cbtree` should be aware of the following remaining constraints:
 
 ### 8.1 Key & Value Constraints
 - **Non-empty keys up to 512 bytes:** `key == NULL` or `key_len == 0` returns `CBTREE_ERR_KEY_EMPTY`. Maximum key length is `min((page_size - 32) / 4 - 16, 512)` (i.e., **512 bytes** at default 4 KiB pages, down to 40 bytes at 256-byte pages); larger keys return `CBTREE_ERR_KEY_TOO_LARGE`.
@@ -252,18 +259,15 @@ Application developers integrating `cbtree` should be aware of the following con
 - **Values up to 1 GiB:** Empty values (`val_len == 0`) are valid. Maximum value size is `0x3FFFFFFF` (1 GiB - 1 B); larger values return `CBTREE_ERR_VALUE_TOO_LARGE`. Values exceeding half-page inline capacity (`4 + key_len + val_len > (page_size - 32) / 2`, ~2,032 B on 4 KiB pages) are stored in overflow page chains outside the hot leaf cache and incur extra `pread()` + CRC32 work on reads.
 
 ### 8.2 Read & Scan Semantics
-- **Callback-only forward scans:** `cbtree_scan()` and `cbtree_prefix_scan()` use a push-based callback model (`CbtreeScanCallback`) in forward order only. Pull-based iterators (`Seek`/`Next`/`Prev`) and reverse scans are not provided. Range bounds `[start, end]` are always inclusive.
-- **No multi-page MVCC snapshot isolation on scans:** Point lookups (`cbtree_get` / `cbtree_get_into`) are linearizable, whereas concurrent `cbtree_scan()` traversing across leaf boundaries observes a Read-Committed view rather than a frozen point-in-time snapshot.
-- **`cbtree_get_into()` buffer truncation behavior:** If `buf_cap` is smaller than the stored value, `cbtree_get_into()` copies the first `buf_cap` bytes, writes the full true length to `*out_len`, and still returns `CBTREE_OK`. Callers must check `*out_len > buf_cap` and retry with a larger buffer or `cbtree_get()`.
+- **No multi-page MVCC snapshot isolation:** Point lookups (`cbtree_get` / `cbtree_get_into` / `cbtree_exists`) are linearizable. Multi-page traversals (`cbtree_scan` and `CbtreeIter`) provide Read-Committed semantics rather than a frozen point-in-time MVCC snapshot across concurrent writes.
 - **Pure byte-slice KV model:** No built-in TTL/expiration, secondary indexes, partial value updates, or atomic read-modify-write primitives (`CAS`/`INCR`); those must be layered on top via transactions or application locks (as in `cbtree-redis`).
 
-### 8.3 Write, Batch & Transaction Constraints
-- **Single-writer & single active explicit transaction:** `cbtree_begin()` acquires `db->write_mu` until `cbtree_tx_commit()` or `cbtree_tx_rollback()`. While an explicit transaction is active, concurrent calls to `cbtree_put()`, `cbtree_delete()`, or `cbtree_put_batch()` immediately return `CBTREE_ERR_TX_ACTIVE` rather than blocking.
-- **Put-only logical batch API:** `cbtree_put_batch()` accelerates pure batches of `PUT` operations via the compact `WALL` logical WAL. Mixed `PUT` + `DELETE` atomic batches must use explicit transactions (`cbtree_begin` / `cbtree_tx_put` / `cbtree_tx_delete` / `cbtree_tx_commit`), which use physical `WALF` frames.
-- **Cache sizing vs. logical dirty set:** Because `cbtree_put_batch()` enforces the No-Steal invariant, an automatic checkpoint is triggered whenever `logical_dirty_count` reaches 75% of `cache_size`. Setting `cache_size` too small will trigger frequent checkpoints under heavy batch workloads.
+### 8.3 Write & Concurrency Constraints
+- **Single-writer serialization:** Mutating operations (`put`, `put_batch`, `batch_commit`, `delete`, `begin`, `compact`) serialize on `db->write_mu`. Only one explicit `CbtreeTx` can be active at a time (`cbtree_begin()` waits for `write_mu`; `cbtree_try_begin()` returns `CBTREE_ERR_TX_ACTIVE` immediately if busy).
+- **Cache sizing vs. logical dirty set:** Because `cbtree_put_batch()` and `cbtree_batch_commit()` enforce the No-Steal invariant, an automatic checkpoint is triggered whenever `logical_dirty_count` reaches 75% of `cache_size`. Setting `cache_size` too small will trigger frequent checkpoints under heavy batch workloads.
 
 ### 8.4 Process, File & Platform Constraints
-- **Single-process exclusive access:** `cbtree` is thread-safe within a single process (up to `CBTREE_EBR_MAX_SLOTS = 256` concurrent threads), but does **not** coordinate multi-process access via `flock` or shared memory. Never open the same database file for writing from two separate processes simultaneously.
-- **Immutable page size & path limit:** `page_size` is fixed at database creation (reopening with a mismatched non-zero `page_size` returns `CBTREE_ERR_PAGE_SIZE_MISMATCH`; pass `0` to auto-detect). File paths (`db_path`, `wal_path`) are capped at 512 bytes.
+- **Single-writer process exclusivity (`flock`):** `cbtree_open()` acquires a non-blocking `flock()` lock (`LOCK_EX` for read-write, `LOCK_SH` for `read_only = true`) and returns `CBTREE_ERR_LOCKED` on conflict. Multi-process concurrent read-write sharing of the same file is not supported; multiple processes may share read-only access concurrently.
+- **Thread slot limit & immutable page size:** Within a single process, up to `CBTREE_EBR_MAX_SLOTS = 256` concurrent threads are supported. `page_size` is fixed at database creation (reopening with a mismatched non-zero `page_size` returns `CBTREE_ERR_PAGE_SIZE_MISMATCH`; pass `0` or use `cbtree_options_default()` to auto-detect). File paths are capped at 512 bytes.
 - **Platform optimizations:** Core code is portable POSIX C11, while peak performance paths (`AVX2`, `PCLMULQDQ`, `io_uring`, `pwritev2(RWF_DSYNC)`, `fallocate`, and `cbtree-redis`'s `epoll`/`SO_REUSEPORT`) target Linux x86-64.
 

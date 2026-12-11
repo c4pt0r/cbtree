@@ -56,7 +56,10 @@ typedef enum {
     CBTREE_ERR_IO = 10,
     CBTREE_ERR_NOMEM = 11,
     CBTREE_ERR_TX_ACTIVE = 12,
-    CBTREE_ERR_VERIFY = 13
+    CBTREE_ERR_VERIFY = 13,
+    CBTREE_ERR_LOCKED = 14,
+    CBTREE_ERR_READ_ONLY = 15,
+    CBTREE_ERR_BUFFER_TOO_SMALL = 16
 } CbtreeStatus;
 
 typedef enum {
@@ -82,6 +85,7 @@ typedef struct {
     bool disable_pointer_swizzling;  /* true => disable direct parent->child pointer swizzling */
     bool disable_fast_put;           /* true => disable RCU CoW fast-path put */
     bool disable_mmap;               /* true => use pread instead of mmap for DB page reads */
+    bool read_only;                  /* true => open existing DB read-only with shared flock() */
 } CbtreeOptions;
 
 typedef struct {
@@ -132,10 +136,13 @@ typedef bool (*CbtreeScanCallback)(const uint8_t *key, size_t key_len,
 
 typedef struct CbtreeDB CbtreeDB;
 typedef struct CbtreeTx CbtreeTx;
+typedef struct CbtreeWriteBatch CbtreeWriteBatch;
+typedef struct CbtreeIter CbtreeIter;
 
-/* Human-readable names */
+/* Human-readable names & default options */
 const char *cbtree_status_str(CbtreeStatus st);
 const char *cbtree_op_str(CbtreeOpType op);
+CbtreeOptions cbtree_options_default(void);
 
 /* Database lifecycle */
 CbtreeStatus cbtree_open(const char *db_path, const CbtreeOptions *opts, CbtreeDB **out_db);
@@ -160,11 +167,37 @@ CbtreeStatus cbtree_put_batch(CbtreeDB *db,
 CbtreeStatus cbtree_get(CbtreeDB *db, const void *key, size_t key_len,
                         uint8_t **out_val, size_t *out_len);
 
-/* Lock-free zero-malloc read into caller-supplied buffer. Always sets *out_len if non-NULL. */
+/* Lock-free zero-malloc read into caller-supplied buffer. Always sets *out_len if non-NULL.
+ * Returns CBTREE_ERR_BUFFER_TOO_SMALL if buf_cap < actual value length (copies prefix up to buf_cap). */
 CbtreeStatus cbtree_get_into(CbtreeDB *db, const void *key, size_t key_len,
                              void *buf, size_t buf_cap, size_t *out_len);
 
+/* Lock-free existence check without copying value bytes or reading overflow pages. */
+CbtreeStatus cbtree_exists(CbtreeDB *db, const void *key, size_t key_len, bool *out_exists);
+
 CbtreeStatus cbtree_delete(CbtreeDB *db, const void *key, size_t key_len, bool *out_deleted);
+
+/* Mixed atomic WriteBatch (PUT + DELETE in one compact Logical WAL frame). */
+CbtreeWriteBatch *cbtree_batch_new(void);
+void cbtree_batch_clear(CbtreeWriteBatch *batch);
+void cbtree_batch_free(CbtreeWriteBatch *batch);
+CbtreeStatus cbtree_batch_put(CbtreeWriteBatch *batch, const void *key, size_t key_len,
+                              const void *val, size_t val_len);
+CbtreeStatus cbtree_batch_delete(CbtreeWriteBatch *batch, const void *key, size_t key_len);
+size_t cbtree_batch_count(const CbtreeWriteBatch *batch);
+CbtreeStatus cbtree_batch_commit(CbtreeDB *db, const CbtreeWriteBatch *batch);
+
+/* Pull-based bidirectional iterator (Seek / Next / Prev, safe across concurrent writes). */
+CbtreeIter *cbtree_iter_new(CbtreeDB *db);
+void cbtree_iter_free(CbtreeIter *it);
+CbtreeStatus cbtree_iter_seek_first(CbtreeIter *it);
+CbtreeStatus cbtree_iter_seek_last(CbtreeIter *it);
+CbtreeStatus cbtree_iter_seek(CbtreeIter *it, const void *key, size_t key_len);
+CbtreeStatus cbtree_iter_next(CbtreeIter *it);
+CbtreeStatus cbtree_iter_prev(CbtreeIter *it);
+bool cbtree_iter_valid(const CbtreeIter *it);
+const uint8_t *cbtree_iter_key(const CbtreeIter *it, size_t *out_len);
+const uint8_t *cbtree_iter_val(const CbtreeIter *it, size_t *out_len);
 
 /* Inclusive range scan [start, end] (pass NULL for open bound; limit == 0 => unlimited). */
 CbtreeStatus cbtree_scan(CbtreeDB *db, const void *start, size_t start_len,
@@ -174,8 +207,11 @@ CbtreeStatus cbtree_scan(CbtreeDB *db, const void *start, size_t start_len,
 CbtreeStatus cbtree_prefix_scan(CbtreeDB *db, const void *prefix, size_t prefix_len,
                                 size_t limit, CbtreeScanCallback cb, void *user_data);
 
-/* Maintenance, WAL inspection, and full structural verification */
+/* Maintenance, WAL inspection, backup, compaction, and full structural verification */
 CbtreeStatus cbtree_checkpoint(CbtreeDB *db);
+CbtreeStatus cbtree_sync(CbtreeDB *db);
+CbtreeStatus cbtree_backup(CbtreeDB *db, const char *dst_path);
+CbtreeStatus cbtree_compact(CbtreeDB *db);
 CbtreeStatus cbtree_stats(CbtreeDB *db, CbtreeStats *out_stats);
 CbtreeStatus cbtree_wal_info(CbtreeDB *db, CbtreeWALInfo *out_info);
 void cbtree_wal_info_free(CbtreeWALInfo *info);
@@ -184,6 +220,7 @@ CbtreeStatus cbtree_verify(CbtreeDB *db, char *err_buf, size_t err_buf_len);
 
 /* Explicit atomic read-write transactions */
 CbtreeStatus cbtree_begin(CbtreeDB *db, CbtreeTx **out_tx);
+CbtreeStatus cbtree_try_begin(CbtreeDB *db, CbtreeTx **out_tx);
 CbtreeStatus cbtree_tx_put(CbtreeTx *tx, const void *key, size_t key_len,
                            const void *val, size_t val_len);
 CbtreeStatus cbtree_tx_get(CbtreeTx *tx, const void *key, size_t key_len,

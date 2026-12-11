@@ -262,11 +262,9 @@ static bool exec_resp_cmd(CbtreeDB *db, const RespCmd *c, DynBuf *out) {
                                           stack_buf, sizeof(stack_buf), &vlen);
         if (st == CBTREE_ERR_NOT_FOUND) {
             dbuf_append_str(out, "$-1\r\n");
-        } else if (st != CBTREE_OK) {
-            dbuf_append_err(out, cbtree_status_str(st));
-        } else if (vlen <= sizeof(stack_buf)) {
+        } else if (st == CBTREE_OK) {
             dbuf_append_bulk(out, stack_buf, vlen);
-        } else {
+        } else if (st == CBTREE_ERR_BUFFER_TOO_SMALL) {
             uint8_t *big = NULL;
             st = cbtree_get(db, c->args[1].ptr, c->args[1].len, &big, &vlen);
             if (st == CBTREE_OK) {
@@ -275,6 +273,8 @@ static bool exec_resp_cmd(CbtreeDB *db, const RespCmd *c, DynBuf *out) {
             } else {
                 dbuf_append_err(out, cbtree_status_str(st));
             }
+        } else {
+            dbuf_append_err(out, cbtree_status_str(st));
         }
         return true;
     }
@@ -298,9 +298,9 @@ static bool exec_resp_cmd(CbtreeDB *db, const RespCmd *c, DynBuf *out) {
             size_t vlen = 0;
             CbtreeStatus st = cbtree_get_into(db, c->args[i].ptr, c->args[i].len,
                                               stack_buf, sizeof(stack_buf), &vlen);
-            if (st == CBTREE_OK && vlen <= sizeof(stack_buf)) {
+            if (st == CBTREE_OK) {
                 dbuf_append_bulk(out, stack_buf, vlen);
-            } else if (st == CBTREE_OK) {
+            } else if (st == CBTREE_ERR_BUFFER_TOO_SMALL) {
                 uint8_t *big = NULL;
                 if (cbtree_get(db, c->args[i].ptr, c->args[i].len, &big, &vlen) == CBTREE_OK) {
                     dbuf_append_bulk(out, big, vlen);
@@ -352,8 +352,8 @@ static bool exec_resp_cmd(CbtreeDB *db, const RespCmd *c, DynBuf *out) {
         if (c->argc < 2) { dbuf_append_err(out, "wrong number of arguments for 'exists'"); return true; }
         int64_t found = 0;
         for (int i = 1; i < c->argc; i++) {
-            size_t vlen = 0;
-            if (cbtree_get_into(db, c->args[i].ptr, c->args[i].len, NULL, 0, &vlen) == CBTREE_OK) {
+            bool ex = false;
+            if (cbtree_exists(db, c->args[i].ptr, c->args[i].len, &ex) == CBTREE_OK && ex) {
                 found++;
             }
         }
