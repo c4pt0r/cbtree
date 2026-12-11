@@ -1823,7 +1823,8 @@ typedef struct BtNode {
     uint8_t uses_arena;                   /* 50     (1 => has contiguous `arena`) */
     uint8_t has_heap_ptrs;                /* 51     (count of heap-allocated mutations) */
     uint8_t is_flat;                      /* 52     (1 => single-allocation flat slab) */
-    uint8_t _pad[3];                      /* 53..55 */
+    uint8_t _pad;                         /* 53     */
+    uint16_t file_gen;                    /* 54..55 (page-file generation when cached; 0 = tx-private) */
     uint8_t **vals;                       /* 56..63 (LEAF mutable/scan) */
 
     /* --- Cacheline 1 (64 bytes exact): Cold / link / page ID / swizzle back-link --- */
@@ -2149,7 +2150,7 @@ typedef struct {
 typedef struct {
     char db_path[512];
     char wal_path[512];
-    int db_fd;
+    _Atomic int db_fd;            /* Swapped by compaction; lock-free overflow readers load it */
     BtWAL *wal;
     BtMetaPage meta;
     uint32_t page_size;
@@ -2171,6 +2172,9 @@ typedef struct {
     size_t pid_q_len[3];
     size_t pid_q_cap[3];
     bool pid_q_lost[3];           /* Bucket dropped an ID on OOM: block free-list reuse until drained */
+    int *fd_quarantine[3];        /* Pre-compaction db fds, closed once their EBR bucket drains */
+    size_t fd_q_len[3];
+    size_t fd_q_cap[3];
 #if CBTREE_HAVE_LINUX_NVME
     BtIoUring uring;              /* Native Linux io_uring for high-QD NVMe checkpoints */
 #endif
@@ -2178,6 +2182,9 @@ typedef struct {
     struct BtNode *_Atomic root_cache_node;
     /* Bumped (under cache_mu) after every publish that may free pages; read by lock-free readers. */
     alignas(64) _Atomic uint64_t publish_seq;
+    /* Page-file generation (never 0 in its low 16 bits): bumped by compaction, which renumbers every
+     * page. A page ID read from a node stamped with an older generation must not be resolved. */
+    _Atomic uint32_t file_gen;
 } BtPager;
 
 static CbtreeStatus bt_pager_open(const char *db_path, const CbtreeOptions *raw_opts, BtPager **out_pager);
@@ -2208,7 +2215,7 @@ static void bt_pager_publish_node(BtPager *p, CbtreePageID id, BtNode *new_node,
 static BtNode *bt_node_cow_flat_leaf(BtPager *p, const BtNode *src);
 
 /* Reads and CRC32-verifies one overflow page directly without polluting the index LRU cache. */
-static CbtreeStatus bt_pager_read_overflow_page(BtPager *p, CbtreePageID id,
+static CbtreeStatus bt_pager_read_overflow_page(BtPager *p, CbtreePageID id, uint16_t gen,
                                      uint8_t *out_buf, size_t buf_cap,
                                      uint16_t *out_len, CbtreePageID *out_next);
 
@@ -2512,7 +2519,24 @@ static void ebr_drain_quarantine_cb(void *ctx, int bucket) {
     if (p && bucket >= 0 && bucket < 3) {
         p->pid_q_len[bucket] = 0;
         p->pid_q_lost[bucket] = false;
+        for (size_t i = 0; i < p->fd_q_len[bucket]; i++) close(p->fd_quarantine[bucket][i]);
+        p->fd_q_len[bucket] = 0;
     }
+}
+
+/* Defers closing a replaced db fd until lock-free overflow readers that may have loaded it have
+ * left their EBR guard (caller holds cache_mu). On OOM the fd is leaked rather than closed early. */
+static void pager_retire_fd_locked(BtPager *p, int fd) {
+    uint64_t g = atomic_load_explicit(&p->ebr.global_epoch, memory_order_relaxed);
+    int b = (int)(g % 3ULL);
+    if (p->fd_q_len[b] == p->fd_q_cap[b]) {
+        size_t ncap = p->fd_q_cap[b] == 0 ? 4 : p->fd_q_cap[b] * 2;
+        int *nf = realloc(p->fd_quarantine[b], ncap * sizeof(int));
+        if (!nf) return;
+        p->fd_quarantine[b] = nf;
+        p->fd_q_cap[b] = ncap;
+    }
+    p->fd_quarantine[b][p->fd_q_len[b]++] = fd;
 }
 
 /* Quarantines a freed page ID in the CURRENT epoch bucket (caller holds cache_mu). Must run
@@ -3522,6 +3546,7 @@ static BtNode *cache_put_owned(BtPager *p, CbtreePageID id, BtNode *node, Cbtree
     BtPageCache *c = &p->cache;
     BtEbr *ebr = &p->ebr;
     if (out_evicted) *out_evicted = 0;
+    node->file_gen = (uint16_t)atomic_load_explicit(&p->file_gen, memory_order_relaxed);
     BtCacheNode *cn = cache_find(c, id);
     if (cn) {
         BtNode *old = cn->node;
@@ -3911,6 +3936,7 @@ static CbtreeStatus bt_pager_open(const char *db_path, const CbtreeOptions *raw_
     if (!p) return CBTREE_ERR_NOMEM;
     p->db_fd = -1;
     p->opts = norm;
+    atomic_init(&p->file_gen, 1);
 
     int n1 = snprintf(p->db_path, sizeof(p->db_path), "%s", db_path);
     int n2 = snprintf(p->wal_path, sizeof(p->wal_path), "%s.wal", db_path);
@@ -3998,6 +4024,11 @@ static void bt_pager_close(BtPager *p) {
         p->pid_quarantine[b] = NULL;
         p->pid_q_len[b] = 0;
         p->pid_q_cap[b] = 0;
+        for (size_t i = 0; i < p->fd_q_len[b]; i++) close(p->fd_quarantine[b][i]);
+        free(p->fd_quarantine[b]);
+        p->fd_quarantine[b] = NULL;
+        p->fd_q_len[b] = 0;
+        p->fd_q_cap[b] = 0;
     }
     free(p->io_buf);
     free(p->commit_buf);
@@ -4017,6 +4048,18 @@ static void bt_pager_close(BtPager *p) {
         p->db_fd = -1;
     }
     free(p);
+}
+
+/* Private status: a lock-free reader hit a page freed by a concurrent commit, or a page ID from a
+ * file that compaction replaced, and must re-descend. Never returned to API callers (every
+ * lock-free entry point retries or maps it). */
+#define CBTREE_INTERNAL_RETRY 999
+
+/* True iff a page ID read from a node stamped with `gen` may no longer name the same page, because
+ * compaction renumbered the file since. gen 0 marks tx-private nodes, which only writers see, and
+ * writers hold write_mu, which excludes compaction. */
+static inline bool pager_gen_stale(const BtPager *p, uint16_t gen) {
+    return gen != 0 && gen != (uint16_t)atomic_load_explicit(&p->file_gen, memory_order_acquire);
 }
 
 static CbtreeStatus pager_read_raw_page(const BtPager *p, CbtreePageID id, uint8_t *out_buf) {
@@ -4112,6 +4155,22 @@ static CbtreeStatus bt_pager_pin_node(BtPager *p, CbtreePageID id, const BtNode 
     return st;
 }
 
+/* Pins page `id` taken from a node stamped with `gen` (see pager_gen_stale), or returns
+ * CBTREE_INTERNAL_RETRY if the page file was renumbered since. */
+static CbtreeStatus bt_pager_pin_node_gen(BtPager *p, CbtreePageID id, uint16_t gen, const BtNode **out_node) {
+    if (CBTREE_UNLIKELY(id == CBTREE_META_PAGE_ID)) return CBTREE_ERR_CORRUPT_PAGE;
+    pthread_mutex_lock(&p->cache_mu);
+    if (CBTREE_UNLIKELY(pager_gen_stale(p, gen))) {
+        pthread_mutex_unlock(&p->cache_mu);
+        return (CbtreeStatus)CBTREE_INTERNAL_RETRY;
+    }
+    BtNode *n = NULL;
+    CbtreeStatus st = pager_pin_node_locked(p, id, &n);
+    pthread_mutex_unlock(&p->cache_mu);
+    if (st == CBTREE_OK) *out_node = n;
+    return st;
+}
+
 static CbtreeStatus bt_pager_pin_child_mut(BtPager *p, BtNode *parent, size_t cidx, BtNode **out_child) {
     if (CBTREE_LIKELY(parent->swizzled != NULL)) {
         BtNode *sw = atomic_load_explicit(&parent->swizzled[cidx], memory_order_acquire);
@@ -4130,6 +4189,10 @@ static CbtreeStatus bt_pager_pin_child_mut(BtPager *p, BtNode *parent, size_t ci
             *out_child = sw;
             return CBTREE_OK;
         }
+    }
+    if (CBTREE_UNLIKELY(pager_gen_stale(p, parent->file_gen))) {
+        pthread_mutex_unlock(&p->cache_mu);
+        return (CbtreeStatus)CBTREE_INTERNAL_RETRY;
     }
 
     /* Protect `parent` from eviction while loading `child`. */
@@ -4176,6 +4239,10 @@ static CbtreeStatus bt_pager_pin_next_leaf(BtPager *p, const BtNode *leaf, const
         pthread_mutex_unlock(&p->cache_mu);
         *out_next = sw;
         return CBTREE_OK;
+    }
+    if (CBTREE_UNLIKELY(pager_gen_stale(p, leaf->file_gen))) {
+        pthread_mutex_unlock(&p->cache_mu);
+        return (CbtreeStatus)CBTREE_INTERNAL_RETRY;
     }
     if (p->cache.cap >= 2 && p->cache.count >= p->cache.cap) {
         BtCacheNode *lcn = cache_find(&p->cache, leaf->id);
@@ -4226,10 +4293,6 @@ static void bt_pager_publish_node(BtPager *p, CbtreePageID id, BtNode *new_node,
     pthread_mutex_unlock(&p->cache_mu);
 }
 
-/* Private status: a lock-free reader hit a page freed by a concurrent commit and must re-descend.
- * Never returned to API callers (every lock-free entry point retries or maps it). */
-#define CBTREE_INTERNAL_RETRY 999
-
 /* Samples publish_seq before a lock-free read attempt (acquire: orders all subsequent loads). */
 static inline uint64_t read_attempt_begin(BtPager *p) {
     return atomic_load_explicit(&p->publish_seq, memory_order_acquire);
@@ -4252,7 +4315,7 @@ static inline bool overflow_page_id_matches(const uint8_t *raw, CbtreePageID id)
     return hid == 0 || hid == id;
 }
 
-static CbtreeStatus bt_pager_read_overflow_page(BtPager *p, CbtreePageID id,
+static CbtreeStatus bt_pager_read_overflow_page(BtPager *p, CbtreePageID id, uint16_t gen,
                                      uint8_t *out_buf, size_t buf_cap,
                                      uint16_t *out_len, CbtreePageID *out_next) {
     if (id == CBTREE_META_PAGE_ID) return CBTREE_ERR_CORRUPT_PAGE;
@@ -4264,6 +4327,11 @@ static CbtreeStatus bt_pager_read_overflow_page(BtPager *p, CbtreePageID id,
 
     int64_t packed = 0;
     pthread_mutex_lock(&p->cache_mu);
+    if (CBTREE_UNLIKELY(pager_gen_stale(p, gen))) {
+        pthread_mutex_unlock(&p->cache_mu);
+        if (raw != stack_raw) free(raw);
+        return (CbtreeStatus)CBTREE_INTERNAL_RETRY;
+    }
     bool in_wal = wal_index_get(p->wal, id, &packed);
     pthread_mutex_unlock(&p->cache_mu);
 
@@ -4281,8 +4349,10 @@ static CbtreeStatus bt_pager_read_overflow_page(BtPager *p, CbtreePageID id,
             }
         }
     } else {
+        /* Compaction retires (not closes) the fd it replaces, so even a stale fd stays readable. */
+        int fd = atomic_load_explicit(&p->db_fd, memory_order_acquire);
         off_t offset = (off_t)(id * (uint64_t)p->page_size);
-        ssize_t n = bt_pread_full(p->db_fd, raw, p->page_size, offset);
+        ssize_t n = bt_pread_full(fd, raw, p->page_size, offset);
         if (n == (ssize_t)p->page_size) {
             uint32_t want = bt_get_u32(raw + 4);
             if ((BtPageType)raw[0] == CBTREE_PAGE_OVERFLOW && overflow_page_id_matches(raw, id) &&
@@ -4292,9 +4362,19 @@ static CbtreeStatus bt_pager_read_overflow_page(BtPager *p, CbtreePageID id,
         }
     }
 
+    /* The page was read without cache_mu: if compaction swapped the file meanwhile, the bytes may
+     * come from the new file (or a reset WAL), where `id` names an unrelated page. The fallback
+     * re-checks under cache_mu, which also orders this reader after compaction's publish_seq bump. */
+    if (ok && CBTREE_UNLIKELY(pager_gen_stale(p, gen))) ok = false;
+
     if (CBTREE_UNLIKELY(!ok)) {
         /* Fallback under cache_mu (handles concurrent WAL checkpoint/truncation race cleanly). */
         pthread_mutex_lock(&p->cache_mu);
+        if (CBTREE_UNLIKELY(pager_gen_stale(p, gen))) {
+            pthread_mutex_unlock(&p->cache_mu);
+            if (raw != stack_raw) free(raw);
+            return (CbtreeStatus)CBTREE_INTERNAL_RETRY;
+        }
         CbtreeStatus st = pager_read_raw_page(p, id, raw);
         pthread_mutex_unlock(&p->cache_mu);
         if (st != CBTREE_OK) {
@@ -5199,7 +5279,8 @@ static CbtreeStatus free_overflow_chain(BtTxState *ts, CbtreePageID first_id) {
     return CBTREE_OK;
 }
 
-static CbtreeStatus read_overflow_alloc(ReadCtx *ctx, const uint8_t *stub,
+/* `gen` is the file_gen of the leaf holding `stub` (see pager_gen_stale). */
+static CbtreeStatus read_overflow_alloc(ReadCtx *ctx, const uint8_t *stub, uint16_t gen,
                                     uint8_t **out_val, size_t *out_len) {
     uint32_t total_len = bt_get_u32(stub);
     CbtreePageID cur = bt_get_u64(stub + 4);
@@ -5228,7 +5309,7 @@ static CbtreeStatus read_overflow_alloc(ReadCtx *ctx, const uint8_t *stub,
         } else {
             uint16_t dlen = 0;
             CbtreePageID next = 0;
-            CbtreeStatus st = bt_pager_read_overflow_page(ctx->pager, cur,
+            CbtreeStatus st = bt_pager_read_overflow_page(ctx->pager, cur, gen,
                                                       buf + off, total_len - off,
                                                       &dlen, &next);
             if (st != CBTREE_OK) {
@@ -5253,7 +5334,7 @@ static CbtreeStatus read_overflow_alloc(ReadCtx *ctx, const uint8_t *stub,
     return CBTREE_OK;
 }
 
-static CbtreeStatus read_overflow_into(ReadCtx *ctx, const uint8_t *stub,
+static CbtreeStatus read_overflow_into(ReadCtx *ctx, const uint8_t *stub, uint16_t gen,
                                    uint8_t *buf, size_t buf_cap, size_t *out_len) {
     uint32_t total_len = bt_get_u32(stub);
     CbtreePageID cur = bt_get_u64(stub + 4);
@@ -5280,7 +5361,7 @@ static CbtreeStatus read_overflow_into(ReadCtx *ctx, const uint8_t *stub,
             CbtreePageID next = 0;
             uint8_t *dst = (buf && off < buf_cap) ? (buf + off) : NULL;
             size_t cap = (buf && off < buf_cap) ? (buf_cap - off) : 0;
-            CbtreeStatus st = bt_pager_read_overflow_page(ctx->pager, cur, dst, cap, &dlen, &next);
+            CbtreeStatus st = bt_pager_read_overflow_page(ctx->pager, cur, gen, dst, cap, &dlen, &next);
             if (st != CBTREE_OK) return st;
             if (off + dlen > total_len) return CBTREE_ERR_CORRUPT_PAGE;
             off += dlen;
@@ -5377,7 +5458,7 @@ static CbtreeStatus tree_get_into(ReadCtx *ctx, const uint8_t *key, size_t key_l
         BtLeafSlot sl;
         if (!bt_node_find_leaf_slot(leaf, key, key_len, kpfx, &sl)) return CBTREE_ERR_NOT_FOUND;
         if (CBTREE_UNLIKELY(bt_val_is_overflow(sl.raw_vlen))) {
-            return read_overflow_into(ctx, leaf->arena + sl.v_off, buf, buf_cap, out_len);
+            return read_overflow_into(ctx, leaf->arena + sl.v_off, leaf->file_gen, buf, buf_cap, out_len);
         }
         size_t vlen = sl.raw_vlen;
         if (out_len) *out_len = vlen;
@@ -5394,7 +5475,7 @@ static CbtreeStatus tree_get_into(ReadCtx *ctx, const uint8_t *key, size_t key_l
 
     uint16_t raw_vlen = leaf->val_lens[idx];
     if (CBTREE_UNLIKELY(bt_val_is_overflow(raw_vlen))) {
-        return read_overflow_into(ctx, leaf->vals[idx], buf, buf_cap, out_len);
+        return read_overflow_into(ctx, leaf->vals[idx], leaf->file_gen, buf, buf_cap, out_len);
     }
 
     size_t vlen = raw_vlen;
@@ -5437,7 +5518,7 @@ static CbtreeStatus tree_get(ReadCtx *ctx, const uint8_t *key, size_t key_len,
         BtLeafSlot sl;
         if (!bt_node_find_leaf_slot(leaf, key, key_len, kpfx, &sl)) return CBTREE_ERR_NOT_FOUND;
         if (CBTREE_UNLIKELY(bt_val_is_overflow(sl.raw_vlen))) {
-            return read_overflow_alloc(ctx, leaf->arena + sl.v_off, out_val, out_len);
+            return read_overflow_alloc(ctx, leaf->arena + sl.v_off, leaf->file_gen, out_val, out_len);
         }
         size_t vlen = sl.raw_vlen;
         uint8_t *vcopy = malloc(vlen + 1);
@@ -5454,7 +5535,7 @@ static CbtreeStatus tree_get(ReadCtx *ctx, const uint8_t *key, size_t key_len,
 
     uint16_t raw_vlen = leaf->val_lens[idx];
     if (CBTREE_UNLIKELY(bt_val_is_overflow(raw_vlen))) {
-        return read_overflow_alloc(ctx, leaf->vals[idx], out_val, out_len);
+        return read_overflow_alloc(ctx, leaf->vals[idx], leaf->file_gen, out_val, out_len);
     }
 
     size_t vlen = raw_vlen;
@@ -5469,14 +5550,23 @@ static CbtreeStatus tree_get(ReadCtx *ctx, const uint8_t *key, size_t key_len,
 
 /* Resume point for a lock-free scan that hit a concurrently freed overflow page: the key whose
  * value must be re-read (not yet delivered) and the number of entries already delivered. */
+static const uint8_t *iter_leaf_key(const BtNode *leaf, size_t idx, size_t *out_len);
+
 typedef struct {
     uint8_t *key;
     size_t len;
     size_t emitted;
+    bool exclusive; /* resume strictly after `key` (it was already delivered or skipped) */
 } ScanResume;
 
-static CbtreeStatus scan_save_resume(ScanResume *rs, const uint8_t *key, size_t len, size_t emitted) {
+static CbtreeStatus scan_save_resume(ScanResume *rs, const uint8_t *key, size_t len, size_t emitted,
+                                     bool exclusive) {
     if (!rs) return CBTREE_ERR_CORRUPT_PAGE;
+    if (key == rs->key) { /* no progress past the saved resume point */
+        rs->emitted = emitted;
+        return (CbtreeStatus)CBTREE_INTERNAL_RETRY;
+    }
+    rs->exclusive = exclusive;
     uint8_t *k = malloc(len > 0 ? len : 1);
     if (!k) return CBTREE_ERR_NOMEM;
     if (len > 0) memcpy(k, key, len);
@@ -5548,9 +5638,18 @@ static CbtreeStatus tree_scan_impl(ReadCtx *ctx,
     size_t start_idx = 0;
     if (seek_key) {
         start_idx = bt_node_find_leaf(leaf, seek_key, seek_len, seek_pfx, NULL);
+        if (rs && rs->key && rs->exclusive && start_idx < leaf->count) {
+            size_t kl = 0;
+            const uint8_t *k = iter_leaf_key(leaf, start_idx, &kl);
+            if (bt_bytes_cmp(k, kl, rs->key, rs->len) == 0) start_idx++;
+        }
     }
 
     size_t emitted = rs ? rs->emitted : 0;
+    /* Largest key passed so far (delivered, or skipped as < seek_key): resume point if the scan
+     * must restart at a leaf boundary. NULL means the original seek position still applies. */
+    const uint8_t *last_key = (rs && rs->key) ? rs->key : NULL;
+    size_t last_len = (rs && rs->key) ? rs->len : 0;
     while (leaf) {
         CbtreePageID next_id = leaf->next_page;
         uint32_t cnt = leaf->count;
@@ -5573,8 +5672,8 @@ static CbtreeStatus tree_scan_impl(ReadCtx *ctx,
                 if (CBTREE_UNLIKELY(bt_val_is_overflow(sl.raw_vlen))) {
                     uint8_t *ov_buf = NULL;
                     size_t ov_len = 0;
-                    CbtreeStatus ost = read_overflow_alloc(ctx, arena + sl.v_off, &ov_buf, &ov_len);
-                    if (ost == (CbtreeStatus)CBTREE_INTERNAL_RETRY) return scan_save_resume(rs, kp, sl.k_len, emitted);
+                    CbtreeStatus ost = read_overflow_alloc(ctx, arena + sl.v_off, leaf->file_gen, &ov_buf, &ov_len);
+                    if (ost == (CbtreeStatus)CBTREE_INTERNAL_RETRY) return scan_save_resume(rs, kp, sl.k_len, emitted, false);
                     if (ost != CBTREE_OK) return ost;
                     bool cont = cb(kp, sl.k_len, ov_buf, ov_len, user_data);
                     free(ov_buf);
@@ -5588,6 +5687,10 @@ static CbtreeStatus tree_scan_impl(ReadCtx *ctx,
                 if (limit > 0 && emitted >= limit) {
                     return CBTREE_OK;
                 }
+            }
+            if (cnt > start_idx) {
+                last_key = arena + slots[cnt - 1].k_off;
+                last_len = slots[cnt - 1].k_len;
             }
         } else {
             uint8_t *const *keys = leaf->keys;
@@ -5608,14 +5711,21 @@ static CbtreeStatus tree_scan_impl(ReadCtx *ctx,
                 if (CBTREE_UNLIKELY(bt_val_is_overflow(vlens[i]))) {
                     uint8_t *ov_buf = NULL;
                     size_t ov_len = 0;
-                    CbtreeStatus ost = read_overflow_alloc(ctx, vals[i], &ov_buf, &ov_len);
-                    if (ost == (CbtreeStatus)CBTREE_INTERNAL_RETRY) return scan_save_resume(rs, keys[i], klens[i], emitted);
+                    CbtreeStatus ost = read_overflow_alloc(ctx, vals[i], leaf->file_gen, &ov_buf, &ov_len);
+                    if (ost == (CbtreeStatus)CBTREE_INTERNAL_RETRY) return scan_save_resume(rs, keys[i], klens[i], emitted, false);
                     if (ost != CBTREE_OK) return ost;
                     bool cont = cb(keys[i], klens[i], ov_buf, ov_len, user_data);
                     free(ov_buf);
                     if (!cont) return CBTREE_OK;
                     if (i + 1 < cnt) {
-                        ost = ctx_peek_node(ctx, leaf->id, &leaf);
+                        if (ctx->ts == NULL) {
+                            ost = bt_pager_pin_node_gen(ctx->pager, leaf->id, leaf->file_gen, &leaf);
+                            if (ost == (CbtreeStatus)CBTREE_INTERNAL_RETRY) {
+                                return scan_save_resume(rs, keys[i], klens[i], emitted + 1, true);
+                            }
+                        } else {
+                            ost = ctx_peek_node(ctx, leaf->id, &leaf);
+                        }
                         if (ost != CBTREE_OK) return ost;
                         keys = leaf->keys;
                         klens = leaf->key_lens;
@@ -5632,12 +5742,20 @@ static CbtreeStatus tree_scan_impl(ReadCtx *ctx,
                     return CBTREE_OK;
                 }
             }
+            if (cnt > start_idx) {
+                last_key = keys[cnt - 1];
+                last_len = klens[cnt - 1];
+            }
         }
 
         if (next_id == 0) break;
         CbtreeStatus st;
         if (CBTREE_LIKELY(ctx->ts == NULL)) {
             st = bt_pager_pin_next_leaf(ctx->pager, leaf, &leaf);
+            if (st == (CbtreeStatus)CBTREE_INTERNAL_RETRY) {
+                if (!last_key) return st;
+                return scan_save_resume(rs, last_key, last_len, emitted, true);
+            }
         } else {
             st = ctx_peek_node(ctx, next_id, &leaf);
         }
@@ -8044,11 +8162,18 @@ CbtreeStatus cbtree_exists(CbtreeDB *db, const void *key, size_t key_len, bool *
     if (!key || key_len == 0) return CBTREE_ERR_KEY_EMPTY;
     *out_exists = false;
 
-    int slot = bt_ebr_enter(&db->pager->ebr);
     uint32_t kpfx = bt_key_prefix((const uint8_t *)key, key_len);
     BtNode *leaf = NULL;
-    CbtreeStatus st = descend_swizzled_leaf(db->pager, (const uint8_t *)key, key_len, kpfx,
-                                            &leaf, NULL, NULL);
+    int slot;
+    CbtreeStatus st;
+    for (;;) {
+        uint64_t seq0 = read_attempt_begin(db->pager);
+        slot = bt_ebr_enter(&db->pager->ebr);
+        st = descend_swizzled_leaf(db->pager, (const uint8_t *)key, key_len, kpfx, &leaf, NULL, NULL);
+        if (CBTREE_LIKELY(st != (CbtreeStatus)CBTREE_INTERNAL_RETRY)) break;
+        bt_ebr_exit(&db->pager->ebr, slot);
+        if (!read_attempt_should_retry(db->pager, seq0)) return CBTREE_ERR_CORRUPT_PAGE;
+    }
     if (st == CBTREE_ERR_NOT_FOUND) {
         bt_ebr_exit(&db->pager->ebr, slot);
         return CBTREE_OK;
@@ -8390,6 +8515,8 @@ struct CbtreeIter {
     bool valid;
     CbtreePageID leaf_id;
     size_t leaf_idx;
+    uint16_t leaf_gen;   /* file_gen of the leaf `leaf_id` was read from */
+    bool anchor_set;     /* the current API call already moved kbuf to its target key */
     uint8_t *kbuf;
     size_t klen;
     size_t kcap;
@@ -8430,13 +8557,14 @@ static CbtreeStatus iter_load_entry(CbtreeIter *it, const BtNode *leaf, size_t i
     if (kl > 0) memcpy(it->kbuf, kp, kl);
     it->kbuf[kl] = '\0';
     it->klen = kl;
+    it->anchor_set = true;
 
     if (bt_val_is_overflow(raw_vl)) {
         uint32_t total_len = bt_get_u32(vp);
         if (!iter_ensure_buf(&it->vbuf, &it->vcap, total_len)) return CBTREE_ERR_NOMEM;
         ReadCtx rctx = {.pager = it->db->pager, .ts = NULL};
         size_t got = 0;
-        CbtreeStatus st = read_overflow_into(&rctx, vp, it->vbuf, total_len, &got);
+        CbtreeStatus st = read_overflow_into(&rctx, vp, leaf->file_gen, it->vbuf, total_len, &got);
         if (st != CBTREE_OK) return st;
         it->vbuf[got] = '\0';
         it->vlen = got;
@@ -8449,6 +8577,7 @@ static CbtreeStatus iter_load_entry(CbtreeIter *it, const BtNode *leaf, size_t i
     }
 
     it->leaf_id = leaf->id;
+    it->leaf_gen = leaf->file_gen;
     it->leaf_idx = idx;
     it->valid = true;
     return CBTREE_OK;
@@ -8577,7 +8706,7 @@ static CbtreeStatus iter_seek_last_once(CbtreeIter *it) {
     while (st == CBTREE_OK && cur && cur->count == 0) {
         if (cur->prev_page == 0) { cur = NULL; break; }
         const BtNode *prv = NULL;
-        st = bt_pager_pin_node(p, cur->prev_page, &prv);
+        st = bt_pager_pin_node_gen(p, cur->prev_page, cur->file_gen, &prv);
         cur = (BtNode *)prv;
     }
     if (st == CBTREE_OK && cur && cur->count > 0) {
@@ -8615,7 +8744,8 @@ static CbtreeStatus iter_next_once(CbtreeIter *it) {
     int slot = bt_ebr_enter(&p->ebr);
 
     const BtNode *leaf = NULL;
-    CbtreeStatus st = bt_pager_pin_node(p, it->leaf_id, &leaf);
+    /* A stale leaf_gen (compaction renumbered pages) just falls through to the re-seek below. */
+    CbtreeStatus st = bt_pager_pin_node_gen(p, it->leaf_id, it->leaf_gen, &leaf);
     if (st == CBTREE_OK && iter_leaf_matches_cur(it, leaf)) {
         if (it->leaf_idx + 1 < leaf->count) {
             st = iter_load_entry(it, leaf, it->leaf_idx + 1);
@@ -8691,7 +8821,8 @@ static CbtreeStatus iter_prev_once(CbtreeIter *it) {
     int slot = bt_ebr_enter(&p->ebr);
 
     const BtNode *leaf = NULL;
-    CbtreeStatus st = bt_pager_pin_node(p, it->leaf_id, &leaf);
+    /* A stale leaf_gen (compaction renumbered pages) just falls through to the re-seek below. */
+    CbtreeStatus st = bt_pager_pin_node_gen(p, it->leaf_id, it->leaf_gen, &leaf);
     if (st == CBTREE_OK && iter_leaf_matches_cur(it, leaf)) {
         if (it->leaf_idx > 0) {
             st = iter_load_entry(it, leaf, it->leaf_idx - 1);
@@ -8700,7 +8831,7 @@ static CbtreeStatus iter_prev_once(CbtreeIter *it) {
         }
         while (leaf->prev_page != 0) {
             const BtNode *prv = NULL;
-            st = bt_pager_pin_node(p, leaf->prev_page, &prv);
+            st = bt_pager_pin_node_gen(p, leaf->prev_page, leaf->file_gen, &prv);
             if (st != CBTREE_OK) {
                 it->valid = false;
                 bt_ebr_exit(&p->ebr, slot);
@@ -8740,7 +8871,7 @@ static CbtreeStatus iter_prev_once(CbtreeIter *it) {
         it->valid = false;
         while (cur_l->prev_page != 0) {
             const BtNode *prv = NULL;
-            st = bt_pager_pin_node(p, cur_l->prev_page, &prv);
+            st = bt_pager_pin_node_gen(p, cur_l->prev_page, cur_l->file_gen, &prv);
             if (st != CBTREE_OK) break;
             cur_l = prv;
             if (cur_l->count > 0) {
@@ -8789,7 +8920,7 @@ static CbtreeStatus iter_reseek_once(CbtreeIter *it, bool forward) {
             } else {
                 const BtNode *cur = leaf;
                 while (cur->prev_page != 0) {
-                    st = bt_pager_pin_node(p, cur->prev_page, &cur);
+                    st = bt_pager_pin_node_gen(p, cur->prev_page, cur->file_gen, &cur);
                     if (st != CBTREE_OK) break;
                     if (cur->count > 0) {
                         st = iter_load_entry(it, cur, cur->count - 1);
@@ -8803,48 +8934,57 @@ static CbtreeStatus iter_reseek_once(CbtreeIter *it, bool forward) {
     return st;
 }
 
-/* Maps the private retry status of one iterator step into re-seeks until a concurrent commit
- * that freed an overflow chain has published (see read_attempt_should_retry). */
-static CbtreeStatus iter_finish(CbtreeIter *it, CbtreeStatus st, uint64_t seq0, bool forward) {
-    while (st == (CbtreeStatus)CBTREE_INTERNAL_RETRY) {
+typedef enum { ITER_OP_FIRST, ITER_OP_LAST, ITER_OP_SEEK, ITER_OP_NEXT, ITER_OP_PREV } IterOp;
+
+static CbtreeStatus iter_step_once(CbtreeIter *it, IterOp op, const void *key, size_t key_len,
+                                   bool was_valid) {
+    /* Once this call moved kbuf to its target key (and then failed reading it), re-seek there. */
+    if (it->anchor_set) return iter_reseek_once(it, op != ITER_OP_LAST && op != ITER_OP_PREV);
+    switch (op) {
+        case ITER_OP_FIRST: return iter_seek_first_once(it);
+        case ITER_OP_LAST: return iter_seek_last_once(it);
+        case ITER_OP_SEEK: return iter_seek_once(it, key, key_len);
+        case ITER_OP_NEXT: it->valid = was_valid; return iter_next_once(it);
+        default: it->valid = was_valid; return iter_prev_once(it);
+    }
+}
+
+/* Runs one iterator step, repeating it while it hits a page freed by a concurrent commit or
+ * renumbered by compaction (see read_attempt_should_retry). Until the step loads a new entry,
+ * kbuf and leaf_id still describe the starting position, so the step itself is repeated. */
+static CbtreeStatus iter_step(CbtreeIter *it, IterOp op, const void *key, size_t key_len) {
+    if (!it) return CBTREE_ERR_INVALID_ARG;
+    bool was_valid = it->valid;
+    it->anchor_set = false;
+    for (;;) {
+        uint64_t seq0 = read_attempt_begin(it->db->pager);
+        CbtreeStatus st = iter_step_once(it, op, key, key_len, was_valid);
+        if (CBTREE_LIKELY(st != (CbtreeStatus)CBTREE_INTERNAL_RETRY)) return st;
         if (!read_attempt_should_retry(it->db->pager, seq0)) {
             it->valid = false;
             return CBTREE_ERR_CORRUPT_PAGE;
         }
-        seq0 = read_attempt_begin(it->db->pager);
-        st = iter_reseek_once(it, forward);
     }
-    return st;
 }
 
 CbtreeStatus cbtree_iter_seek_first(CbtreeIter *it) {
-    if (!it) return CBTREE_ERR_INVALID_ARG;
-    uint64_t seq0 = read_attempt_begin(it->db->pager);
-    return iter_finish(it, iter_seek_first_once(it), seq0, true);
+    return iter_step(it, ITER_OP_FIRST, NULL, 0);
 }
 
 CbtreeStatus cbtree_iter_seek_last(CbtreeIter *it) {
-    if (!it) return CBTREE_ERR_INVALID_ARG;
-    uint64_t seq0 = read_attempt_begin(it->db->pager);
-    return iter_finish(it, iter_seek_last_once(it), seq0, false);
+    return iter_step(it, ITER_OP_LAST, NULL, 0);
 }
 
 CbtreeStatus cbtree_iter_seek(CbtreeIter *it, const void *key, size_t key_len) {
-    if (!it) return CBTREE_ERR_INVALID_ARG;
-    uint64_t seq0 = read_attempt_begin(it->db->pager);
-    return iter_finish(it, iter_seek_once(it, key, key_len), seq0, true);
+    return iter_step(it, ITER_OP_SEEK, key, key_len);
 }
 
 CbtreeStatus cbtree_iter_next(CbtreeIter *it) {
-    if (!it) return CBTREE_ERR_INVALID_ARG;
-    uint64_t seq0 = read_attempt_begin(it->db->pager);
-    return iter_finish(it, iter_next_once(it), seq0, true);
+    return iter_step(it, ITER_OP_NEXT, NULL, 0);
 }
 
 CbtreeStatus cbtree_iter_prev(CbtreeIter *it) {
-    if (!it) return CBTREE_ERR_INVALID_ARG;
-    uint64_t seq0 = read_attempt_begin(it->db->pager);
-    return iter_finish(it, iter_prev_once(it), seq0, false);
+    return iter_step(it, ITER_OP_PREV, NULL, 0);
 }
 
 /* ==================== Online Backup & Compaction ==================== */
@@ -9015,32 +9155,43 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
         return st;
     }
 
+    /* Lock the compacted file before it replaces db_path, so no other process can open and lock
+     * the new inode in between. */
+    int new_fd = open(tmp_db_path, O_RDWR);
+    if (new_fd < 0 || flock(new_fd, LOCK_EX | LOCK_NB) != 0) {
+        if (new_fd >= 0) close(new_fd);
+        unlink(tmp_db_path);
+        pthread_mutex_unlock(&db->write_mu);
+        return CBTREE_ERR_IO;
+    }
+    (void)posix_fadvise(new_fd, 0, 0, POSIX_FADV_RANDOM);
+
     /* Swap compacted DB file into place under cache_mu, retiring all old cached nodes via EBR. */
     pthread_mutex_lock(&p->cache_mu);
     if (rename(tmp_db_path, p->db_path) != 0) {
         pthread_mutex_unlock(&p->cache_mu);
+        close(new_fd);
         unlink(tmp_db_path);
         pthread_mutex_unlock(&db->write_mu);
         return CBTREE_ERR_IO;
     }
     if (!p->opts.disable_sync) sync_parent_dir(p->db_path);
 
-    int new_fd = open(p->db_path, O_RDWR);
-    if (new_fd < 0) {
-        pthread_mutex_unlock(&p->cache_mu);
-        pthread_mutex_unlock(&db->write_mu);
-        return CBTREE_ERR_IO;
-    }
-    (void)flock(new_fd, LOCK_EX | LOCK_NB);
-    (void)posix_fadvise(new_fd, 0, 0, POSIX_FADV_RANDOM);
-
     if (p->db_mmap) {
         munmap((void *)p->db_mmap, p->db_mmap_len);
         p->db_mmap = NULL;
         p->db_mmap_len = 0;
     }
-    close(p->db_fd);
-    p->db_fd = new_fd;
+    /* Every page ID changed meaning. Lock-free readers may still hold old nodes (EBR) and must not
+     * resolve their child/next/overflow IDs against the new file: bump the generation stamped on
+     * cached nodes before publishing the new fd, and keep the old fd open (a reader may have
+     * loaded it for a lock-free pread) until its EBR grace period ends. */
+    uint32_t gen = atomic_load_explicit(&p->file_gen, memory_order_relaxed) + 1;
+    if ((uint16_t)gen == 0) gen++;
+    atomic_store_explicit(&p->file_gen, gen, memory_order_release);
+    int old_fd = atomic_load_explicit(&p->db_fd, memory_order_relaxed);
+    atomic_store_explicit(&p->db_fd, new_fd, memory_order_release);
+    pager_retire_fd_locked(p, old_fd);
 
     /* Evict & EBR-retire all cached nodes from the pre-compaction file. */
     atomic_store_explicit(&p->root_cache_node, NULL, memory_order_release);
@@ -9052,6 +9203,9 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
     p->meta = new_meta;
     pager_remap_db_locked(p);
     st = bt_wal_reset(p->wal, p->page_size, p->meta.checkpoint_epoch + 1, !p->opts.disable_sync);
+    /* Readers that hit a stale generation detect it under cache_mu, i.e. after this bump, so they
+     * re-descend from the new root instead of reporting corruption. */
+    atomic_fetch_add_explicit(&p->publish_seq, 1, memory_order_release);
     bt_ebr_try_reclaim(&p->ebr);
     pthread_mutex_unlock(&p->cache_mu);
 

@@ -2562,6 +2562,199 @@ static void test_issue9_backup_read_only_and_stale_wal(void) {
     tests_run++;
 }
 
+/* Issue #10 helpers: key i holds a 6000-byte overflow value of byte (i % 251) when i % 10 == 0,
+ * else "v<i>"; keys with i % 3 == 0 are deleted so compaction renumbers every page. */
+enum { I10_N = 2000, I10_BIG = 6000 };
+
+static bool issue10_live(int i) { return i % 3 != 0; }
+
+static bool issue10_val_ok(int i, const uint8_t *v, size_t vl) {
+    if (i % 10 == 0) {
+        if (vl != I10_BIG) return false;
+        for (size_t j = 0; j < vl; j++) {
+            if (v[j] != (uint8_t)(i % 251)) return false;
+        }
+        return true;
+    }
+    char want[16];
+    int wl = snprintf(want, sizeof(want), "v%05d", i);
+    return vl == (size_t)wl && memcmp(v, want, vl) == 0;
+}
+
+static void issue10_fill(CbtreeDB *db) {
+    uint8_t *big = malloc(I10_BIG);
+    for (int i = 0; i < I10_N; i++) {
+        char k[16], v[16];
+        snprintf(k, sizeof(k), "k%05d", i);
+        if (i % 10 == 0) {
+            memset(big, i % 251, I10_BIG);
+            ASSERT_OK(cbtree_put(db, k, strlen(k), big, I10_BIG));
+        } else {
+            snprintf(v, sizeof(v), "v%05d", i);
+            ASSERT_OK(cbtree_put(db, k, strlen(k), v, strlen(v)));
+        }
+    }
+    free(big);
+    for (int i = 0; i < I10_N; i += 3) {
+        char k[16];
+        snprintf(k, sizeof(k), "k%05d", i);
+        ASSERT_OK(cbtree_delete(db, k, strlen(k), NULL));
+    }
+    ASSERT_OK(cbtree_checkpoint(db));
+}
+
+typedef struct {
+    CbtreeDB *db;
+    int next;       /* smallest live index not yet seen */
+    int seen;
+    int bad;
+    bool compact;   /* compact from inside the callback at a few points */
+} Issue10Scan;
+
+static bool issue10_scan_cb(const uint8_t *k, size_t kl, const uint8_t *v, size_t vl, void *ud) {
+    Issue10Scan *s = (Issue10Scan *)ud;
+    while (s->next < I10_N && !issue10_live(s->next)) s->next++;
+    char want[16];
+    int wl = snprintf(want, sizeof(want), "k%05d", s->next);
+    if (kl != (size_t)wl || memcmp(k, want, kl) != 0 || !issue10_val_ok(s->next, v, vl)) {
+        s->bad++;
+        return false;
+    }
+    s->next++;
+    s->seen++;
+    if (s->compact && (s->seen == 50 || s->seen == 400 || s->seen == 1000)) {
+        if (cbtree_compact(s->db) != CBTREE_OK) s->bad++;
+    }
+    return true;
+}
+
+static int issue10_live_count(void) {
+    int n = 0;
+    for (int i = 0; i < I10_N; i++) n += issue10_live(i);
+    return n;
+}
+
+/* Issue #10: compaction renumbers pages while a lock-free scan (here: its own callback) and an
+ * iterator still hold nodes from the old file; they must not follow old IDs into the new file. */
+static void test_issue10_compact_under_reader(void) {
+    for (int sw = 0; sw < 2; sw++) {
+        char path[256];
+        make_temp_db_path(path, sizeof(path), "issue10");
+        CbtreeOptions opts = cbtree_options_default();
+        opts.cache_size = 32;
+        opts.disable_sync = true;
+        opts.disable_pointer_swizzling = (sw == 0);
+
+        CbtreeDB *db = NULL;
+        ASSERT_OK(cbtree_open(path, &opts, &db));
+        issue10_fill(db);
+
+        Issue10Scan s = {.db = db, .compact = true};
+        ASSERT_OK(cbtree_scan(db, NULL, 0, NULL, 0, 0, issue10_scan_cb, &s));
+        ASSERT_TRUE(s.bad == 0);
+        ASSERT_TRUE(s.seen == issue10_live_count());
+
+        /* Iterator positioned before a compaction keeps stepping correctly in both directions. */
+        CbtreeIter *it = cbtree_iter_new(db);
+        ASSERT_TRUE(it != NULL);
+        ASSERT_OK(cbtree_iter_seek(it, "k01000", 6));
+        ASSERT_TRUE(cbtree_iter_valid(it));
+        ASSERT_OK(cbtree_compact(db));
+        int expect[] = {1001, 1003, 1004, 1006};
+        for (int j = 0; j < 4; j++) {
+            ASSERT_OK(cbtree_iter_next(it));
+            ASSERT_TRUE(cbtree_iter_valid(it));
+            size_t kl = 0, vl = 0;
+            const uint8_t *k = cbtree_iter_key(it, &kl);
+            const uint8_t *v = cbtree_iter_val(it, &vl);
+            char want[16];
+            snprintf(want, sizeof(want), "k%05d", expect[j]);
+            ASSERT_TRUE(kl == 6 && memcmp(k, want, 6) == 0 && issue10_val_ok(expect[j], v, vl));
+            ASSERT_OK(cbtree_compact(db));
+        }
+        ASSERT_OK(cbtree_iter_prev(it));
+        size_t kl = 0;
+        const uint8_t *k = cbtree_iter_key(it, &kl);
+        ASSERT_TRUE(cbtree_iter_valid(it) && kl == 6 && memcmp(k, "k01004", 6) == 0);
+        cbtree_iter_free(it);
+
+        char err[256];
+        ASSERT_OK(cbtree_verify(db, err, sizeof(err)));
+        ASSERT_OK(cbtree_close(db));
+        cleanup_db_files(path);
+    }
+    tests_run++;
+}
+
+typedef struct {
+    CbtreeDB *db;
+    _Atomic int *stop;
+    _Atomic int *bad;
+} Issue10Reader;
+
+static void *issue10_reader_fn(void *arg) {
+    Issue10Reader *a = (Issue10Reader *)arg;
+    uint8_t *buf = malloc(I10_BIG);
+    unsigned r = 1;
+    while (!atomic_load_explicit(a->stop, memory_order_acquire)) {
+        r = r * 1103515245u + 12345u;
+        int i = (int)((r >> 8) % I10_N);
+        char k[16];
+        snprintf(k, sizeof(k), "k%05d", i);
+        size_t vl = 0;
+        CbtreeStatus st = cbtree_get_into(a->db, k, strlen(k), buf, I10_BIG, &vl);
+        if (issue10_live(i) ? (st != CBTREE_OK || !issue10_val_ok(i, buf, vl))
+                            : st != CBTREE_ERR_NOT_FOUND) {
+            atomic_fetch_add(a->bad, 1);
+        }
+        if ((r & 15u) == 0) {
+            Issue10Scan s = {.db = a->db};
+            if (cbtree_scan(a->db, NULL, 0, NULL, 0, 0, issue10_scan_cb, &s) != CBTREE_OK ||
+                s.bad != 0 || s.seen != issue10_live_count()) {
+                atomic_fetch_add(a->bad, 1);
+            }
+        }
+    }
+    free(buf);
+    return NULL;
+}
+
+/* Issue #10 (concurrent): readers on other threads while the main thread compacts repeatedly. */
+static void test_issue10_compact_concurrent_readers(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "issue10c");
+    CbtreeOptions opts = cbtree_options_default();
+    opts.cache_size = 32;
+    opts.disable_sync = true;
+    opts.disable_pointer_swizzling = true;
+
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    issue10_fill(db);
+
+    enum { NR = 4 };
+    pthread_t th[NR];
+    _Atomic int stop = 0, bad = 0;
+    Issue10Reader arg = {.db = db, .stop = &stop, .bad = &bad};
+    for (int i = 0; i < NR; i++) ASSERT_TRUE(pthread_create(&th[i], NULL, issue10_reader_fn, &arg) == 0);
+    for (int c = 0; c < 40; c++) {
+        /* Rewrite a value in place so every compaction produces a differently laid out file. */
+        char k[16], v[16];
+        int i = 30 * c + 1; /* live, short value */
+        snprintf(k, sizeof(k), "k%05d", i);
+        snprintf(v, sizeof(v), "v%05d", i);
+        ASSERT_OK(cbtree_put(db, k, strlen(k), v, strlen(v)));
+        ASSERT_OK(cbtree_compact(db));
+    }
+    atomic_store_explicit(&stop, 1, memory_order_release);
+    for (int i = 0; i < NR; i++) pthread_join(th[i], NULL);
+    ASSERT_TRUE(atomic_load(&bad) == 0);
+
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
 int main(void) {
     test_crc32_pclmul_matches_reference();
     test_basic_crud_and_validation();
@@ -2602,6 +2795,8 @@ int main(void) {
     test_issue6_more_than_256_live_threads();
     test_issue7_put_delete_after_batch_no_checkpoint();
     test_issue9_backup_read_only_and_stale_wal();
+    test_issue10_compact_under_reader();
+    test_issue10_compact_concurrent_readers();
 
     printf("ALL %d CBTREE LIBRARY TESTS PASSED!\n", tests_run);
     return 0;
