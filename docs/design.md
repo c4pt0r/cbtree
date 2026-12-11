@@ -157,18 +157,27 @@ Readers (`cbtree_get`, `cbtree_get_into`, `cbtree_scan`, `cbtree_prefix_scan`) *
 - Each thread obtains a TLS slot index `0..255` via `get_thread_slot()`, updating `g_ebr_high_water`.
 - `bt_ebr_enter()`: loads `global_epoch` (`acquire`), stores to `slots[idx].epoch` with **`memory_order_seq_cst`** (prevents Store-Load reordering with subsequent pointer loads).
 - `bt_ebr_exit()`: stores `CBTREE_EBR_INACTIVE` (`UINT64_MAX`) with `memory_order_release`.
+- Threads beyond `CBTREE_EBR_MAX_SLOTS` simultaneously live threads never share a slot: they get `CBTREE_EBR_OVERFLOW_SLOT` and are counted in `overflow_readers` (`seq_cst` RMW). `bt_ebr_try_reclaim()` does not advance the epoch while that counter is non-zero.
 - `bt_ebr_retire()`: appends pointer to `retired[g % 3]`. Every 64 retirements (when `retired_count >= reclaim_threshold`), calls `bt_ebr_try_reclaim()`, which scans only `slots[0 .. g_ebr_high_water - 1]`. If all active threads have `epoch >= g`, advances `global_epoch` to `g + 1` (`seq_cst`) and drains `retired[(g + 2) % 3]` (which is two epochs old and guaranteed unreachable).
 
 ### 4.4 Lock-Free Parallel Overflow Reads
 
 ```text
 Reader Thread:
+  0. seq0 = publish_seq (acquire)
   1. lock(cache_mu) -> wal_index_get(id, &packed) -> unlock(cache_mu)   [~10 ns]
   2. pread(in_wal ? wal_fd : db_fd, stack_raw[4096], offset)            [parallel]
-  3. verify page_type == OVERFLOW && page_checksum(stack_raw) == want   [parallel PCLMULQDQ]
-  4. if mismatch (concurrent checkpoint truncated WAL):
+  3. verify page_type == OVERFLOW && header page_id (bytes 24..31) == id
+     && page_checksum(stack_raw) == want                                [parallel PCLMULQDQ]
+  4. if mismatch (concurrent checkpoint reset/reused the WAL offset):
        lock(cache_mu) -> pager_read_raw_page(id, stack_raw) -> unlock(cache_mu)
+  5. if that page is FREE (chain freed by a concurrent commit): private CBTREE_INTERNAL_RETRY
+       -> retry from the root if publish_seq != seq0, else CBTREE_ERR_CORRUPT_PAGE
 ```
+
+- **Single publish section:** `bt_tx_state_commit()` appends the WAL frames and publishes the new nodes in **one** `cache_mu` critical section, then bumps `publish_seq`. A reader that sees a FREE page while `publish_seq` is unchanged therefore found a corrupt tree, not a race.
+- **Page-ID quarantine:** page IDs freed by a transaction are quarantined in the current EBR bucket only **after** the publish has unlinked the nodes referencing them (`pager_publish_done_locked`). They are never reused within the freeing transaction, and they become reusable once that bucket drains (two epoch advances). A reused ID can therefore never be observed by a reader that still holds an old leaf.
+- **Retry everywhere:** `cbtree_get`/`get_into` retry from the root; `cbtree_scan`/`prefix_scan` resume at the undelivered key (`ScanResume`); iterators re-seek to the current key (`iter_reseek_once`). The private status never reaches API callers.
 
 ---
 
@@ -177,16 +186,17 @@ Reader Thread:
 ### 5.1 Single Write vs Batch Write
 
 - **`cbtree_put()`**: Uses a swizzled fast path when the target leaf is flat and does not split (`bt_node_cow_flat_leaf` + `try_flat_leaf_put`), appending a compact `WALF` frame and publishing directly. Falls back to `BtTxState` for splits/overflows.
+- **WAL ordering rule:** within one epoch, physical `WALF` frames must never follow logical `WALL` records, because recovery applies the WALF overlay first and then replays WALL. While logical dirty pages exist, `cbtree_put()` and `cbtree_delete()` therefore stay on the logical path (`cbtree_put_batch(…, 1)` / `logical_delete_locked`) instead of checkpointing. Only explicit transactions and overflow values (which need physical frames) checkpoint first.
 - **`cbtree_put_batch()`**:
   1. If any value requires overflow pages, executes inside a single `cbtree_begin`/`cbtree_tx_commit` transaction.
   2. Otherwise, for `count > 512`, performs a stable 2-pass 16-bit radix sort on key prefixes (`items[0..511]` are stack-allocated for smaller batches).
-  3. Acquires `write_mu`; triggers checkpoint if `logical_dirty_count >= 0.75 * cache.cap` (enforcing **No-Steal**).
-  4. Appends a single `WALL` logical batch frame to WAL.
-  5. Applies all keys under a single hoisted `bt_ebr_enter/exit` guard using:
+  3. Acquires `write_mu`; triggers checkpoint if `logical_dirty_count + count >= 0.75 * cache.cap` (enforcing **No-Steal**).
+  4. Applies all keys into a private `BtTxState` under a single hoisted `bt_ebr_enter/exit` guard using:
      - `cursor_leaf` O(1) fast path when the next key falls strictly inside the previous leaf's bounds;
      - swizzled descent + `bt_node_cow_flat_leaf` + `try_flat_leaf_put` (overwriting equal/smaller values in-place inside the private CoW copy);
      - `tx_unflatten_node` + `tree_put_ex` fallback only when a leaf splits.
-  6. Publishes dirty flat leaves zero-copy into LRU cache (`bt_tx_state_publish_logical`), re-swizzling parents via integer `hint_parent_id` lookup, and records dirty IDs in `logical_dirty`.
+  5. If the resulting dirty pages would exceed `cache.cap`, commits them as one physical `WALF` transaction instead (after a checkpoint if logical dirty pages exist). The integer parent hints stashed in `swizzle_parent` are cleared before nodes enter the cache.
+  6. Otherwise appends a single `WALL` logical batch frame, then publishes dirty flat leaves zero-copy into the LRU cache (`bt_tx_state_publish_logical`), re-swizzling parents via integer `hint_parent_id` lookup, and records dirty IDs in `logical_dirty`.
   7. Releases `write_mu` and calls `bt_wal_wait_durable(wal, next_lsn)` if `!disable_sync`.
 
 ### 5.2 Adaptive WAL Group Commit (`bt_wal_wait_durable`)
@@ -204,8 +214,13 @@ Checkpoint (under write_mu + cache_mu):
   2. Write dirty pages sequentially to <db>.dw + fdatasync(<db>.dw).
   3. Flush dirty pages to <db> in parallel via native io_uring (QD=64) + fdatasync(<db>).
   4. Encode & write Meta Page (checkpoint_epoch += 1, checkpoint_lsn = last_lsn) + RWF_DSYNC.
-  5. Remap read-only db_mmap, clear logical_dirty, reset WAL with new salt = epoch + 1.
-  6. unlink(<db>.dw).
+  5. Remap read-only db_mmap, clear logical_dirty, shrink any No-Steal cache over-commit, reset WAL with new salt = epoch + 1.
+  6. unlink(<db>.dw) + fsync(parent dir).
+
+Fail-stop: any failed fsync / RWF_DSYNC write (WAL, DB, DW, meta) or DB page write poisons the handle
+(`wal->io_failed`). Every mutating API and checkpoint then returns CBTREE_ERR_IO before touching
+state, because a later fsync could falsely succeed after the kernel dropped dirty pages. Reads keep
+working; reopen to recover from the WAL.
 
 Recovery on cbtree_open():
   1. If <db>.dw exists and has valid magic/checksum -> replay <db>.dw into <db> + fdatasync, unlink <db>.dw.
@@ -236,7 +251,7 @@ Recovery on cbtree_open():
 - **Mixed Atomic WriteBatch:** `cbtree_batch_new`, `cbtree_batch_put`, `cbtree_batch_delete`, `cbtree_batch_count`, `cbtree_batch_clear`, `cbtree_batch_commit` (single compact `WALL` logical WAL frame supporting both `PUT` and `DELETE`), `cbtree_batch_free`.
 - **Bidirectional Pull Iterator & Callback Scans:** `cbtree_iter_new`, `cbtree_iter_seek_first`, `cbtree_iter_seek_last`, `cbtree_iter_seek`, `cbtree_iter_next`, `cbtree_iter_prev`, `cbtree_iter_valid`, `cbtree_iter_key`, `cbtree_iter_val`, `cbtree_iter_free`, plus `cbtree_scan` and `cbtree_prefix_scan`.
 - **Explicit Transactions:** `cbtree_begin` (blocks on `write_mu`), `cbtree_try_begin` (non-blocking), `cbtree_tx_put`, `cbtree_tx_get`, `cbtree_tx_delete`, `cbtree_tx_scan`, `cbtree_tx_prefix_scan`, `cbtree_tx_commit`, `cbtree_tx_rollback`.
-- **Maintenance & Operations:** `cbtree_checkpoint`, `cbtree_sync`, `cbtree_backup` (atomic crash-consistent standalone copy), `cbtree_compact` (online space reclamation & file shrinking), `cbtree_verify`, `cbtree_stats`, `cbtree_wal_info`, `cbtree_dump_tree`.
+- **Maintenance & Operations:** `cbtree_checkpoint`, `cbtree_sync`, `cbtree_backup` (atomic crash-consistent standalone copy; a read-only handle also copies the WAL, since it cannot checkpoint, and stale `<dst>.wal`/`.dw` files are removed), `cbtree_compact` (online space reclamation & file shrinking), `cbtree_verify`, `cbtree_stats`, `cbtree_wal_info`, `cbtree_dump_tree`.
 
 Key tuning knobs in `CbtreeOptions`:
 - `page_size`: Page size in bytes (`256..65536`, power of 2, `0` => `4096` on create / auto-detect on reopen).
@@ -265,10 +280,11 @@ Application developers integrating `cbtree` should be aware of the following rem
 ### 8.3 Write & Concurrency Constraints
 - **Single-writer serialization & explicit transaction rules:** Mutating operations (`put`, `put_batch`, `batch_commit`, `delete`, `begin`, `compact`) serialize on `db->write_mu`. `cbtree_begin()` holds `write_mu` until `cbtree_tx_commit()` or `cbtree_tx_rollback()` (so concurrent writer threads block until the transaction finishes; use `cbtree_try_begin()` for non-blocking acquire). Do not call auto-commit write APIs on the same thread while holding an open `CbtreeTx` (would self-deadlock), and always commit/rollback on the same thread that called `cbtree_begin()`.
 - **Checkpoint lock scope:** Cached/swizzled reads remain lock-free during `fdatasync` and checkpoints, whereas cache misses and overflow page reads briefly acquire `cache_mu` and will wait while an active checkpoint holds `cache_mu`.
-- **Cache sizing vs. logical dirty set:** `cbtree_put_batch()` and `cbtree_batch_commit()` enforce the No-Steal invariant; batches whose size could exceed 75% of `cache_size` automatically route to the atomic `WALF` transactional path so cache eviction can never lose dirty pages.
+- **Cache sizing vs. logical dirty set:** `cbtree_put_batch()` and `cbtree_batch_commit()` enforce the No-Steal invariant; batches whose size could exceed 75% of `cache_size` automatically route to the atomic `WALF` transactional path. As a last line of defence the cache never evicts an uncheckpointed logical dirty page: if every resident page is dirty (for example when replaying a WAL written with a larger `cache_size`), it temporarily over-commits beyond `cache_size` and shrinks back once pages become clean.
+- **Durability failures are fail-stop:** after any fsync/dsync failure the handle rejects all writes with `CBTREE_ERR_IO` (see §5.3); close and reopen to recover.
 
 ### 8.4 Process, File & Platform Constraints
 - **Single-writer process exclusivity (`flock`):** `cbtree_open()` acquires a non-blocking `flock()` lock (`LOCK_EX` for read-write, `LOCK_SH` for `read_only = true`) and returns `CBTREE_ERR_LOCKED` on conflict. Multi-process concurrent read-write sharing of the same file is not supported; multiple processes may share read-only access concurrently.
-- **Live thread limit & immutable page size:** Within a single process, up to `CBTREE_EBR_MAX_SLOTS = 256` *simultaneously live* threads are supported (exiting threads automatically recycle their slot via `pthread_key_t`, and nested EBR entries such as `cbtree_get` inside a `cbtree_scan` callback are supported). `page_size` is fixed at database creation (reopening with a mismatched non-zero `page_size` returns `CBTREE_ERR_PAGE_SIZE_MISMATCH`; pass `0` or use `cbtree_options_default()` to auto-detect). File paths are capped at 512 bytes.
+- **Live thread limit & immutable page size:** Within a single process, up to `CBTREE_EBR_MAX_SLOTS = 256` *simultaneously live* threads get private EBR slots (exiting threads automatically recycle their slot via `pthread_key_t`, and nested EBR entries such as `cbtree_get` inside a `cbtree_scan` callback are supported). Additional live threads remain safe, but while any of them is inside a read, memory reclamation pauses. `page_size` is fixed at database creation (reopening with a mismatched non-zero `page_size` returns `CBTREE_ERR_PAGE_SIZE_MISMATCH`; pass `0` or use `cbtree_options_default()` to auto-detect). File paths are capped at 512 bytes.
 - **Platform optimizations:** Core code is portable POSIX C11, while peak performance paths (`AVX2`, `PCLMULQDQ`, `io_uring`, `pwritev2(RWF_DSYNC)`, `fallocate`, and `cbtree-redis`'s `epoll`/`SO_REUSEPORT`) target Linux x86-64.
 

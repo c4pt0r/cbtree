@@ -2176,6 +2176,392 @@ static void test_review_q3_ebr_nesting_and_300_threads(void) {
     tests_run++;
 }
 
+/* Issue #1: put_batch WALF fallback must not publish leaves carrying the integer parent hint. */
+static void test_issue1_walf_fallback_clears_swizzle_hint(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "issue1");
+    CbtreeOptions opts = cbtree_options_default();
+    opts.cache_size = 64;
+    opts.disable_sync = true;
+
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    static uint8_t val[2000];
+    memset(val, 'v', sizeof(val));
+    for (int i = 0; i < 2000; i++) {
+        char k[16];
+        snprintf(k, sizeof(k), "k%06d", i * 10);
+        ASSERT_OK(cbtree_put(db, k, strlen(k), val, 1000));
+    }
+    ASSERT_OK(cbtree_checkpoint(db));
+
+    for (int round = 0; round < 6; round++) {
+        /* 40 large values split ~20 leaves (> cache.cap dirty pages) + 7 small non-splitting puts. */
+        enum { B = 47 };
+        char kb[B][16];
+        const void *ks[B], *vs[B];
+        size_t kl[B], vl[B];
+        for (int j = 0; j < B; j++) {
+            if (j < 40) {
+                int i = ((j / 2) * 80 + round * 3) % 2000;
+                snprintf(kb[j], sizeof(kb[j]), "k%06d", i * 10 + 1 + (j % 2) + 2 * (round % 4));
+                vl[j] = 1900;
+            } else {
+                snprintf(kb[j], sizeof(kb[j]), "k%06d", ((1000 + j * 70 + round * 7) % 2000) * 10);
+                vl[j] = 20;
+            }
+            ks[j] = kb[j];
+            kl[j] = strlen(kb[j]);
+            vs[j] = val;
+        }
+        ASSERT_OK(cbtree_put_batch(db, ks, kl, vs, vl, B));
+        /* Replacing the published leaves retires them (dereferenced the bogus hint before). */
+        for (int j = 0; j < B; j++) ASSERT_OK(cbtree_put(db, ks[j], kl[j], "z", 1));
+    }
+    char err[256];
+    ASSERT_OK(cbtree_verify(db, err, sizeof(err)));
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
+/* Issue #2: logical WAL batches written with a large cache must replay under a smaller cache. */
+static void test_issue2_reopen_with_smaller_cache(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "issue2");
+    CbtreeOptions big = cbtree_options_default();
+    big.cache_size = 4096;
+    big.auto_checkpoint_frames = -1;
+    big.disable_sync = true;
+
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &big, &db));
+    enum { N = 20000 };
+    static char kbuf[N][16];
+    static const void *ks[N], *vs[N];
+    static size_t kl[N], vl[N];
+    for (int i = 0; i < N; i++) {
+        snprintf(kbuf[i], sizeof(kbuf[i]), "k%08d", i);
+        ks[i] = kbuf[i];
+        kl[i] = strlen(kbuf[i]);
+        vs[i] = "value_0123456789";
+        vl[i] = 16;
+    }
+    ASSERT_OK(cbtree_put_batch(db, ks, kl, vs, vl, N));
+    ASSERT_OK(cbtree_checkpoint(db));
+    /* 20 logical batches of 100 keys spread over the keyspace: ~800 dirty leaves, no checkpoint. */
+    for (int b = 0; b < 20; b++) {
+        const void *bk[100], *bv[100];
+        size_t bkl[100], bvl[100];
+        for (int j = 0; j < 100; j++) {
+            int i = (j * 200 + b * 7) % N;
+            bk[j] = ks[i];
+            bkl[j] = kl[i];
+            bv[j] = "NEWVAL_abcdefghi";
+            bvl[j] = 16;
+        }
+        ASSERT_OK(cbtree_put_batch(db, bk, bkl, bv, bvl, 100));
+    }
+    ASSERT_OK(cbtree_close(db));
+
+    for (int ro = 0; ro < 2; ro++) {
+        CbtreeOptions small = cbtree_options_default();
+        small.cache_size = 64;
+        small.disable_sync = true;
+        small.read_only = (ro == 1);
+        ASSERT_OK(cbtree_open(path, &small, &db));
+        for (int b = 0; b < 20; b++) {
+            for (int j = 0; j < 100; j++) {
+                int i = (j * 200 + b * 7) % N;
+                char got[32];
+                size_t gl = 0;
+                ASSERT_OK(cbtree_get_into(db, ks[i], kl[i], got, sizeof(got), &gl));
+                ASSERT_TRUE(gl == 16 && memcmp(got, "NEWVAL_", 7) == 0);
+            }
+        }
+        char err[256];
+        ASSERT_OK(cbtree_verify(db, err, sizeof(err)));
+        ASSERT_OK(cbtree_close(db));
+    }
+    cleanup_db_files(path);
+    tests_run++;
+}
+
+typedef struct {
+    CbtreeDB *db;
+    _Atomic int stop;
+} OverflowWriterArg;
+
+static void *issue3_writer_fn(void *arg) {
+    OverflowWriterArg *a = (OverflowWriterArg *)arg;
+    uint8_t *buf = malloc(40000);
+    for (int iter = 0; !atomic_load_explicit(&a->stop, memory_order_acquire); iter++) {
+        memset(buf, 'A' + (iter % 26), 40000);
+        if (cbtree_put(a->db, "big", 3, buf, 40000) != CBTREE_OK) break;
+    }
+    free(buf);
+    return NULL;
+}
+
+typedef struct {
+    int calls;
+    bool torn;
+} UniformCheck;
+
+static bool issue3_scan_cb(const uint8_t *k, size_t kl, const uint8_t *v, size_t vl, void *ud) {
+    (void)k;
+    (void)kl;
+    UniformCheck *u = (UniformCheck *)ud;
+    u->calls++;
+    if (vl != 40000) u->torn = true;
+    for (size_t j = 1; j < vl; j++) {
+        if (v[j] != v[0]) {
+            u->torn = true;
+            break;
+        }
+    }
+    return true;
+}
+
+/* Issue #3: lock-free scans, iterators and gets over a concurrently overwritten overflow value
+ * never surface the private retry status or spurious corruption. */
+static void test_issue3_concurrent_overflow_scan_iter_get(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "issue3");
+    CbtreeOptions opts = cbtree_options_default();
+    opts.cache_size = 1024;
+    opts.disable_sync = true;
+    opts.auto_checkpoint_frames = -1;
+
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    for (int i = 0; i < 100; i++) {
+        char k[16];
+        snprintf(k, sizeof(k), "a%04d", i);
+        ASSERT_OK(cbtree_put(db, k, strlen(k), "x", 1));
+    }
+    uint8_t *init = malloc(40000);
+    memset(init, 'A', 40000);
+    ASSERT_OK(cbtree_put(db, "big", 3, init, 40000));
+    free(init);
+
+    OverflowWriterArg warg = {.db = db};
+    atomic_init(&warg.stop, 0);
+    pthread_t wt;
+    ASSERT_TRUE(pthread_create(&wt, NULL, issue3_writer_fn, &warg) == 0);
+
+    uint8_t *rbuf = malloc(40000);
+    CbtreeIter *it = cbtree_iter_new(db);
+    ASSERT_TRUE(it != NULL);
+    for (int i = 0; i < 1500; i++) {
+        UniformCheck u = {0};
+        ASSERT_OK(cbtree_prefix_scan(db, "big", 3, 0, issue3_scan_cb, &u));
+        ASSERT_TRUE(u.calls == 1 && !u.torn);
+
+        ASSERT_OK(cbtree_iter_seek(it, "big", 3));
+        ASSERT_TRUE(cbtree_iter_valid(it));
+        size_t ivl = 0;
+        const uint8_t *iv = cbtree_iter_val(it, &ivl);
+        UniformCheck ui = {0};
+        issue3_scan_cb(NULL, 0, iv, ivl, &ui);
+        ASSERT_TRUE(!ui.torn);
+        ASSERT_OK(cbtree_iter_prev(it));
+        ASSERT_OK(cbtree_iter_next(it));
+
+        size_t rl = 0;
+        ASSERT_OK(cbtree_get_into(db, "big", 3, rbuf, 40000, &rl));
+        UniformCheck ug = {0};
+        issue3_scan_cb(NULL, 0, rbuf, rl, &ug);
+        ASSERT_TRUE(!ug.torn);
+    }
+    atomic_store_explicit(&warg.stop, 1, memory_order_release);
+    pthread_join(wt, NULL);
+    cbtree_iter_free(it);
+    free(rbuf);
+
+    char err[256];
+    ASSERT_OK(cbtree_verify(db, err, sizeof(err)));
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
+typedef struct {
+    CbtreeDB *db;
+    pthread_barrier_t *barrier;
+    _Atomic int *failures;
+} LiveReaderArg;
+
+static void *issue6_live_reader_fn(void *arg) {
+    LiveReaderArg *a = (LiveReaderArg *)arg;
+    pthread_barrier_wait(a->barrier); /* all readers alive at once */
+    for (int i = 0; i < 50; i++) {
+        char k[16], got[32];
+        size_t gl = 0;
+        snprintf(k, sizeof(k), "t%04d", i % 64);
+        if (cbtree_get_into(a->db, k, strlen(k), got, sizeof(got), &gl) != CBTREE_OK) {
+            atomic_fetch_add(a->failures, 1);
+        }
+    }
+    pthread_barrier_wait(a->barrier);
+    return NULL;
+}
+
+/* Issue #6: more than CBTREE_EBR_MAX_SLOTS (256) simultaneously live reader threads, with a
+ * writer retiring nodes concurrently, must not share EBR slots (ASan catches the UAF). */
+static void test_issue6_more_than_256_live_threads(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "issue6");
+    CbtreeOptions opts = cbtree_options_default();
+    opts.disable_sync = true;
+    opts.ebr_reclaim_threshold = 1;
+
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    for (int i = 0; i < 64; i++) {
+        char k[16];
+        snprintf(k, sizeof(k), "t%04d", i);
+        ASSERT_OK(cbtree_put(db, k, strlen(k), "v", 1));
+    }
+
+    enum { NT = 300 };
+    pthread_t th[NT];
+    pthread_barrier_t barrier;
+    ASSERT_TRUE(pthread_barrier_init(&barrier, NULL, NT + 1) == 0);
+    _Atomic int failures = 0;
+    LiveReaderArg arg = {.db = db, .barrier = &barrier, .failures = &failures};
+    for (int i = 0; i < NT; i++) {
+        ASSERT_TRUE(pthread_create(&th[i], NULL, issue6_live_reader_fn, &arg) == 0);
+    }
+    pthread_barrier_wait(&barrier);
+    for (int i = 0; i < 2000; i++) {
+        char k[16];
+        snprintf(k, sizeof(k), "t%04d", i % 64);
+        ASSERT_OK(cbtree_put(db, k, strlen(k), "w", 1));
+    }
+    pthread_barrier_wait(&barrier);
+    for (int i = 0; i < NT; i++) pthread_join(th[i], NULL);
+    pthread_barrier_destroy(&barrier);
+    ASSERT_TRUE(atomic_load(&failures) == 0);
+
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
+/* Issue #7: single put/delete after put_batch stay on the logical WAL (no checkpoint) and
+ * recover correctly. */
+static void test_issue7_put_delete_after_batch_no_checkpoint(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "issue7");
+    CbtreeOptions opts = cbtree_options_default();
+    opts.cache_size = 1024;
+    opts.disable_sync = true;
+    opts.auto_checkpoint_frames = -1;
+
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    for (int i = 0; i < 500; i++) {
+        char k[16];
+        snprintf(k, sizeof(k), "m%04d", i);
+        ASSERT_OK(cbtree_put(db, k, strlen(k), "base", 4));
+    }
+    ASSERT_OK(cbtree_checkpoint(db));
+    CbtreeStats st0;
+    ASSERT_OK(cbtree_stats(db, &st0));
+
+    for (int i = 0; i < 200; i++) {
+        char k[16], k2[16], k3[16];
+        snprintf(k, sizeof(k), "m%04d", i);
+        snprintf(k2, sizeof(k2), "m%04d", i + 200);
+        snprintf(k3, sizeof(k3), "n%04d", i);
+        const void *kp[1] = {k}, *vp[1] = {"batch"};
+        size_t klen[1] = {strlen(k)}, vlen[1] = {5};
+        ASSERT_OK(cbtree_put_batch(db, kp, klen, vp, vlen, 1)); /* SET via logical WAL */
+        bool del = false;
+        ASSERT_OK(cbtree_delete(db, k2, strlen(k2), &del));     /* DEL */
+        ASSERT_TRUE(del);
+        ASSERT_OK(cbtree_delete(db, "absent", 6, &del));
+        ASSERT_TRUE(!del);
+        ASSERT_OK(cbtree_put(db, k3, strlen(k3), "single", 6)); /* plain put */
+    }
+    CbtreeStats st1;
+    ASSERT_OK(cbtree_stats(db, &st1));
+    ASSERT_TRUE(st1.checkpoint_epoch == st0.checkpoint_epoch); /* no forced checkpoints */
+
+    ASSERT_OK(cbtree_close(db)); /* recover from the WAL */
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    for (int i = 0; i < 200; i++) {
+        char k[16], k2[16], k3[16], got[16];
+        size_t gl = 0;
+        snprintf(k, sizeof(k), "m%04d", i);
+        snprintf(k2, sizeof(k2), "m%04d", i + 200);
+        snprintf(k3, sizeof(k3), "n%04d", i);
+        ASSERT_OK(cbtree_get_into(db, k, strlen(k), got, sizeof(got), &gl));
+        ASSERT_TRUE(gl == 5 && memcmp(got, "batch", 5) == 0);
+        bool ex = true;
+        ASSERT_OK(cbtree_exists(db, k2, strlen(k2), &ex));
+        ASSERT_TRUE(!ex);
+        ASSERT_OK(cbtree_get_into(db, k3, strlen(k3), got, sizeof(got), &gl));
+        ASSERT_TRUE(gl == 6 && memcmp(got, "single", 6) == 0);
+    }
+    char err[256];
+    ASSERT_OK(cbtree_verify(db, err, sizeof(err)));
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
+/* Issue #9: backups taken from a read-only handle include WAL-only data; stale WAL files next to
+ * the destination never get replayed over a fresh backup. */
+static void test_issue9_backup_read_only_and_stale_wal(void) {
+    char path[256], bak[300], bak_wal[320];
+    make_temp_db_path(path, sizeof(path), "issue9");
+    snprintf(bak, sizeof(bak), "%s.bak", path);
+    snprintf(bak_wal, sizeof(bak_wal), "%s.wal", bak);
+    unlink(bak);
+    unlink(bak_wal);
+
+    CbtreeOptions opts = cbtree_options_default();
+    opts.disable_sync = true;
+    opts.auto_checkpoint_frames = -1;
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    ASSERT_OK(cbtree_put(db, "ckpt", 4, "1", 1));
+    ASSERT_OK(cbtree_checkpoint(db));
+    ASSERT_OK(cbtree_put(db, "walonly", 7, "2", 1)); /* lives only in the WAL */
+    ASSERT_OK(cbtree_close(db));
+
+    CbtreeOptions ro = opts;
+    ro.read_only = true;
+    ASSERT_OK(cbtree_open(path, &ro, &db));
+    ASSERT_OK(cbtree_backup(db, bak));
+    ASSERT_OK(cbtree_close(db));
+
+    CbtreeDB *bdb = NULL;
+    ASSERT_OK(cbtree_open(bak, &opts, &bdb));
+    bool ex = false;
+    ASSERT_OK(cbtree_exists(bdb, "walonly", 7, &ex));
+    ASSERT_TRUE(ex);
+    ASSERT_OK(cbtree_put(bdb, "bakonly", 7, "3", 1)); /* leaves a WAL next to the backup */
+    ASSERT_OK(cbtree_close(bdb));
+
+    /* A fresh read-write backup over the same destination must ignore the stale WAL. */
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    ASSERT_OK(cbtree_backup(db, bak));
+    ASSERT_OK(cbtree_close(db));
+    ASSERT_OK(cbtree_open(bak, &opts, &bdb));
+    ASSERT_OK(cbtree_exists(bdb, "bakonly", 7, &ex));
+    ASSERT_TRUE(!ex);
+    ASSERT_OK(cbtree_exists(bdb, "walonly", 7, &ex));
+    ASSERT_TRUE(ex);
+    ASSERT_OK(cbtree_close(bdb));
+
+    cleanup_db_files(bak);
+    cleanup_db_files(path);
+    tests_run++;
+}
+
 int main(void) {
     test_crc32_pclmul_matches_reference();
     test_basic_crud_and_validation();
@@ -2210,6 +2596,12 @@ int main(void) {
     test_review_bug2_batch_exceeds_cache_no_steal();
     test_review_bug3_concurrent_overflow_aba();
     test_review_q3_ebr_nesting_and_300_threads();
+    test_issue1_walf_fallback_clears_swizzle_hint();
+    test_issue2_reopen_with_smaller_cache();
+    test_issue3_concurrent_overflow_scan_iter_get();
+    test_issue6_more_than_256_live_threads();
+    test_issue7_put_delete_after_batch_no_checkpoint();
+    test_issue9_backup_read_only_and_stale_wal();
 
     printf("ALL %d CBTREE LIBRARY TESTS PASSED!\n", tests_run);
     return 0;
