@@ -3,7 +3,7 @@
 A zero-dependency, single-header/single-source (`cbtree.h` + `cbtree.c`) C11 disk-backed, concurrent **B+Tree key-value storage engine** with dual-mode WAL, Doublewrite torn-page protection, NVMe/Linux OS co-design, Lean 4 formal proofs, and a multi-threaded Redis (RESP2) server example (`cbtree-redis`).
 
 - **Paper:** [`docs/paper.md`](docs/paper.md)
-- **Design Document:** [`docs/design.md`](docs/design.md)
+- **Design Document & API Limitations:** [`docs/design.md`](docs/design.md)
 - **Formal Proofs:** [`proofs/CbtreeProofs.lean`](proofs/CbtreeProofs.lean) (Lean 4.33.1, 0 `sorry`)
 
 ---
@@ -130,3 +130,16 @@ redis-cli -p 6379 SET user:1 alice
 redis-cli -p 6379 RANGE user:1 user:9
 redis-benchmark -p 6379 -c 32 -n 50000 -P 32 -t set,get -q
 ```
+
+---
+
+## API Limitations (User Perspective)
+
+- **Key / Value Sizes & Ordering:** Keys must be non-empty and `<= 512` bytes (at default 4 KiB pages), ordered strictly by unsigned bytewise `memcmp` (no custom comparators). Values can be empty and up to `1 GiB` (stored in overflow chains when exceeding ~half a page).
+- **Scans & Isolation:** Forward callback-based inclusive range/prefix scans only (no pull-based `Seek`/`Next`/`Prev` iterators or reverse scans). Point reads are linearizable; multi-page scans provide Read-Committed semantics rather than frozen MVCC snapshots.
+- **`cbtree_get_into()` Truncation:** Copies up to `buf_cap` bytes and always writes the true length to `*out_len` while returning `CBTREE_OK`; callers must check `*out_len > buf_cap` if values may exceed `buf_cap`.
+- **Transactions & Concurrency:** Single-writer model with at most one active explicit `CbtreeTx` at a time (concurrent auto-commit writes return `CBTREE_ERR_TX_ACTIVE`). `cbtree_put_batch()` supports `PUT`-only logical batches; mixed `PUT`/`DELETE` batches use explicit transactions.
+- **Process & Feature Scope:** Single-process multi-threaded only (up to 256 concurrent EBR thread slots; no multi-process file locking). Pure byte KV store (no native TTL, secondary indexes, or atomic `INCR`/`CAS`). Page size is fixed at DB creation, and full hardware acceleration targets Linux x86-64.
+
+See [`docs/design.md`](docs/design.md#8-user-facing-api-limitations--practical-constraints) for full details.
+
