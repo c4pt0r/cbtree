@@ -177,7 +177,18 @@ Reader Thread:
 
 - **Single publish section:** `bt_tx_state_commit()` appends the WAL frames and publishes the new nodes in **one** `cache_mu` critical section, then bumps `publish_seq`. A reader that sees a FREE page while `publish_seq` is unchanged therefore found a corrupt tree, not a race.
 - **Page-ID quarantine:** page IDs freed by a transaction are quarantined in the current EBR bucket only **after** the publish has unlinked the nodes referencing them (`pager_publish_done_locked`). They are never reused within the freeing transaction, and they become reusable once that bucket drains (two epoch advances). A reused ID can therefore never be observed by a reader that still holds an old leaf.
-- **Retry everywhere:** `cbtree_get`/`get_into` retry from the root; `cbtree_scan`/`prefix_scan` resume at the undelivered key (`ScanResume`); iterators re-seek to the current key (`iter_reseek_once`). The private status never reaches API callers.
+- **Retry everywhere:** `cbtree_get`/`get_into`/`exists` retry from the root; `cbtree_scan`/`prefix_scan` resume at the undelivered key, or strictly after the last passed key when the restart happens at a leaf boundary (`ScanResume.exclusive`); iterators repeat the step from their unchanged position, or re-seek to the key they had already moved to (`iter_step`). The private status never reaches API callers.
+
+### 4.5 Compaction vs Lock-Free Readers (File Generation)
+
+`cbtree_compact()` rewrites the tree into a new file in which every page ID changes, while lock-free readers may still hold nodes of the old file through EBR. Following an old node's child, `next_page`/`prev_page` or overflow ID into the new file would land on an unrelated page.
+
+- **Generation stamp:** `BtPager.file_gen` (low 16 bits never 0) is stamped into `BtNode.file_gen` by `cache_put_owned()`. Tx-private nodes keep 0 and are exempt: only writers see them, and writers hold `write_mu`, which excludes compaction. The stamp fits in `BtNode`'s former padding (16 bits), so a reader would have to stay inside one operation across 65535 compactions to see a false match.
+- **Checked under `cache_mu`:** every by-ID load taken from a node (`bt_pager_pin_child_mut`, `bt_pager_pin_next_leaf`, `bt_pager_pin_node_gen`, overflow reads) compares the source node's stamp with `file_gen` under `cache_mu` and returns `CBTREE_INTERNAL_RETRY` on mismatch. The lock-free overflow `pread` re-checks after the read and falls back to the locked path.
+- **Swap order (under `cache_mu`):** bump `file_gen` -> publish the new `db_fd` -> evict all cached nodes -> reset the WAL -> bump `publish_seq`. Because stale stamps are only acted on under `cache_mu`, a reader that sees one also sees the `publish_seq` bump and re-descends instead of reporting corruption.
+- **Old fd:** the replaced `db_fd` is not closed immediately: it is retired into the current EBR bucket (`fd_quarantine`) and closed when the bucket drains, so an overflow reader that already loaded it never `pread`s a recycled descriptor.
+- **Cross-process lock:** the compacted file is opened and `flock`ed **before** `rename()`, so another process cannot lock the new inode in between.
+- **Iterators** remember `leaf_gen`; a stale one skips the `leaf_id` fast path and re-seeks by key.
 
 ---
 
