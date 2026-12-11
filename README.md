@@ -48,9 +48,11 @@ Redis 7.0.15 (`jemalloc-5.3.0`) was configured with `--io-threads 8 --io-threads
 | **1M Full Scan / Bounded Range64** | **`77.08M keys/s`** / **`952K scans/s`** | `12.97 ns/key` / `1,050 ns/scan` |
 | **Mixed 15 Readers + 1 `--sync` Writer** | **`69.74M read ops/s`** + `737 write ops/s` | Lock-free reads unblocked by disk flushes |
 
-### 3. Embedded Read Comparison vs `bbtree-store` (1M Keys, 20B Key + 32B Value)
+### 3. Embedded Read Comparison vs [`bbtree-store`](https://github.com/XiangpengHao/bbtree) (1M Keys, 20B Key + 32B Value)
 
-| Benchmark | `bbtree-store` | **`cbtree`** | Speedup |
+Comparison against [`XiangpengHao/bbtree`](https://github.com/XiangpengHao/bbtree) (`bbtree-store`) on an identical 1M-entry hashed-key workload:
+
+| Benchmark | [`bbtree-store`](https://github.com/XiangpengHao/bbtree) | **`cbtree`** | Speedup |
 |---|---:|---:|---:|
 | **1-Thread Random Get** | `237 ns/op` | **`126.2 ns/op`** | **1.88x** |
 | **8-Thread Random Get** | `33 ns/op` | **`19.6 ns/op`** | **1.68x** |
