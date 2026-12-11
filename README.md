@@ -1,37 +1,103 @@
 # cbtree
 
-A zero-dependency, single-file amalgamated (`cbtree.h` + `cbtree.c`) C11 disk-backed, concurrent **B+Tree key-value storage library** with Write-Ahead Logging (WAL).
+A zero-dependency, single-header/single-source (`cbtree.h` + `cbtree.c`) C11 disk-backed, concurrent **B+Tree key-value storage engine** with dual-mode WAL, Doublewrite torn-page protection, NVMe/Linux OS co-design, Lean 4 formal proofs, and a multi-threaded Redis (RESP2) server example (`cbtree-redis`).
 
-## Features
+- **Paper:** [`docs/paper.md`](docs/paper.md)
+- **Design Document:** [`docs/design.md`](docs/design.md)
+- **Formal Proofs:** [`proofs/CbtreeProofs.lean`](proofs/CbtreeProofs.lean) (Lean 4.33.1, 0 `sorry`)
 
-- **Amalgamated Library**: Drop `cbtree.h` and `cbtree.c` directly into any C/C++ project, or link `libcbtree.a` / `libcbtree.so`. Zero third-party dependencies (C11 + POSIX + pthreads).
-- **Disk Persistence & Crash-Safe WAL**: Fixed-size pages (256 B – 64 KiB, default 4 KiB), physical page-image WAL with atomic multi-page commits, PCLMULQDQ / Slicing-by-8 IEEE CRC32 checksums, torn-write truncation, Salt/Epoch checkpoint protocol, and FreeList page reclamation.
-- **Arbitrary-Length Values**: Inline values for short records and chained overflow pages (up to 1 GiB) for large values without polluting the hot index LRU cache.
-- **Cacheline & SIMD Optimized**: 64B-aligned single-allocation flat SoA nodes, per-node common prefix stripping, 1-byte hash tags, and AVX2 4-way prefix scanning.
-- **Lock-Free Multi-Core Reads**: Wait-free concurrent reads via RCU atomic pointer swizzling and 64B-isolated 3-Epoch Memory Reclamation (EBR); verified with ThreadSanitizer (0 data races).
-- **Formal Proofs**: Core WAL recovery, checkpoint salt-epoch, leaf split feasibility, prefix stripping, EBR zero-UAF, and pointer swizzling invariants machine-checked in Lean 4 (`proofs/CbtreeProofs.lean`, 0 `sorry`).
+---
+
+## Benchmarks
+
+All benchmarks were measured on **AMD Ryzen 9 9950X** (16C/32T, 64 MiB L3, AVX2 + PCLMULQDQ), **Linux 6.17.0**, ext4 on NVMe SSD (raw 4KB overwrite + `fdatasync`: `781.8 ops/s` / `1,279 us`; 16MB sequential write + `fdatasync`: `2,923 MB/s`).
+
+### 1. `cbtree-redis` vs Redis 7.0.15 (`redis-benchmark`, TCP loopback)
+
+Redis 7.0.15 (`jemalloc-5.3.0`) was configured with `--io-threads 8 --io-threads-do-reads yes`.
+
+#### (A) Strict Zero-Data-Loss Durability (`--sync --wal-prealloc 32` vs `AOF appendfsync always`)
+
+| Workload (`redis-benchmark`) | Redis 7.0.15 (`appendfsync always`) | **`cbtree-redis` (`--sync -t 4`)** | Speedup |
+|---|---:|---:|---:|
+| **`P=1 SET`** (`-c 16 -n 5000 -r 10000`) | `1,882 req/s` (`p50=9.95 ms`) | **`3,679 req/s` (`p50=5.14 ms`)** | **1.95x** |
+| **`P=32 SET`** (`-c 32 -n 50000 -r 10000`) | `93,488 req/s` (`p50=10.80 ms`) | **`230,488 req/s` (`p50=5.21 ms`)** | **2.47x** |
+| **`P=32 GET`** (`-c 32 -n 50000 -r 10000`) | `3,334,400 req/s` (`p50=0.231 ms`) | **`8,336,000 req/s` (`p50=0.071 ms`)** | **2.50x** |
+
+#### (B) Peak Throughput (`--no-sync` with Disk WAL vs Pure In-Memory Redis)
+
+| Workload (`redis-benchmark`) | Redis 7.0.15 (In-Memory, No Disk I/O) | **`cbtree-redis` (`--no-sync`, Disk WAL)** | Comparison |
+|---|---:|---:|---:|
+| **`P=1 SET`** (`-c 50 -n 200k -r 100k`) | `350,263 req/s` (`p50=0.079 ms`) | **`355,240 req/s`** (`-t 1`) / `347,222` (`-t 2`) | **Beats Redis** |
+| **`P=1 GET`** (`-c 50 -n 200k -r 100k`) | `355,240 req/s` (`p50=0.071 ms`) | **`359,712 req/s`** (`-t 1`) / `349,650` (`-t 2`) | **Beats Redis** |
+| **`P=32 GET`** (`-c 50 -n 500k -r 100k`) | `2,890,174 req/s` (`p50=0.455 ms`) | **`8,064,516 req/s`** (`-t 2`, `p50=0.103 ms`) | **2.79x Faster** |
+| **4KB `GET`** (`-d 4096 -c 32 -P 16`) | `769,231 req/s` (`p50=0.551 ms`) | **`1,923,077 req/s`** (`-t 4`, `p50=0.207 ms`) | **2.50x Faster** |
+| **`P=32 SET`** (`-c 50 -n 500k -r 100k`) | `2,808,989 req/s` (`p50=0.487 ms`) | `2,100,840 req/s` (`-t 2`, `p50=0.687 ms`) | 75% of in-memory Redis |
+| **4KB `SET`** (`-d 4096 -c 32 -P 16`) | `641,026 req/s` (`p50=0.287 ms`) | `138,889 req/s` (`-t 4`) | Disk overflow pages |
+
+---
+
+### 2. Embedded `cbtree` Benchmarks (1M Keys, 79 MB DB, Real `--sync`)
+
+| Benchmark (`bench_cbtree --keys 1000000 --threads 16 --sync --wal-prealloc 64`) | Result | Latency / Notes |
+|---|---:|---|
+| **1M Logical Batch Load (`--sync`, 50k/batch)** | **`1,301,510 ops/s`** | `768.3 ns/op` (`0.77 s` total, real `fdatasync`) |
+| **1-Thread Random Put (`--sync`)** | **`787-795 ops/s`** | `1,270 us/op` (~100% of raw NVMe `782 ops/s`) |
+| **16-Thread Group Commit Put (`--sync`)** | **`7,422-7,964 ops/s`** | Every ACKed write physically synced to NVMe |
+| **1M Random GetInto (1 / 8 / 16 threads)** | **`3.94M` / `34.98M` / `60.28M ops/s`** | `253.5 ns` / `28.6 ns` / **`16.6 ns/op`** |
+| **1M Full Scan / Bounded Range64** | **`77.08M keys/s`** / **`952K scans/s`** | `12.97 ns/key` / `1,050 ns/scan` |
+| **Mixed 15 Readers + 1 `--sync` Writer** | **`69.74M read ops/s`** + `737 write ops/s` | Lock-free reads unblocked by disk flushes |
+
+### 3. Embedded Read Comparison vs `bbtree-store` (1M Keys, 20B Key + 32B Value)
+
+| Benchmark | `bbtree-store` | **`cbtree`** | Speedup |
+|---|---:|---:|---:|
+| **1-Thread Random Get** | `237 ns/op` | **`126.2 ns/op`** | **1.88x** |
+| **8-Thread Random Get** | `33 ns/op` | **`19.6 ns/op`** | **1.68x** |
+| **1-Thread Full Scan** | `17.1 ns/key` | **`7.1 ns/key`** | **2.41x** |
+
+---
+
+## Key Features
+
+- **Single-File Amalgamated C11 Library:** Drop `cbtree.h` and `cbtree.c` into any C/C++ project, or link `libcbtree.a` / `libcbtree.so` (27 exported `cbtree_*` symbols, zero third-party dependencies).
+- **Cache-Conscious & SIMD-Accelerated:** 128B (2-cacheline) `BtNode`, 4B per-node prefix-stripped `key_prefixes[]` (16 keys/cacheline), 8B `BtLeafSlot` over interleaved `[key][val]` 64B-aligned slabs, AVX2 8-way scan (`n <= 64`), and branchless `cmov` binary search (`n > 64`).
+- **Lock-Free Multi-Core Reads:** Atomic pointer swizzling (internal children + leaf `swizzled_next`), high-water 3-Epoch Memory Reclamation (`BtEbr`), and lock-free parallel overflow page reads (up to 1 GiB values).
+- **Zero-Data-Loss NVMe Persistence:** Physical (`WALF`) + compact 59B/entry Logical (`WALL`) WAL, Doublewrite (`<db>.dw`) torn-page guard, `fallocate` extent preallocation, adaptive Group Commit, `pwritev2(RWF_DSYNC)`, PCLMULQDQ CRC32, and native Linux `io_uring` (QD=64) checkpointing.
+- **Verified Correctness:** 25 unit/crash/concurrency tests (ASan+UBSan & TSan), 5 chaos fault-injection suites (real `SIGKILL` storm, WAL bit-flip/truncation, Doublewrite crash, 13-thread eviction storm, 5,000-step differential fuzz), and 7 Lean 4 machine-checked theorems (0 `sorry`).
+
+---
 
 ## Build & Verify
 
 ```bash
-cd /home/dongxu/cbtree
-make            # builds libcbtree.a and libcbtree.so
-make test       # 22 unit/crash/concurrency tests under ASan + UBSan
-make test-tsan  # 22 tests under ThreadSanitizer (0 data races)
-make bench      # parameterized benchmark suite
-make proof      # Lean 4 machine-checked formal proofs
+make             # builds libcbtree.a and libcbtree.so
+make server      # builds cbtree-redis (RESP2 server example)
+make test        # 25 unit/crash/concurrency tests under ASan + UBSan
+make test-tsan   # 25 tests under ThreadSanitizer (0 data races)
+make chaos       # 5 chaos fault-injection suites under ASan + UBSan
+make chaos-tsan  # 5 chaos suites under ThreadSanitizer (0 data races)
+make bench       # builds and runs bench_cbtree
+make proof       # checks proofs/CbtreeProofs.lean with Lean 4
 ```
 
+---
+
 ## Quick Start
+
+### Embedded C API
 
 ```c
 #include "cbtree.h"
 #include <stdio.h>
-#include <stdlib.h>
 
 int main(void) {
     CbtreeDB *db = NULL;
-    CbtreeOptions opts = { .page_size = 4096, .cache_size = 1024 };
+    CbtreeOptions opts = {
+        .page_size = 4096,
+        .cache_size = 16384,
+        .wal_prealloc_bytes = 32U * 1024U * 1024U,
+    };
     if (cbtree_open("app.db", &opts, &db) != CBTREE_OK) return 1;
 
     cbtree_put(db, "hello", 5, "world", 5);
@@ -48,8 +114,17 @@ int main(void) {
 }
 ```
 
-Compile and link against `libcbtree.a`:
+```bash
+gcc -std=c11 -O3 -march=native -pthread app.c -I. libcbtree.a -o app
+```
+
+### Redis Protocol Server Example (`cbtree-redis`)
 
 ```bash
-gcc -std=c11 -O2 -pthread app.c -I. libcbtree.a -o app
+make server
+./cbtree-redis --port 6379 --db data.db --threads 4 --wal-prealloc 32
+
+redis-cli -p 6379 SET user:1 alice
+redis-cli -p 6379 RANGE user:1 user:9
+redis-benchmark -p 6379 -c 32 -n 50000 -P 32 -t set,get -q
 ```
