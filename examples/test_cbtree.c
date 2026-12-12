@@ -3404,6 +3404,67 @@ static void *rt_reader(void *arg) {
     return NULL;
 }
 
+/* Scans read leaves the cache does not hold from their page images too, following next links of
+ * those images. Every stable key in the scanned range must be delivered, in order, exactly once. */
+typedef struct {
+    int next_id;  /* stable id the next stable key must have */
+    char prev[32];
+    size_t prev_len;
+    int n;
+    int bad;
+} RtScan;
+
+static bool rt_scan_cb(const uint8_t *k, size_t kl, const uint8_t *v, size_t vl, void *u) {
+    RtScan *s = (RtScan *)u;
+    if (kl >= sizeof(s->prev) ||
+        (s->n > 0 && (memcmp(k, s->prev, kl < s->prev_len ? kl : s->prev_len) < 0 ||
+                      (memcmp(k, s->prev, kl < s->prev_len ? kl : s->prev_len) == 0 && kl <= s->prev_len)))) {
+        s->bad = 1; /* not strictly ascending */
+        return false;
+    }
+    memcpy(s->prev, k, kl);
+    s->prev_len = kl;
+    s->n++;
+    char key[32];
+    memcpy(key, k, kl);
+    key[kl] = '\0';
+    int id = -1, c = -1;
+    if (sscanf(key, "stable-%05d-c%d", &id, &c) == 2) {
+        bool ok = (vl == 27 && memcmp(v, "churn-value-padding-padding", 27) == 0) ||
+                  (vl == 700 && v[0] == 'L' && v[699] == 'L');
+        if (!ok) s->bad = 2;
+        return !s->bad;
+    }
+    if (sscanf(key, "stable-%05d", &id) != 1 || id != s->next_id || vl < kl || memcmp(v, k, kl) != 0) {
+        s->bad = 3; /* a stable key was skipped, repeated, or has a foreign value */
+        return false;
+    }
+    s->next_id++;
+    return true;
+}
+
+static void *rt_scanner(void *arg) {
+    RtArgs *a = (RtArgs *)arg;
+    unsigned s = a->seed;
+    while (!atomic_load(a->stop)) {
+        s = s * 1103515245u + 12345u;
+        int id = (int)((s >> 8) % 3000);
+        char k[24];
+        snprintf(k, sizeof(k), "stable-%05d", id);
+        bool full = (s & 15) == 0;
+        RtScan sc = {.next_id = full ? 0 : id};
+        CbtreeStatus st = full ? cbtree_scan(a->db, NULL, 0, NULL, 0, 0, rt_scan_cb, &sc)
+                               : cbtree_scan(a->db, k, strlen(k), NULL, 0, 150, rt_scan_cb, &sc);
+        int want_end = full ? 3000 : -1;
+        if (st != CBTREE_OK || sc.bad || (want_end >= 0 && sc.next_id != want_end)) {
+            fprintf(stderr, "read-through scan from %s: %s bad=%d next=%d\n", full ? "start" : k,
+                    cbtree_status_str(st), sc.bad, sc.next_id);
+            atomic_store(a->bad, 1);
+        }
+    }
+    return NULL;
+}
+
 static void test_point_read_through_under_churn(void) {
     /* Both read paths: the db mapping, and pread on the db fd (which compaction swaps). */
     for (int no_mmap = 0; no_mmap < 2; no_mmap++) {
@@ -3422,11 +3483,11 @@ static void test_point_read_through_under_churn(void) {
     ASSERT_OK(cbtree_checkpoint(db));
 
     _Atomic int stop = 0, bad = 0;
-    pthread_t th[4];
-    RtArgs args[4];
-    for (int t = 0; t < 4; t++) {
+    pthread_t th[7];
+    RtArgs args[7];
+    for (int t = 0; t < 7; t++) {
         args[t] = (RtArgs){.db = db, .stop = &stop, .bad = &bad, .seed = 77u + (unsigned)t};
-        ASSERT_TRUE(pthread_create(&th[t], NULL, rt_reader, &args[t]) == 0);
+        ASSERT_TRUE(pthread_create(&th[t], NULL, t < 4 ? rt_reader : rt_scanner, &args[t]) == 0);
     }
     unsigned s = 4242;
     for (int round = 0; round < 6000 && !atomic_load(&bad); round++) {
@@ -3441,7 +3502,13 @@ static void test_point_read_through_under_churn(void) {
             /* Churn keys interleave with the stable ones: splits and merges move them around. */
             snprintf(k, sizeof(k), "stable-%05d-c%d", id, (int)((s >> 4) % 4));
             if (round % 3 == 1) {
-                ASSERT_OK(cbtree_put(db, k, strlen(k), "churn-value-padding-padding", 27));
+                if ((s & 7) == 0) { /* overflow values: raw scans hand these to the cached path */
+                    char big[700];
+                    memset(big, 'L', sizeof(big));
+                    ASSERT_OK(cbtree_put(db, k, strlen(k), big, sizeof(big)));
+                } else {
+                    ASSERT_OK(cbtree_put(db, k, strlen(k), "churn-value-padding-padding", 27));
+                }
             } else {
                 bool del = false;
                 ASSERT_OK(cbtree_delete(db, k, strlen(k), &del));
@@ -3451,7 +3518,7 @@ static void test_point_read_through_under_churn(void) {
         if (round % 3000 == 2900) ASSERT_OK(cbtree_compact(db));
     }
     atomic_store(&stop, 1);
-    for (int t = 0; t < 4; t++) pthread_join(th[t], NULL);
+    for (int t = 0; t < 7; t++) pthread_join(th[t], NULL);
     ASSERT_TRUE(!atomic_load(&bad));
     verify_db(db, "read-through churn");
     ASSERT_OK(cbtree_close(db));

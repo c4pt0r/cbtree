@@ -79,6 +79,7 @@
 /* For tiny helpers on the hottest paths: GCC's `inline` heuristics otherwise drop them out of
  * line as unrelated code changes the number of call sites (a measurable loss in key compares). */
 #define CBTREE_ALWAYS_INLINE inline __attribute__((always_inline))
+#define CBTREE_NOINLINE __attribute__((noinline)) /* keeps cold paths out of hot loops */
 #if defined(__x86_64__) || defined(__i386__)
 #define CBTREE_CPU_RELAX() __builtin_ia32_pause()
 #elif defined(__aarch64__)
@@ -91,6 +92,7 @@
 #define CBTREE_UNLIKELY(x) (x)
 #define CBTREE_PREFETCH_R(addr) ((void)(addr))
 #define CBTREE_ALWAYS_INLINE inline
+#define CBTREE_NOINLINE
 #define CBTREE_CPU_RELAX() ((void)0)
 #endif
 
@@ -5241,6 +5243,7 @@ typedef struct {
     const uint8_t *page; /* verified leaf image (db mapping, tl_point_page or `heap`), NULL if none */
     uint8_t *heap;
     uint64_t seq0;       /* src_seq when the source was snapshotted */
+    uint64_t pub0;       /* publish_seq then: the image's next link is valid while it is unchanged */
 } PointRaw;
 
 /* Copy target for images that are not mapped (WAL frames, pread): kept off the stack so the hot
@@ -5266,6 +5269,34 @@ static bool point_raw_done(BtPager *p, PointRaw *raw) {
     raw->heap = NULL;
     raw->page = NULL;
     return same;
+}
+
+/* Unlocked tail of a peek: reads page `id` from the snapshotted source and verifies it. Returns 1
+ * with a leaf image in raw->page (validated later by point_raw_done), 0 for a FREE page (already
+ * validated), -1 if the image is unusable here (internal page, changed, unreadable, corrupt: raw is
+ * released and the caller falls back to the cached path). */
+static int peek_read_page(BtPager *p, CbtreePageID id, bool in_wal, int wal_fd, int64_t packed,
+                          const BtMap *map, PointRaw *raw) {
+    size_t ps = p->page_size;
+    size_t off = (size_t)(id * (uint64_t)ps);
+    const uint8_t *page = NULL;
+    if (!in_wal && map && off + ps <= map->len) {
+        page = map->base + off; /* no copy: point_raw_done() validates afterwards */
+    } else {
+        uint8_t *buf = ps <= sizeof(tl_point_page) ? tl_point_page : (raw->heap = bt_alloc_aligned64(ps));
+        CbtreeStatus rst = buf ? pager_read_raw_unlocked(p, id, in_wal, wal_fd, packed, NULL, buf)
+                               : CBTREE_ERR_NOMEM;
+        if (rst == CBTREE_OK) page = buf;
+    }
+    if (page && bt_get_u32(page + 4) == page_checksum(page, (uint32_t)ps)) {
+        if ((BtPageType)page[0] == CBTREE_PAGE_LEAF) {
+            raw->page = page;
+            return 1;
+        }
+        if ((BtPageType)page[0] == CBTREE_PAGE_FREE && point_raw_done(p, raw)) return 0;
+    }
+    (void)point_raw_done(p, raw);
+    return -1;
 }
 
 /* bt_pager_pin_child_mut() for point reads: on a miss the admission filter rejects, returns the
@@ -5319,6 +5350,7 @@ static CbtreeStatus bt_pager_peek_child(BtPager *p, BtNode *parent, size_t cidx,
             in_wal = pager_wal_lookup_racy(p, cid, &packed, &wal_fd);
             map = atomic_load_explicit(&p->db_map, memory_order_acquire);
             raw->seq0 = atomic_load_explicit(&p->src_seq, memory_order_acquire);
+            raw->pub0 = atomic_load_explicit(&p->publish_seq, memory_order_acquire);
             if (atomic_load_explicit(&p->cache_seq, memory_order_relaxed) == s1) goto read_page;
         }
     }
@@ -5346,33 +5378,102 @@ static CbtreeStatus bt_pager_peek_child(BtPager *p, BtNode *parent, size_t cidx,
     }
     map = atomic_load_explicit(&p->db_map, memory_order_relaxed);
     raw->seq0 = atomic_load_explicit(&p->src_seq, memory_order_relaxed);
+    raw->pub0 = atomic_load_explicit(&p->publish_seq, memory_order_relaxed);
     cache_unlock(p);
 
 read_page:;
+    int r = peek_read_page(p, cid, in_wal, wal_fd, packed, map, raw);
+    if (r > 0) return CBTREE_OK;
+    if (r == 0) return (CbtreeStatus)CBTREE_INTERNAL_RETRY; /* FREE: see bt_pager_pin_child_mut() */
+    /* Internal page, changed under us, unreadable or corrupt: the cached path decides. */
+    return bt_pager_pin_child_mut(p, parent, cidx, out_child);
+}
 
-    size_t ps = p->page_size;
-    size_t off = (size_t)(cid * (uint64_t)ps);
-    const uint8_t *page = NULL;
-    if (!in_wal && map && off + ps <= map->len) {
-        page = map->base + off; /* no copy: point_raw_done() validates afterwards */
-    } else {
-        uint8_t *buf = ps <= sizeof(tl_point_page) ? tl_point_page : (raw->heap = bt_alloc_aligned64(ps));
-        CbtreeStatus rst = buf ? pager_read_raw_unlocked(p, cid, in_wal, wal_fd, packed, NULL, buf)
-                               : CBTREE_ERR_NOMEM;
-        if (rst == CBTREE_OK) page = buf;
-    }
-    if (page && bt_get_u32(page + 4) == page_checksum(page, (uint32_t)ps)) {
-        if ((BtPageType)page[0] == CBTREE_PAGE_LEAF) {
-            raw->page = page;
+static CbtreeStatus bt_pager_pin_next_leaf(BtPager *p, const BtNode *leaf, const BtNode **out_next);
+static CbtreeStatus pin_next_leaf_locked(BtPager *p, const BtNode *leaf, const BtNode **out_next);
+
+/* Like bt_pager_pin_next_leaf(), for lock-free scans: the right neighbour `next_id` of the current
+ * leaf, which is either cached (`leaf`, stale once superseded) or a raw image (`leaf` NULL, read
+ * when publish_seq was `src_pub`: its next link is stale once a publish may have moved keys between
+ * leaves). On a miss the admission filter rejects, the neighbour's image is returned in `raw`
+ * (*out_next = NULL) instead of being cached; `cached` forces the cached load (the image was
+ * unusable). CBTREE_INTERNAL_RETRY: the link is stale (a publish happened since). */
+static CbtreeStatus bt_pager_peek_next(BtPager *p, const BtNode *leaf, CbtreePageID next_id, uint64_t src_pub,
+                                       bool cached, const BtNode **out_next, PointRaw *raw) {
+    raw->page = NULL;
+    raw->heap = NULL;
+    *out_next = NULL;
+    if (leaf) {
+        BtNode *sw = atomic_load_explicit(&((BtNode *)leaf)->swizzled_next, memory_order_acquire);
+        if (CBTREE_LIKELY(sw != NULL)) {
+            node_touch(sw);
+            *out_next = sw;
             return CBTREE_OK;
         }
-        if ((BtPageType)page[0] == CBTREE_PAGE_FREE && point_raw_done(p, raw)) {
-            return (CbtreeStatus)CBTREE_INTERNAL_RETRY; /* see bt_pager_pin_child_mut() */
+    }
+    int64_t packed = 0;
+    bool in_wal = false;
+    int wal_fd = -1;
+    const BtMap *map = NULL;
+    uint32_t f = 0;
+    static _Thread_local uint32_t tl_resample_next;
+    if (!cached && p->freq && next_id != CBTREE_META_PAGE_ID && (++tl_resample_next & 63U)) {
+        for (int attempt = 0; attempt < 64; attempt++) {
+            uint64_t s1 = atomic_load_explicit(&p->cache_seq, memory_order_acquire);
+            if (s1 & 1) {
+                CBTREE_CPU_RELAX();
+                continue;
+            }
+            bool stale = leaf ? node_ids_stale(p, leaf)
+                              : atomic_load_explicit(&p->publish_seq, memory_order_acquire) != src_pub;
+            if (stale || __atomic_load_n(&p->cache.count, __ATOMIC_ACQUIRE) < p->cache.cap ||
+                cache_contains_racy(&p->cache, next_id)) {
+                break;
+            }
+            if (f == 0) f = freq_bump(p, next_id);
+            if (f > atomic_load_explicit(&p->admit_floor, memory_order_relaxed) + CBTREE_ADMIT_MARGIN) break;
+            in_wal = pager_wal_lookup_racy(p, next_id, &packed, &wal_fd);
+            map = atomic_load_explicit(&p->db_map, memory_order_acquire);
+            raw->seq0 = atomic_load_explicit(&p->src_seq, memory_order_acquire);
+            raw->pub0 = atomic_load_explicit(&p->publish_seq, memory_order_acquire);
+            if (atomic_load_explicit(&p->cache_seq, memory_order_relaxed) == s1) goto read_page;
         }
     }
-    /* Internal page, changed under us, unreadable or corrupt: the cached path decides. */
-    (void)point_raw_done(p, raw);
-    return bt_pager_pin_child_mut(p, parent, cidx, out_child);
+
+    pager_lock_cache(p);
+    if (leaf ? node_ids_stale(p, leaf) : atomic_load_explicit(&p->publish_seq, memory_order_relaxed) != src_pub) {
+        cache_unlock(p);
+        return (CbtreeStatus)CBTREE_INTERNAL_RETRY;
+    }
+    if (cached || next_id == CBTREE_META_PAGE_ID || cache_find(&p->cache, next_id) ||
+        pager_admit_locked(p, next_id, f)) {
+        if (leaf) return pin_next_leaf_locked(p, leaf, out_next); /* caches and swizzles */
+        BtNode *n = NULL;
+        CbtreeStatus st = pager_pin_node_locked(p, next_id, NULL, &n);
+        /* A cold load may drop cache_mu: the link must still be current afterwards. */
+        if (st == CBTREE_OK && atomic_load_explicit(&p->publish_seq, memory_order_relaxed) != src_pub) {
+            st = (CbtreeStatus)CBTREE_INTERNAL_RETRY;
+        }
+        if (st == CBTREE_OK && n->type == CBTREE_PAGE_FREE) st = (CbtreeStatus)CBTREE_INTERNAL_RETRY;
+        cache_unlock(p);
+        if (st == CBTREE_OK) *out_next = n;
+        return st;
+    }
+    {
+        const BtWAL *w = pager_wal_lookup(p, next_id, &packed);
+        in_wal = w != NULL;
+        wal_fd = w ? w->fd : -1;
+    }
+    map = atomic_load_explicit(&p->db_map, memory_order_relaxed);
+    raw->seq0 = atomic_load_explicit(&p->src_seq, memory_order_relaxed);
+    raw->pub0 = atomic_load_explicit(&p->publish_seq, memory_order_relaxed);
+    cache_unlock(p);
+
+read_page:;
+    int r = peek_read_page(p, next_id, in_wal, wal_fd, packed, map, raw);
+    if (r > 0) return CBTREE_OK;
+    if (r == 0) return (CbtreeStatus)CBTREE_INTERNAL_RETRY; /* FREE: the neighbour was merged away */
+    return bt_pager_peek_next(p, leaf, next_id, src_pub, true, out_next, raw);
 }
 
 enum { RAW_ABSENT = 0, RAW_FOUND = 1, RAW_BAD = 2 };
@@ -5441,9 +5542,15 @@ static CbtreeStatus bt_pager_pin_next_leaf(BtPager *p, const BtNode *leaf, const
         return CBTREE_OK;
     }
 
-    CbtreePageID next_id = leaf->next_page;
     pager_lock_cache(p);
-    sw = atomic_load_explicit(&mleaf->swizzled_next, memory_order_acquire);
+    return pin_next_leaf_locked(p, leaf, out_next);
+}
+
+/* bt_pager_pin_next_leaf() with cache_mu held (released on return). */
+static CbtreeStatus pin_next_leaf_locked(BtPager *p, const BtNode *leaf, const BtNode **out_next) {
+    BtNode *mleaf = (BtNode *)leaf;
+    CbtreePageID next_id = leaf->next_page;
+    BtNode *sw = atomic_load_explicit(&mleaf->swizzled_next, memory_order_acquire);
     if (sw != NULL) {
         cache_unlock(p);
         *out_next = sw;
@@ -7359,6 +7466,8 @@ typedef struct {
     size_t len;
     size_t emitted;
     bool exclusive; /* resume strictly after `key` (it was already delivered or skipped) */
+    bool no_raw;    /* retry on the cached path only (a raw leaf held an overflow value) */
+    uint8_t *rbuf;  /* raw leaf copy (page_size) + its last key (CBTREE_MAX_KEY_LIMIT), lazily */
 } ScanResume;
 
 static CbtreeStatus scan_save_resume(ScanResume *rs, const uint8_t *key, size_t len, size_t emitted,
@@ -7377,6 +7486,69 @@ static CbtreeStatus scan_save_resume(ScanResume *rs, const uint8_t *key, size_t 
     rs->len = len;
     rs->emitted = emitted;
     return (CbtreeStatus)CBTREE_INTERNAL_RETRY;
+}
+
+/* Copies a peeked raw leaf into the scan's private buffer (callbacks run while the scan holds it,
+ * and the mapping may change) and validates the copy. */
+static bool scan_take_raw(BtPager *p, PointRaw *pr, ScanResume *rs) {
+    if (!rs->rbuf) rs->rbuf = bt_alloc_aligned64(p->page_size + CBTREE_MAX_KEY_LIMIT);
+    if (rs->rbuf) memcpy(rs->rbuf, pr->page, p->page_size);
+    return point_raw_done(p, pr) && rs->rbuf;
+}
+
+/* Delivers the records of a raw leaf copy (rs->rbuf) like the cached loop below. *raw_seek: skip
+ * records before seek_key (first leaf only). Sets *done when the scan ends here. */
+static CBTREE_NOINLINE CbtreeStatus scan_raw_leaf(size_t ps, ScanResume *rs, bool *raw_seek,
+                                                  const uint8_t *seek_key, size_t seek_len,
+                                                  const uint8_t *end, size_t end_len,
+                                                  const uint8_t *prefix, size_t prefix_len, size_t limit,
+                                                  CbtreeScanCallback cb, void *user_data, size_t *emitted,
+                                                  const uint8_t **last_key, size_t *last_len, bool *done) {
+    const uint8_t *rleaf = rs->rbuf;
+    uint32_t rcnt = bt_get_u16(rleaf + 2);
+    size_t off = CBTREE_PAGE_HEADER_SIZE;
+    const uint8_t *lk = NULL;
+    size_t lkl = 0;
+    *done = true;
+    for (uint32_t i = 0; i < rcnt; i++) {
+        if (off + 4 > ps) return CBTREE_ERR_CORRUPT_PAGE;
+        uint16_t kl = bt_get_u16(rleaf + off);
+        uint16_t rvl = bt_get_u16(rleaf + off + 2);
+        size_t vl = bt_val_inline_len(rvl);
+        off += 4;
+        if (off + kl + vl > ps || kl > CBTREE_MAX_KEY_LIMIT) return CBTREE_ERR_CORRUPT_PAGE;
+        const uint8_t *kp = rleaf + off;
+        off += kl + vl;
+        if (*raw_seek) {
+            int c = bt_bytes_cmp(kp, kl, seek_key, seek_len);
+            if (c < 0 || (c == 0 && rs->key && rs->exclusive)) continue;
+            *raw_seek = false;
+        }
+        lk = kp;
+        lkl = kl;
+        if (prefix && (kl < prefix_len || (prefix_len > 0 && memcmp(kp, prefix, prefix_len) != 0))) {
+            return CBTREE_OK;
+        }
+        if (end && bt_bytes_cmp(kp, kl, end, end_len) > 0) return CBTREE_OK;
+        if (CBTREE_UNLIKELY(bt_val_is_overflow(rvl))) {
+            /* Overflow chains are read with stale-source checks on a cached leaf: redo this scan
+             * from here on the cached path. */
+            rs->no_raw = true;
+            return scan_save_resume(rs, kp, kl, *emitted, false);
+        }
+        if (!cb(kp, kl, kp + kl, rvl, user_data)) return CBTREE_OK;
+        ++*emitted;
+        if (limit > 0 && *emitted >= limit) return CBTREE_OK;
+    }
+    *raw_seek = false;
+    if (lk) { /* the copy is reused for the next leaf: keep the resume key apart */
+        uint8_t *kb = rs->rbuf + ps;
+        memcpy(kb, lk, lkl);
+        *last_key = kb;
+        *last_len = lkl;
+    }
+    *done = false;
+    return CBTREE_OK;
 }
 
 static CbtreeStatus tree_scan_impl(ReadCtx *ctx,
@@ -7398,8 +7570,14 @@ static CbtreeStatus tree_scan_impl(ReadCtx *ctx,
     }
     uint32_t seek_pfx = seek_key ? bt_key_prefix(seek_key, seek_len) : 0;
 
-    /* Descend zero-copy to starting leaf (uses lock-free root pin when !ctx->ts). */
+    /* Descend zero-copy to starting leaf (uses lock-free root pin when !ctx->ts). A lock-free scan
+     * reads leaves the cache does not hold as raw images, like point reads (bt_pager_peek_child):
+     * `rleaf` is then the scan's validated private copy, and `rpub` the publish_seq its next link
+     * is valid under. */
     const BtNode *leaf = NULL;
+    const uint8_t *rleaf = NULL;
+    uint64_t rpub = 0;
+    bool use_raw = ctx->ts == NULL && rs != NULL && !rs->no_raw;
     if (ctx->ts == NULL) {
         BtNode *n = NULL;
         CbtreeStatus st = bt_pager_pin_root(ctx->pager, &n);
@@ -7411,13 +7589,29 @@ static CbtreeStatus tree_scan_impl(ReadCtx *ctx,
             if (CBTREE_LIKELY(sw != NULL)) {
                 node_touch(sw);
                 n = sw;
+            } else if (use_raw) {
+                PointRaw pr;
+                BtNode *parent = n;
+                st = bt_pager_peek_child(ctx->pager, parent, cidx, &n, &pr);
+                if (st != CBTREE_OK) return st;
+                if (!n) {
+                    rpub = pr.pub0;
+                    if (scan_take_raw(ctx->pager, &pr, rs)) { /* else: through the cache */
+                        rleaf = rs->rbuf;
+                        break;
+                    }
+                    st = bt_pager_pin_child_mut(ctx->pager, parent, cidx, &n);
+                    if (st != CBTREE_OK) return st;
+                }
             } else {
                 st = bt_pager_pin_child_mut(ctx->pager, n, cidx, &n);
                 if (st != CBTREE_OK) return st;
             }
         }
-        if (n->type != CBTREE_PAGE_LEAF) return CBTREE_ERR_CORRUPT_PAGE;
-        leaf = n;
+        if (!rleaf) {
+            if (n->type != CBTREE_PAGE_LEAF) return CBTREE_ERR_CORRUPT_PAGE;
+            leaf = n;
+        }
     } else {
         CbtreePageID cur_id = ctx_root_id(ctx);
         if (cur_id == 0) return CBTREE_OK;
@@ -7439,7 +7633,8 @@ static CbtreeStatus tree_scan_impl(ReadCtx *ctx,
     }
 
     size_t start_idx = 0;
-    if (seek_key) {
+    bool raw_seek = rleaf != NULL && seek_key != NULL; /* first raw leaf: skip keys before seek_key */
+    if (seek_key && leaf) {
         start_idx = bt_node_find_leaf(leaf, seek_key, seek_len, seek_pfx, NULL);
         if (rs && rs->key && rs->exclusive && start_idx < leaf->count) {
             size_t kl = 0;
@@ -7453,8 +7648,17 @@ static CbtreeStatus tree_scan_impl(ReadCtx *ctx,
      * must restart at a leaf boundary. NULL means the original seek position still applies. */
     const uint8_t *last_key = (rs && rs->key) ? rs->key : NULL;
     size_t last_len = (rs && rs->key) ? rs->len : 0;
-    while (leaf) {
-        CbtreePageID next_id = leaf->next_page;
+    while (leaf || rleaf) {
+        CbtreePageID next_id;
+        if (CBTREE_UNLIKELY(rleaf != NULL)) {
+            next_id = bt_get_u64(rleaf + 16);
+            bool done = false;
+            CbtreeStatus rst = scan_raw_leaf(ctx->pager->page_size, rs, &raw_seek, seek_key, seek_len, end, end_len,
+                                             prefix, prefix_len, limit, cb, user_data, &emitted, &last_key,
+                                             &last_len, &done);
+            if (rst != CBTREE_OK || done) return rst;
+        } else {
+        next_id = leaf->next_page;
         uint32_t cnt = leaf->count;
 
         if (CBTREE_LIKELY(leaf->slots != NULL && leaf->arena_cap <= 65535U)) {
@@ -7546,10 +7750,42 @@ static CbtreeStatus tree_scan_impl(ReadCtx *ctx,
                 last_len = klens[cnt - 1];
             }
         }
+        }
 
         if (next_id == 0) break;
         CbtreeStatus st;
         if (CBTREE_LIKELY(ctx->ts == NULL)) {
+            BtNode *sw = rleaf ? NULL : atomic_load_explicit(&((BtNode *)leaf)->swizzled_next, memory_order_acquire);
+            if (CBTREE_LIKELY(sw != NULL)) { /* cached neighbour: same as bt_pager_pin_next_leaf() */
+                node_touch(sw);
+                leaf = sw;
+                start_idx = 0;
+                continue;
+            }
+            if (use_raw) {
+                PointRaw pr;
+                const BtNode *nx = NULL;
+                const BtNode *cur = rleaf ? NULL : leaf;
+                st = bt_pager_peek_next(ctx->pager, cur, next_id, rpub, false, &nx, &pr);
+                if (st == CBTREE_OK && !nx) {
+                    uint64_t pub = pr.pub0;
+                    if (scan_take_raw(ctx->pager, &pr, rs)) {
+                        rpub = pub;
+                    } else { /* source overwritten under the copy: load it through the cache */
+                        st = bt_pager_peek_next(ctx->pager, cur, next_id, rpub, true, &nx, &pr);
+                    }
+                }
+                if (st == (CbtreeStatus)CBTREE_INTERNAL_RETRY) {
+                    if (!last_key) return st;
+                    return scan_save_resume(rs, last_key, last_len, emitted, true);
+                }
+                if (st != CBTREE_OK) return st;
+                if (nx && nx->type != CBTREE_PAGE_LEAF) return CBTREE_ERR_CORRUPT_PAGE;
+                leaf = nx;
+                rleaf = nx ? NULL : rs->rbuf;
+                start_idx = 0;
+                continue;
+            }
             st = bt_pager_pin_next_leaf(ctx->pager, leaf, &leaf);
             if (st == (CbtreeStatus)CBTREE_INTERNAL_RETRY) {
                 if (!last_key) return st;
@@ -7564,6 +7800,7 @@ static CbtreeStatus tree_scan_impl(ReadCtx *ctx,
     }
     return CBTREE_OK;
 }
+
 
 /* ==================== Split Helpers ==================== */
 
@@ -10364,16 +10601,19 @@ static CbtreeStatus scan_lockfree(CbtreeDB *db, const uint8_t *start, size_t sta
         uint64_t seq0 = read_attempt_begin(db->pager);
         int slot = bt_ebr_enter(&db->pager->ebr);
         ReadCtx ctx = {.pager = db->pager, .ts = NULL};
+        bool no_raw0 = rs.no_raw;
         st = tree_scan_impl(&ctx, start, start_len, end, end_len, prefix, prefix_len,
                             limit, cb, user_data, &rs);
         bt_ebr_exit(&db->pager->ebr, slot);
         if (CBTREE_LIKELY(st != (CbtreeStatus)CBTREE_INTERNAL_RETRY)) break;
+        if (rs.no_raw && !no_raw0) continue; /* a raw leaf held an overflow value: redo cached */
         if (!read_attempt_should_retry(db->pager, seq0)) {
             st = CBTREE_ERR_CORRUPT_PAGE;
             break;
         }
     }
     free(rs.key);
+    free(rs.rbuf);
     return st;
 }
 
