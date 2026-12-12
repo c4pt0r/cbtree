@@ -8,7 +8,7 @@ This document describes the internal data structures, on-disk file formats, conc
 
 ```text
 cbtree/
-├── cbtree.h                 # Single public C/C++ header (51 exported cbtree_* symbols)
+├── cbtree.h                 # Single public C/C++ header (52 exported cbtree_* symbols)
 ├── cbtree.c                 # Amalgamated C11 implementation (zero third-party deps)
 ├── Makefile                 # Targets: lib, server, test, test-tsan, chaos, chaos-tsan, bench, proof
 ├── docs/
@@ -17,7 +17,7 @@ cbtree/
 ├── examples/
 │   ├── redis_server.c       # Multi-threaded RESP2 server (cbtree-redis)
 │   ├── bench_cbtree.c       # Parameterized micro & durability benchmark
-│   ├── test_cbtree.c        # 29 unit, crash, concurrency & API tests
+│   ├── test_cbtree.c        # 55 unit, crash, concurrency & API tests
 │   └── chaos_cbtree.c       # 5 chaos fault-injection suites
 └── proofs/
     └── CbtreeProofs.lean    # Lean 4.33.1 machine-checked safety proofs
@@ -109,16 +109,15 @@ Cacheline 1 (Offset 64..127) — Links, Page IDs, Cold Write Metadata
 +----------------------+-----------+-----------+-----------------------+
 ```
 
-### 3.2 Flat Leaf Slab Allocation & 512-Slot Slab Pool
+### 3.2 Slot-Only Flat Leaf Slab Allocation & Batched Slab Pool
 
-Every cached read-only leaf is allocated in a single 64-byte-aligned block (`alloc_flat_leaf_with_mem`):
+Every cached read-only leaf is allocated in a single 64-byte-aligned block (`alloc_flat_leaf_with_mem`) without legacy `keys[]`/`vals[]`/`key_lens[]`/`val_lens[]` arrays (~20 bytes/slot saved, zero pointer-fixup loop on CoW, `arena_cap` clamped to `<= 65535` so `uint16_t` offsets fit all page sizes up to 64 KiB):
 
 ```text
-[ BtNode (128B) | key_prefixes[cap] | BtLeafSlot[cap] | keys[cap] | vals[cap]
-  | key_lens[cap] | val_lens[cap] | hash_tags[cap] | arena[arena_cap] ]
+[ BtNode (128B) | key_prefixes[cap] | BtLeafSlot[cap] | arena[arena_cap] | hash_tags[cap] ]
 ```
 
-When a flat leaf is retired and later freed by EBR (`ebr_free_node_cb`), its slab is returned to `BtPager.slab_pool` (capacity `CBTREE_SLAB_POOL_CAP = 512`). Subsequent CoW clones (`bt_node_cow_flat_leaf`) pop a matching slab in O(1) LIFO order, avoiding `posix_memalign`/`free` contention.
+When a flat leaf is retired and later freed by EBR (`ebr_free_node_cb`), its slab is returned to `BtPager.slab_pool` (capacity `CBTREE_SLAB_POOL_CAP = 512`). During `cbtree_put_batch()`, a stack-allocated 32-slot `BtLocalSlabCache` batch-refills from `slab_pool` under a single `cache_mu` lock, reducing per-leaf lock acquisitions by up to 32x.
 
 ### 3.3 `BtTxState` (Per-Transaction Staged Page Pool)
 
@@ -284,9 +283,9 @@ Recovery on cbtree_open():
 
 ## 7. Public API & Configuration (`CbtreeOptions`)
 
-`cbtree.h` exports 51 `cbtree_*` symbols covering:
+`cbtree.h` exports 52 `cbtree_*` symbols covering:
 - **Lifecycle & Defaults:** `cbtree_options_default`, `cbtree_open` (with cross-process `flock()` exclusive/shared locking), `cbtree_close`.
-- **Point Operations:** `cbtree_put`, `cbtree_put_batch`, `cbtree_get`, `cbtree_get_into` (returns `CBTREE_ERR_BUFFER_TOO_SMALL` on truncation), `cbtree_exists`, `cbtree_delete`.
+- **Point & Batch Operations:** `cbtree_put`, `cbtree_put_batch`, `cbtree_get`, `cbtree_get_into` (returns `CBTREE_ERR_BUFFER_TOO_SMALL` on truncation), `cbtree_get_batch` (high-QD Linux `io_uring` `IORING_OP_READ` level-synchronous wave lookup), `cbtree_exists`, `cbtree_delete`.
 - **Mixed Atomic WriteBatch:** `cbtree_batch_new`, `cbtree_batch_put`, `cbtree_batch_delete`, `cbtree_batch_count`, `cbtree_batch_clear`, `cbtree_batch_commit` (single compact `WALL` logical WAL frame supporting both `PUT` and `DELETE`), `cbtree_batch_free`.
 - **Bidirectional Pull Iterator & Callback Scans:** `cbtree_iter_new`, `cbtree_iter_seek_first`, `cbtree_iter_seek_last`, `cbtree_iter_seek`, `cbtree_iter_next`, `cbtree_iter_prev`, `cbtree_iter_valid`, `cbtree_iter_key`, `cbtree_iter_val`, `cbtree_iter_free`, plus `cbtree_scan` and `cbtree_prefix_scan`.
 - **Explicit Transactions:** `cbtree_begin` (blocks on `write_mu`), `cbtree_try_begin` (non-blocking), `cbtree_tx_put`, `cbtree_tx_get`, `cbtree_tx_delete`, `cbtree_tx_scan`, `cbtree_tx_prefix_scan`, `cbtree_tx_commit`, `cbtree_tx_rollback`.

@@ -172,6 +172,21 @@ CbtreeStatus cbtree_get(CbtreeDB *db, const void *key, size_t key_len,
 CbtreeStatus cbtree_get_into(CbtreeDB *db, const void *key, size_t key_len,
                              void *buf, size_t buf_cap, size_t *out_len);
 
+/*
+ * High-throughput lock-free batch lookup with Linux io_uring QD=64 cold-read wave parallelism:
+ *   - Hot/swizzled keys resolve immediately under one EBR guard.
+ *   - Cold page misses across the batch are deduplicated and read concurrently via io_uring
+ *     IORING_OP_READ (with pread/mmap fallback), accelerating out-of-core random reads on NVMe.
+ *   - For each i in [0, count), out_statuses[i] is set (CBTREE_OK / CBTREE_ERR_NOT_FOUND / err);
+ *     when CBTREE_OK, out_vals[i] is caller-owned (free() by caller, NUL-terminated) and
+ *     out_lens[i] holds the value length. Otherwise out_vals[i] = NULL, out_lens[i] = 0.
+ */
+CbtreeStatus cbtree_get_batch(CbtreeDB *db,
+                              const void *const *keys, const size_t *key_lens,
+                              size_t count,
+                              uint8_t **out_vals, size_t *out_lens,
+                              CbtreeStatus *out_statuses);
+
 /* Lock-free existence check without copying value bytes or reading overflow pages. */
 CbtreeStatus cbtree_exists(CbtreeDB *db, const void *key, size_t key_len, bool *out_exists);
 
