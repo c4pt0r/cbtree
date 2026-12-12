@@ -3466,7 +3466,9 @@ static void *rt_scanner(void *arg) {
 }
 
 /* cbtree_get_batch answers keys from leaf images it does not cache, too (mapping, pread and
- * io_uring sources); every stable key must be found with its own value, absent keys not found. */
+ * io_uring sources); every stable key must be found with its own value, absent keys not found,
+ * and a key's version (rewritten with increasing rounds) never goes back: an outdated image
+ * would return an older one. */
 static void *rt_batch_reader(void *arg) {
     RtArgs *a = (RtArgs *)arg;
     unsigned s = a->seed;
@@ -3477,10 +3479,17 @@ static void *rt_batch_reader(void *arg) {
     uint8_t *vals[N];
     size_t vl[N];
     CbtreeStatus sts[N];
+    int ids[N];
+    int *seen = calloc(3000, sizeof(int)); /* highest version seen per stable key */
+    if (!seen) {
+        atomic_store(a->bad, 1);
+        return NULL;
+    }
     while (!atomic_load(a->stop)) {
         for (int i = 0; i < N; i++) {
             s = s * 1103515245u + 12345u;
             int id = (int)((s >> 8) % 3000);
+            ids[i] = id;
             if (i % 8 == 7) {
                 snprintf(kb[i], sizeof(kb[i]), "stable-%05d-x", id); /* never written */
             } else {
@@ -3495,6 +3504,19 @@ static void *rt_batch_reader(void *arg) {
             bool ok = st == CBTREE_OK &&
                       (absent ? sts[i] == CBTREE_ERR_NOT_FOUND && vals[i] == NULL
                               : sts[i] == CBTREE_OK && vl[i] >= kl[i] && memcmp(vals[i], kb[i], kl[i]) == 0);
+            if (ok && !absent) {
+                int ver = -1;
+                char vs[96];
+                size_t n = vl[i] < sizeof(vs) - 1 ? vl[i] : sizeof(vs) - 1;
+                memcpy(vs, vals[i], n);
+                vs[n] = '\0';
+                const char *eq = strstr(vs, "=v");
+                if (!eq || sscanf(eq + 2, "%d", &ver) != 1 || ver < seen[ids[i]]) {
+                    ok = false;
+                } else {
+                    seen[ids[i]] = ver;
+                }
+            }
             if (!ok) {
                 fprintf(stderr, "read-through: get_batch %s -> %s / %s\n", kb[i], cbtree_status_str(st),
                         cbtree_status_str(sts[i]));
@@ -3503,6 +3525,7 @@ static void *rt_batch_reader(void *arg) {
             free(vals[i]);
         }
     }
+    free(seen);
     return NULL;
 }
 
