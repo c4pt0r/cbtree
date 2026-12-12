@@ -79,11 +79,19 @@
 /* For tiny helpers on the hottest paths: GCC's `inline` heuristics otherwise drop them out of
  * line as unrelated code changes the number of call sites (a measurable loss in key compares). */
 #define CBTREE_ALWAYS_INLINE inline __attribute__((always_inline))
+#if defined(__x86_64__) || defined(__i386__)
+#define CBTREE_CPU_RELAX() __builtin_ia32_pause()
+#elif defined(__aarch64__)
+#define CBTREE_CPU_RELAX() __asm__ __volatile__("yield" ::: "memory")
+#else
+#define CBTREE_CPU_RELAX() ((void)0)
+#endif
 #else
 #define CBTREE_LIKELY(x) (x)
 #define CBTREE_UNLIKELY(x) (x)
 #define CBTREE_PREFETCH_R(addr) ((void)(addr))
 #define CBTREE_ALWAYS_INLINE inline
+#define CBTREE_CPU_RELAX() ((void)0)
 #endif
 
 static const uint8_t g_zero_page[4096];
@@ -5107,7 +5115,12 @@ static uint32_t freq_bump(BtPager *p, CbtreePageID id) {
     uint32_t width = p->freq_mask + 1;
     /* The shared counter is bumped once per 64 misses of a thread: a per-miss atomic on one
      * cacheline would serialize every core taking misses. */
+    static _Thread_local const BtPager *tl_pager;
     static _Thread_local uint32_t tl_adds;
+    if (CBTREE_UNLIKELY(tl_pager != p)) {
+        tl_pager = p;
+        tl_adds = 0;
+    }
     if (CBTREE_LIKELY(++tl_adds & 63U)) return m;
     uint32_t before = atomic_fetch_add_explicit(&p->freq_adds, 64, memory_order_relaxed);
     if (before < 10U * width && before + 64 >= 10U * width) {
@@ -5115,10 +5128,18 @@ static uint32_t freq_bump(BtPager *p, CbtreePageID id) {
             uint8_t v = atomic_load_explicit(&p->freq[i], memory_order_relaxed);
             atomic_store_explicit(&p->freq[i], (uint8_t)(v >> 1), memory_order_relaxed);
         }
+        /* The floor is an estimate too: age it with them (see bt_pager_peek_child). */
+        uint32_t fl = atomic_load_explicit(&p->admit_floor, memory_order_relaxed);
+        atomic_store_explicit(&p->admit_floor, fl >> 1, memory_order_relaxed);
         atomic_store_explicit(&p->freq_adds, 0, memory_order_relaxed);
     }
     return m;
 }
+
+/* An admitted page must be this much hotter than the victim (sketch units): without the margin,
+ * a hot set larger than the cache keeps evicting itself (equally hot pages differ by sketch noise),
+ * paying a locked decode + eviction per miss for no gain in hit ratio. */
+#define CBTREE_ADMIT_MARGIN 2U
 
 /* Caller holds cache_mu: should missed page `id` be decoded into the cache? `f` is the miss's
  * sketch estimate if the caller already counted it, else 0 (counted here). */
@@ -5130,7 +5151,7 @@ static bool pager_admit_locked(BtPager *p, CbtreePageID id, uint32_t f) {
     if (!victim) return true;
     uint32_t fv = freq_estimate(p, victim->id);
     atomic_store_explicit(&p->admit_floor, fv, memory_order_relaxed);
-    return f > fv;
+    return f > fv + CBTREE_ADMIT_MARGIN;
 }
 
 typedef struct {
@@ -5190,15 +5211,33 @@ static CbtreeStatus bt_pager_peek_child(BtPager *p, BtNode *parent, size_t cidx,
      * Only a miss the admission filter would reject anyway (sketch estimate not above the last
      * victim's) is served this way; anything else takes the lock. */
     uint32_t f = 0;
-    uint64_t s1 = atomic_load_explicit(&p->cache_seq, memory_order_acquire);
-    if (!(s1 & 1) && p->freq && cid != CBTREE_META_PAGE_ID && !node_ids_stale(p, parent) &&
-        __atomic_load_n(&p->cache.count, __ATOMIC_ACQUIRE) >= p->cache.cap &&
-        !cache_contains_racy(&p->cache, cid) &&
-        (f = freq_bump(p, cid)) <= atomic_load_explicit(&p->admit_floor, memory_order_relaxed)) {
-        in_wal = pager_wal_lookup_racy(p, cid, &packed, &wal_fd);
-        map = atomic_load_explicit(&p->db_map, memory_order_relaxed);
-        raw->seq0 = atomic_load_explicit(&p->src_seq, memory_order_acquire);
-        if (atomic_load_explicit(&p->cache_seq, memory_order_relaxed) == s1) goto read_page;
+    /* Every 64th eligible miss of a thread takes the locked path anyway: that refreshes
+     * admit_floor (sampled only there), so a floor that once saturated cannot shut admission. */
+    static _Thread_local uint32_t tl_resample;
+    if (p->freq && cid != CBTREE_META_PAGE_ID && (++tl_resample & 63U)) {
+        /* Any cache_mu holder invalidates in-flight optimistic readers; falling back to the lock
+         * right away would turn one holder into a convoy of readers, so retry (and wait out a
+         * holder) like any seqlock reader, and take the lock only if that keeps failing. */
+        for (int attempt = 0; attempt < 64; attempt++) {
+            uint64_t s1 = atomic_load_explicit(&p->cache_seq, memory_order_acquire);
+            if (s1 & 1) {
+                CBTREE_CPU_RELAX();
+                continue;
+            }
+            if (node_ids_stale(p, parent) ||
+                __atomic_load_n(&p->cache.count, __ATOMIC_ACQUIRE) < p->cache.cap ||
+                cache_contains_racy(&p->cache, cid)) {
+                break; /* stale parent, cache filling up or maybe cached: the locked path decides */
+            }
+            if (f == 0) f = freq_bump(p, cid);
+            if (f > atomic_load_explicit(&p->admit_floor, memory_order_relaxed) + CBTREE_ADMIT_MARGIN) {
+                break; /* may be admitted */
+            }
+            in_wal = pager_wal_lookup_racy(p, cid, &packed, &wal_fd);
+            map = atomic_load_explicit(&p->db_map, memory_order_acquire);
+            raw->seq0 = atomic_load_explicit(&p->src_seq, memory_order_acquire);
+            if (atomic_load_explicit(&p->cache_seq, memory_order_relaxed) == s1) goto read_page;
+        }
     }
 
     pager_lock_cache(p);
@@ -6542,7 +6581,11 @@ static CbtreeStatus bt_tx_state_prepare_logical(BtTxState *ts) {
     /* If every resident page could end up dirty, pre-allocate the over-commit entries too. */
     BtPageCache *c = &p->cache;
     size_t dirty_after = p->logical_dirty_count + n;
-    for (size_t extra = dirty_after > c->cap ? dirty_after - c->cap : 0; st == CBTREE_OK && extra > 0; extra--) {
+    size_t extra = dirty_after > c->cap ? dirty_after - c->cap : 0;
+    /* Free entries can be reused (over-commit entries go back to the free list): add only the
+     * shortfall, so a long over-committed stretch does not grow the list on every batch. */
+    for (BtCacheNode *fe = c->free_head; fe && extra > 0; fe = fe->hash_next) extra--;
+    for (; st == CBTREE_OK && extra > 0; extra--) {
         BtCacheNode *cn = bt_calloc_aligned64(sizeof(BtCacheNode));
         if (!cn) {
             st = CBTREE_ERR_NOMEM;
