@@ -3465,6 +3465,70 @@ static void *rt_scanner(void *arg) {
     return NULL;
 }
 
+/* cbtree_get_batch answers keys from leaf images it does not cache, too (mapping, pread and
+ * io_uring sources); every stable key must be found with its own value, absent keys not found,
+ * and a key's version (rewritten with increasing rounds) never goes back: an outdated image
+ * would return an older one. */
+static void *rt_batch_reader(void *arg) {
+    RtArgs *a = (RtArgs *)arg;
+    unsigned s = a->seed;
+    enum { N = 48 };
+    char kb[N][24];
+    const void *kp[N];
+    size_t kl[N];
+    uint8_t *vals[N];
+    size_t vl[N];
+    CbtreeStatus sts[N];
+    int ids[N];
+    int *seen = calloc(3000, sizeof(int)); /* highest version seen per stable key */
+    if (!seen) {
+        atomic_store(a->bad, 1);
+        return NULL;
+    }
+    while (!atomic_load(a->stop)) {
+        for (int i = 0; i < N; i++) {
+            s = s * 1103515245u + 12345u;
+            int id = (int)((s >> 8) % 3000);
+            ids[i] = id;
+            if (i % 8 == 7) {
+                snprintf(kb[i], sizeof(kb[i]), "stable-%05d-x", id); /* never written */
+            } else {
+                snprintf(kb[i], sizeof(kb[i]), "stable-%05d", id);
+            }
+            kp[i] = kb[i];
+            kl[i] = strlen(kb[i]);
+        }
+        CbtreeStatus st = cbtree_get_batch(a->db, kp, kl, N, vals, vl, sts);
+        for (int i = 0; i < N; i++) {
+            bool absent = i % 8 == 7;
+            bool ok = st == CBTREE_OK &&
+                      (absent ? sts[i] == CBTREE_ERR_NOT_FOUND && vals[i] == NULL
+                              : sts[i] == CBTREE_OK && vl[i] >= kl[i] && memcmp(vals[i], kb[i], kl[i]) == 0);
+            if (ok && !absent) {
+                int ver = -1;
+                char vs[96];
+                size_t n = vl[i] < sizeof(vs) - 1 ? vl[i] : sizeof(vs) - 1;
+                memcpy(vs, vals[i], n);
+                vs[n] = '\0';
+                const char *eq = strstr(vs, "=v");
+                if (!eq || sscanf(eq + 2, "%d", &ver) != 1 || ver < seen[ids[i]]) {
+                    ok = false;
+                } else {
+                    seen[ids[i]] = ver;
+                }
+            }
+            if (!ok) {
+                fprintf(stderr, "read-through: get_batch %s -> %s / %s\n", kb[i], cbtree_status_str(st),
+                        cbtree_status_str(sts[i]));
+                atomic_store(a->bad, 1);
+            }
+            free(vals[i]);
+        }
+    }
+    free(seen);
+    return NULL;
+}
+
 static void test_point_read_through_under_churn(void) {
     /* Both read paths: the db mapping, and pread on the db fd (which compaction swaps). */
     for (int no_mmap = 0; no_mmap < 2; no_mmap++) {
@@ -3483,11 +3547,12 @@ static void test_point_read_through_under_churn(void) {
     ASSERT_OK(cbtree_checkpoint(db));
 
     _Atomic int stop = 0, bad = 0;
-    pthread_t th[7];
-    RtArgs args[7];
-    for (int t = 0; t < 7; t++) {
+    pthread_t th[9];
+    RtArgs args[9];
+    for (int t = 0; t < 9; t++) {
         args[t] = (RtArgs){.db = db, .stop = &stop, .bad = &bad, .seed = 77u + (unsigned)t};
-        ASSERT_TRUE(pthread_create(&th[t], NULL, t < 4 ? rt_reader : rt_scanner, &args[t]) == 0);
+        void *(*fn)(void *) = t < 4 ? rt_reader : t < 7 ? rt_scanner : rt_batch_reader;
+        ASSERT_TRUE(pthread_create(&th[t], NULL, fn, &args[t]) == 0);
     }
     unsigned s = 4242;
     for (int round = 0; round < 6000 && !atomic_load(&bad); round++) {
@@ -3518,7 +3583,7 @@ static void test_point_read_through_under_churn(void) {
         if (round % 3000 == 2900) ASSERT_OK(cbtree_compact(db));
     }
     atomic_store(&stop, 1);
-    for (int t = 0; t < 7; t++) pthread_join(th[t], NULL);
+    for (int t = 0; t < 9; t++) pthread_join(th[t], NULL);
     ASSERT_TRUE(!atomic_load(&bad));
     verify_db(db, "read-through churn");
     ASSERT_OK(cbtree_close(db));
