@@ -1091,6 +1091,12 @@ static CbtreeStatus wal_record_txn_summary(BtWAL *w, uint64_t lsn, CbtreeOpType 
     return CBTREE_OK;
 }
 
+/* Undoes the last wal_record_txn_summary() when its record could not be written. */
+static void wal_drop_last_txn_summary(BtWAL *w) {
+    w->txn_count--;
+    free(w->txns[w->txn_count].heap_pages);
+}
+
 static void encode_wal_header(uint8_t out[CBTREE_WAL_HEADER_SIZE], uint32_t page_size, uint64_t salt) {
     memset(out, 0, CBTREE_WAL_HEADER_SIZE);
     memcpy(out, WAL_MAGIC, 8);
@@ -1682,8 +1688,7 @@ static CbtreeStatus bt_wal_write_txn(BtWAL *w, uint64_t lsn, CbtreeOpType op,
     int werr = do_sync ? bt_pwrite_dsync(w->fd, buf, pos, (off_t)start_offset)
                        : bt_pwrite_full(w->fd, buf, pos, (off_t)start_offset);
     if (werr != 0) {
-        w->txn_count--; /* drop the summary recorded above */
-        free(w->txns[w->txn_count].heap_pages);
+        wal_drop_last_txn_summary(w);
         if (do_sync) wal_poison(w);
         if (w->prealloc_chunk == 0) {
             if (ftruncate(w->fd, (off_t)start_offset) != 0) {
@@ -1762,22 +1767,23 @@ static CbtreeStatus bt_wal_append_logical_batch(BtWAL *w, uint64_t lsn,
     c = bt_crc32_update(c, pay, payload_len);
     bt_put_u32(hdr + 28, bt_crc32_final(c));
 
+    /* Record the summary first: an OOM after the write would leave a replayable record behind. */
     int64_t start_offset = w->valid_end;
+    CbtreePageID dummy_pid = CBTREE_META_PAGE_ID;
+    st = wal_record_txn_summary(w, lsn, CBTREE_OP_BATCH, start_offset, &dummy_pid, 1);
+    if (st != CBTREE_OK) return st;
     wal_ensure_prealloc(w, start_offset + (int64_t)total_bytes);
 
     int werr = do_sync ? bt_pwrite_dsync(w->fd, buf, total_bytes, (off_t)start_offset)
                        : bt_pwrite_full(w->fd, buf, total_bytes, (off_t)start_offset);
     if (werr != 0) {
+        wal_drop_last_txn_summary(w);
         if (do_sync) wal_poison(w);
         if (w->prealloc_chunk == 0) {
             if (ftruncate(w->fd, (off_t)start_offset) != 0) {}
         }
         return CBTREE_ERR_IO;
     }
-
-    CbtreePageID dummy_pid = CBTREE_META_PAGE_ID;
-    st = wal_record_txn_summary(w, lsn, CBTREE_OP_BATCH, start_offset, &dummy_pid, 1);
-    if (st != CBTREE_OK) return st;
 
     w->valid_end = start_offset + (int64_t)total_bytes;
     w->committed_frames++;
@@ -5015,7 +5021,7 @@ static inline uint64_t read_attempt_begin(BtPager *p) {
 }
 
 /* After an attempt returned CBTREE_INTERNAL_RETRY: retry iff some publish happened since `seq0`.
- * WAL append + publish + seq bump share one cache_mu section, so a freed page observed while
+ * WAL index update + publish + seq bump share one cache_mu section, so a freed page observed while
  * publish_seq is unchanged means the published tree itself references a FREE page (corruption). */
 static inline bool read_attempt_should_retry(BtPager *p, uint64_t seq0) {
     if (atomic_load_explicit(&p->publish_seq, memory_order_acquire) != seq0) {
@@ -10293,19 +10299,20 @@ static CbtreeStatus bt_wal_append_write_batch(BtWAL *w, uint64_t lsn, const Cbtr
     c = bt_crc32_update(c, pay, payload_len);
     bt_put_u32(hdr + 28, bt_crc32_final(c));
 
+    /* Record the summary first: an OOM after the write would leave a replayable record behind. */
     int64_t start_offset = w->valid_end;
+    CbtreePageID dummy_pid = CBTREE_META_PAGE_ID;
+    st = wal_record_txn_summary(w, lsn, CBTREE_OP_BATCH, start_offset, &dummy_pid, 1);
+    if (st != CBTREE_OK) return st;
     wal_ensure_prealloc(w, start_offset + (int64_t)total_bytes);
 
     if (bt_pwrite_full(w->fd, buf, total_bytes, (off_t)start_offset) != 0) {
+        wal_drop_last_txn_summary(w);
         if (w->prealloc_chunk == 0) {
             if (ftruncate(w->fd, (off_t)start_offset) != 0) {}
         }
         return CBTREE_ERR_IO;
     }
-
-    CbtreePageID dummy_pid = CBTREE_META_PAGE_ID;
-    st = wal_record_txn_summary(w, lsn, CBTREE_OP_BATCH, start_offset, &dummy_pid, 1);
-    if (st != CBTREE_OK) return st;
 
     w->valid_end = start_offset + (int64_t)total_bytes;
     w->committed_frames++;
