@@ -4413,10 +4413,13 @@ static void *comb_writer(void *arg) {
 }
 
 static void test_combined_durable_puts(void) {
+    /* Durable and no-sync puts are both combined (and coalesced) under contention. */
+    for (int nosync = 0; nosync < 2; nosync++) {
     char path[256];
     make_temp_db_path(path, sizeof(path), "combine");
-    CbtreeOptions opts = cbtree_options_default(); /* durable: puts are combined */
+    CbtreeOptions opts = cbtree_options_default();
     opts.auto_checkpoint_frames = 200;
+    opts.disable_sync = nosync;
     CbtreeDB *db = NULL;
     ASSERT_OK(cbtree_open(path, &opts, &db));
     enum { T = 8 };
@@ -4444,6 +4447,7 @@ static void test_combined_durable_puts(void) {
     }
     ASSERT_OK(cbtree_close(db));
     cleanup_db_files(path);
+    }
     tests_run++;
 }
 
