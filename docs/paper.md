@@ -10,10 +10,10 @@ Modern storage engines face a sharp trade-off between performance and durability
 
 We present **`cbtree`**, a zero-dependency, single-header/single-source C11 persistent concurrent B+Tree storage engine, together with **`cbtree-redis`**, a multi-threaded RESP2 network frontend built directly on `libcbtree.a`. `cbtree` co-designs four layers: (1) a **cache-conscious node representation** featuring 128-byte (two-cacheline) `BtNode` headers, per-node 4-byte prefix-stripped key arrays (16 keys per cacheline), 8-byte compact leaf slots over interleaved key/value arenas, and hybrid AVX2 SIMD / branchless `cmov` search; (2) **lock-free concurrent reads** combining atomic pointer swizzling (both internal-to-child and leaf-to-next-leaf), 3-epoch memory reclamation (EBR) with high-water slot pruning, and lock-free parallel overflow page reads; (3) a **zero-data-loss NVMe write pipeline** uniting dual-mode WAL (compact physical page frames `WALF` and 59-byte/entry logical batches `WALL`), doublewrite torn-page protection, `fallocate`-preallocated written extents that bypass ext4 `i_size` metadata journaling, adaptive group commit, and native Linux `io_uring` (QD=64) checkpointing; and (4) a **3-phase `epoll` + `SO_REUSEPORT` network loop** that automatically coalesces `SET` commands across pipelined and concurrent connections.
 
-Critical safety invariants are machine-checked in **Lean 4** (7 theorems, 0 `sorry`), and the implementation passes **AddressSanitizer, UndefinedBehaviorSanitizer, ThreadSanitizer (0 data races)**, and **5 chaos fault-injection suites** including real `SIGKILL` storms. On an AMD Ryzen 9 9950X with an NVMe SSD:
-- On a 1M-key read/scan workload, `cbtree` outperforms `bbtree-store` by **1.88x** on single-thread `Get` (`126.2 ns` vs `237 ns`), **1.68x** on 8-thread `Get` (`19.6 ns` vs `33 ns`), and **2.41x** on full scan (`7.1 ns` vs `17.1 ns`), scaling to **60.28M ops/s** across 16 threads.
-- Under strict `--sync` durability, single-thread random `Put` reaches **`787-795 ops/s`** (~100% of raw NVMe `fdatasync` bandwidth at `781.8 ops/s`), while 1M-key durable batch ingestion reaches **`1,301,510 ops/s`** (`0.77 s`).
-- Against official **Redis 7.0.15** (`jemalloc`, `--io-threads 8`), `cbtree-redis` in strict `--sync` mode beats Redis `appendfsync always` by **1.95x** on `P=1 SET`, **2.47x** on `P=32 SET`, and **2.50x** on `P=32 GET`. In `--no-sync` mode (while still writing WAL to disk), `cbtree-redis` beats pure in-memory Redis by **2.79x** on `P=32 GET` (`8.06M req/s`), **2.50x** on 4KB `GET` (`1.92M req/s`), and surpasses Redis on both `P=1 SET` (`355K req/s`) and `P=1 GET` (`360K req/s`).
+Critical safety invariants are machine-checked in **Lean 4** (8 theorems, 0 `sorry`), and the implementation passes **AddressSanitizer, UndefinedBehaviorSanitizer, ThreadSanitizer (0 data races)**, and **5 chaos fault-injection suites** including real `SIGKILL` storms. On an AMD Ryzen 9 9950X with an NVMe SSD:
+- On a 1M-key read/scan workload, `cbtree` outperforms `bbtree-store` by **1.88x** on single-thread `Get` (`126.2 ns` vs `237 ns`), **1.68x** on 8-thread `Get` (`19.6 ns` vs `33 ns`), and **2.41x** on full scan (`7.1 ns` vs `17.1 ns`), scaling to **70.6-72.4M ops/s** across 16 threads.
+- Under strict `--sync` durability, single-thread random `Put` reaches **`784-788 ops/s`** (~100% of raw NVMe `fdatasync` bandwidth at `781.8 ops/s`), 16-thread flat-combined group-commit `Put` reaches **`9,827-10,222 ops/s`**, and 1M-key durable batch ingestion reaches **`1,534,496 ops/s`** (`0.65 s`).
+- Against official **Redis 7.0.15** (`jemalloc`, `--io-threads 8`), `cbtree-redis` in strict `--sync` mode beats Redis `appendfsync always` by **2.27x** on `P=1 SET`, **2.79x** on `P=32 SET`, and **2.50x** on `P=32 GET`. In `--no-sync` mode (while still writing WAL to disk), `cbtree-redis` beats pure in-memory Redis by **2.23-2.64x** on `P=32 GET` (`8.20M req/s`), **2.29x** on 4KB `GET` (`1.79M req/s`), surpasses Redis on both `P=1 SET` (`357K req/s`) and `P=1 GET` (`360K req/s`), and reaches **83-86%** of in-memory Redis on `P=32 SET` (`2.73-2.91M req/s`).
 
 ---
 
@@ -240,31 +240,32 @@ Eight abstract-model safety theorems are formally verified in Lean 4.33.1 with *
 
 | Workload (`redis-benchmark`) | Redis 7.0.15 (`appendfsync always`) | **`cbtree-redis` (`--sync -t 4`)** | Speedup |
 |---|---:|---:|---:|
-| **`P=1 SET`** (`-c 16 -n 5000 -r 10000`) | `1,882 req/s` (`p50=9.95 ms`) | **`3,679 req/s` (`p50=5.14 ms`)** | **1.95x** |
-| **`P=32 SET`** (`-c 32 -n 50000 -r 10000`) | `93,488 req/s` (`p50=10.80 ms`) | **`230,488 req/s` (`p50=5.21 ms`)** | **2.47x** |
-| **`P=32 GET`** (`-c 32 -n 50000 -r 10000`) | `3,334,400 req/s` (`p50=0.231 ms`) | **`8,336,000 req/s` (`p50=0.071 ms`)** | **2.50x** |
+| **`P=1 SET`** (`-c 16 -n 5000 -r 10000`) | `1,797 req/s` (`p50=9.96 ms`) | **`4,088 req/s` (`p50=3.72 ms`)** | **2.27x** |
+| **`P=32 SET`** (`-c 32 -n 50000 -r 10000`) | `73,553 req/s` (`p50=10.48 ms`) | **`204,984 req/s` (`p50=5.27 ms`)** | **2.79x** |
+| **`P=32 GET`** (`-c 32 -n 50000 -r 10000`) | `3,334,400 req/s` (`p50=0.255 ms`) | **`8,336,000 req/s` (`p50=0.071 ms`)** | **2.50x** |
 
 #### (B) Peak Throughput (`--no-sync` with Disk WAL vs Pure In-Memory Redis)
 
 | Workload (`redis-benchmark`) | Redis 7.0.15 (In-Memory) | **`cbtree-redis` (`--no-sync`)** | Comparison |
 |---|---:|---:|---:|
-| **`P=1 SET`** (`-c 50 -n 200k -r 100k`) | `350,263 req/s` (`p50=0.079 ms`) | **`355,240 req/s`** (`-t 1`) / `347,222` (`-t 2`) | **Beats Redis** |
-| **`P=1 GET`** (`-c 50 -n 200k -r 100k`) | `355,240 req/s` (`p50=0.071 ms`) | **`359,712 req/s`** (`-t 1`) / `349,650` (`-t 2`) | **Beats Redis** |
-| **`P=32 GET`** (`-c 50 -n 500k -r 100k`) | `2,890,174 req/s` (`p50=0.455 ms`) | **`8,064,516 req/s`** (`-t 2`, `p50=0.103 ms`) | **2.79x Faster** |
-| **4KB `GET`** (`-d 4096 -c 32 -P 16`) | `769,231 req/s` (`p50=0.551 ms`) | **`1,923,077 req/s`** (`-t 4`, `p50=0.207 ms`) | **2.50x Faster** |
-| **`P=32 SET`** (`-c 50 -n 500k -r 100k`) | `2,808,989 req/s` (`p50=0.487 ms`) | `2,100,840 req/s` (`-t 2`, `p50=0.687 ms`) | 75% of in-memory Redis |
-| **4KB `SET`** (`-d 4096 -c 32 -P 16`) | `641,026 req/s` (`p50=0.287 ms`) | `138,889 req/s` (`-t 4`) | Disk overflow pages |
+| **`P=1 SET`** (`-c 50 -n 200k -r 100k`) | `339,559 req/s` (`p50=0.079 ms`) | **`357,143 req/s`** (`-t 1`) / `341,880` (`-t 2`) | **Beats Redis** |
+| **`P=1 GET`** (`-c 50 -n 200k -r 100k`) | `345,423 req/s` (`p50=0.079 ms`) | **`359,712 req/s`** (`-t 1`, `p50=0.071 ms`) / `344,828` (`-t 2`) | **Beats Redis** |
+| **`P=32 GET`** (`-c 50 -n 500k -r 100k`, 3 runs) | `3,105,590-3,676,471 req/s` (`p50=0.335-0.431 ms`) | **`8,196,721 req/s`** (`-t 2`, `p50=0.103 ms`) | **2.23-2.64x Faster** |
+| **4KB `GET`** (`-d 4096 -c 32 -P 16`) | `781,250 req/s` (`p50=0.407 ms`) | **`1,785,714 req/s`** (`-t 4`, `p50=0.167 ms`) | **2.29x Faster** |
+| **`P=32 SET`** (`-c 50 -n 500k -r 100k`, 3 runs) | `3,246,753-3,378,378 req/s` (`p50=0.359-0.383 ms`) | **`2,732,241-2,906,977 req/s`** (`-t 2`, `p50=0.543-0.583 ms`) | 83-86% of in-memory Redis |
+| **4KB `SET`** (`-d 4096 -c 32 -P 16`) | `666,667 req/s` (`p50=0.263 ms`) | `156,740 req/s` (`-t 1`) / `154,321` (`-t 2`) | Disk overflow pages |
 
 ---
 
 ## 9. Limitations & Future Work
 
-1. **Flat Leaf Metadata Compaction:** Removing the legacy `keys[]`/`vals[]`/`key_lens[]`/`val_lens[]` pointer arrays from flat leaves in favor of `BtLeafSlot` offsets would cut 1M-key RSS by ~30% and shrink CoW leaf copies from ~4.5 KB to ~2.5 KB.
-2. **Sharded / Fine-Grained Multi-Writer Scaling:** Partitioning the keyspace across independent B+Tree shards or adding per-leaf write latches would scale memory-bound `--no-sync` writes beyond a single `write_mu`.
-3. **Background Checkpoint Thread:** Moving checkpoint flushing off the foreground writer with dual-WAL rotation would eliminate checkpoint tail-latency spikes.
+1. **Sharded / Fine-Grained Multi-Writer Scaling:** All mutations currently serialize on `db->write_mu` (amortized across threads via flat-combining and batching). Partitioning the keyspace across independent B+Tree shards or adding per-leaf write latches would scale memory-bound `--no-sync` writes further across cores.
+2. **Multi-Page MVCC Snapshot Isolation:** Point lookups are linearizable, while multi-page scans (`cbtree_scan`, `CbtreeIter`) and `cbtree_get_batch()` offer Read-Committed / per-key linearizable semantics rather than frozen point-in-time snapshots across concurrent writes.
+3. **Database-WAL Identity Binding & Logical-Only Doublewrite:** Binding WAL headers to a random per-database identity (or monotonic LSN continuity) would guard against out-of-band backup restores that leave a newer non-checkpointed WAL beside an older `<db>` file (issue #31), while restricting `<db>.dw` exclusively to logical-dirty pages would shrink checkpoint write amplification further (issue #24).
+4. **Cross-Platform Hardware Backends:** Core C11 code is POSIX-portable, whereas SIMD search, carry-less CRC32, `io_uring`, `RWF_DSYNC`, and `fallocate` currently target Linux x86-64; adding ARM64 NEON/CRC32C and BSD/macOS async I/O backends remains future work.
 
 ---
 
 ## 10. Conclusion
 
-`cbtree` demonstrates that a zero-dependency, single-file C11 persistent B+Tree can simultaneously saturate raw NVMe `fdatasync` limits, deliver lock-free multi-core read throughput exceeding pure in-memory Redis by 2.5-2.8x, and maintain machine-checked crash and memory-reclamation safety.
+`cbtree` demonstrates that a zero-dependency, single-file C11 persistent B+Tree can simultaneously saturate raw NVMe `fdatasync` limits, deliver lock-free multi-core read throughput exceeding pure in-memory Redis by 2.2-2.6x, and maintain machine-checked crash and memory-reclamation safety.
