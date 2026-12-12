@@ -3770,8 +3770,10 @@ static CbtreeStatus bt_node_encode_state(const BtNode *n, uint32_t page_size, ui
                 if (CBTREE_LIKELY((uint32_t)sl.v_off == (uint32_t)sl.k_off + kl)) {
                     /* Decoded records and fast-path inserts keep the value right after its key
                      * in the arena: one copy for both. */
-                    memcpy(out_buf + off, arena + sl.k_off, (size_t)kl + vl);
-                    off += (size_t)kl + vl;
+                    if ((size_t)kl + vl > 0) {
+                        memcpy(out_buf + off, arena + sl.k_off, (size_t)kl + vl);
+                        off += (size_t)kl + vl;
+                    }
                     continue;
                 }
                 if (kl > 0) {
@@ -3918,9 +3920,11 @@ static CbtreeStatus bt_node_decode_impl(CbtreePageID id, const uint8_t *buf, uin
             uint16_t k_off = (uint16_t)aoff;
             uint16_t v_off = (uint16_t)(aoff + kl);
             /* Key and value are adjacent in the page and stay adjacent in the arena: one copy. */
-            memcpy(arena + aoff, buf + off, (size_t)kl + vl);
-            aoff += (size_t)kl + vl;
-            off += (size_t)kl + vl;
+            if ((size_t)kl + vl > 0) {
+                memcpy(arena + aoff, buf + off, (size_t)kl + vl);
+                aoff += (size_t)kl + vl;
+                off += (size_t)kl + vl;
+            }
             n->slots[i] = (BtLeafSlot){
                 .k_off = k_off,
                 .k_len = kl,
@@ -9719,6 +9723,96 @@ static PutReq *put_coalesce_locked(CbtreeDB *db, PutReq *fifo) {
     return end;
 }
 
+/* Caller holds write_mu (and logical_dirty_count > 0): coalesces up to CBTREE_PUT_COALESCE_MAX
+ * consecutive non-overflow puts from `fifo` into ONE compact WALL logical batch, avoiding the
+ * route_batch unlock + re-lock storm when concurrent cbtree_put() follows a cbtree_put_batch().
+ * Returns the first request not taken, or `fifo` itself if none can run logically (caller falls
+ * back to put_locked / route_batch). */
+static PutReq *put_coalesce_logical_locked(CbtreeDB *db, PutReq *fifo) {
+    BtPager *p = db->pager;
+    if (p->cache.cap < 4 || wal_poisoned(p->wal)) return fifo;
+
+    const void *keys[CBTREE_PUT_COALESCE_MAX];
+    const void *vals[CBTREE_PUT_COALESCE_MAX];
+    size_t klens[CBTREE_PUT_COALESCE_MAX];
+    size_t vlens[CBTREE_PUT_COALESCE_MAX];
+    size_t n = 0;
+    size_t bytes = 0;
+    PutReq *end = fifo;
+    while (end && n < CBTREE_PUT_COALESCE_MAX) {
+        if (needs_overflow(p->page_size, end->key_len, end->val_len)) break;
+        if (n > 0 && bytes + end->key_len + end->val_len > CBTREE_PUT_COALESCE_BYTES) break;
+        keys[n] = end->key;
+        klens[n] = end->key_len;
+        vals[n] = end->val;
+        vlens[n] = end->val_len;
+        bytes += end->key_len + end->val_len;
+        n++;
+        end = end->next;
+    }
+    if (n == 0) return fifo;
+
+    if (p->logical_dirty_count * 4 >= (size_t)p->cache.cap * 3) {
+        if (bt_pager_checkpoint(p) != CBTREE_OK) return fifo;
+        if (p->logical_dirty_count == 0) return fifo; /* now clean: normal WALF coalesce takes over */
+    }
+
+    BtTxState ts;
+    if (bt_tx_state_init(&ts, p) != CBTREE_OK) return fifo;
+    int ebr_slot = bt_ebr_enter(&p->ebr);
+    CbtreeStatus st = CBTREE_OK;
+    for (size_t i = 0; i < n && st == CBTREE_OK; i++) {
+        st = tree_put(&ts, (const uint8_t *)keys[i], klens[i], (const uint8_t *)vals[i], vlens[i]);
+    }
+    bt_ebr_exit(&p->ebr, ebr_slot);
+    if (st != CBTREE_OK) {
+        bt_tx_state_destroy(&ts);
+        return fifo;
+    }
+
+    size_t new_dirty = 0;
+    size_t total_dirty_in_ts = 0;
+    cache_lock(p);
+    for (size_t i = 0; i < ts.slot_cap; i++) {
+        if (ts.slots[i].node && ts.slots[i].node->is_dirty) {
+            total_dirty_in_ts++;
+            if (!logical_dirty_has(p, ts.slots[i].id)) new_dirty++;
+        }
+    }
+    cache_unlock(p);
+    if (total_dirty_in_ts >= (size_t)p->cache.cap ||
+        p->logical_dirty_count + new_dirty >= (size_t)p->cache.cap) {
+        bt_tx_state_destroy(&ts);
+        return fifo;
+    }
+
+    uint64_t next_lsn = p->meta.last_lsn + 1;
+    st = bt_tx_state_prepare_logical(&ts);
+    if (st == CBTREE_OK) {
+        st = bt_wal_append_logical_batch(p->wal, next_lsn, keys, klens, vals, vlens, n, false);
+    }
+    bool published = false;
+    if (st == CBTREE_OK) {
+        st = bt_tx_state_publish_logical(&ts, next_lsn);
+        published = (st == CBTREE_OK);
+    }
+    bt_tx_state_destroy(&ts);
+    if (!published) return fifo;
+
+    bool ckpt_done = false;
+    CbtreeStatus ckst = pager_auto_checkpoint(p, &ckpt_done);
+    uint64_t lsn = (ckst == CBTREE_OK && !ckpt_done && !p->opts.disable_sync) ? next_lsn : 0;
+    while (fifo != end) {
+        PutReq *nx = fifo->next;
+        fifo->st = ckst;
+        fifo->sync_lsn = lsn;
+        fifo->route_batch = false;
+        atomic_store_explicit(&fifo->done, 1, memory_order_release);
+        fifo = nx;
+    }
+    return end;
+}
+
 /* Caller holds write_mu: runs the queued puts, oldest first (a few rounds of arrivals, so one
  * holder cannot keep write_mu indefinitely; none once the checkpointer is waiting for it). */
 static void put_combine_locked(CbtreeDB *db) {
@@ -9733,10 +9827,18 @@ static void put_combine_locked(CbtreeDB *db) {
             fifo = list;
             list = nx;
         }
-        while (fifo && fifo->next && !db->tx_active && db->pager->logical_dirty_count == 0) {
-            PutReq *rest = put_coalesce_locked(db, fifo);
-            if (rest == fifo) break; /* failed, nothing applied: one by one below */
-            fifo = rest;
+        while (fifo && !db->tx_active) {
+            if (db->pager->logical_dirty_count > 0) {
+                PutReq *rest = put_coalesce_logical_locked(db, fifo);
+                if (rest == fifo) break;
+                fifo = rest;
+            } else if (fifo->next) {
+                PutReq *rest = put_coalesce_locked(db, fifo);
+                if (rest == fifo) break; /* failed, nothing applied: one by one below */
+                fifo = rest;
+            } else {
+                break;
+            }
         }
         while (fifo) {
             PutReq *nx = fifo->next; /* read before `done`: its owner may return right after */
@@ -11015,8 +11117,16 @@ static CbtreeStatus get_batch_chunk(CbtreeDB *db,
                                 BtNode *nd = misses[m].decoded;
                                 if (!p->opts.disable_pointer_swizzling && cur[i].wait_parent &&
                                     cur[i].wait_parent->swizzled && p->cache.cap >= 2 &&
-                                    nd->swizzle_parent == NULL && nd != cur[i].wait_parent) {
-                                    BtCacheNode *pcn = cache_find(&p->cache, cur[i].wait_parent->id);
+                                    nd != cur[i].wait_parent) {
+                                    /* Verify `nd` is still live in `p->cache` BEFORE reading
+                                     * `swizzle_parent`: when miss_cnt >= cache.cap, a later insert
+                                     * in this same wave may have evicted and EBR-retired `nd`
+                                     * (replacing `swizzle_parent` with `evict_seq`, which is 0 when
+                                     * publish_seq == 0!). */
+                                    BtCacheNode *ccn = cache_find(&p->cache, nd->id);
+                                    BtCacheNode *pcn = (ccn && ccn->node == nd && nd->swizzle_parent == NULL)
+                                                           ? cache_find(&p->cache, cur[i].wait_parent->id)
+                                                           : NULL;
                                     if (pcn && pcn->node == cur[i].wait_parent) {
                                         nd->swizzle_parent = (BtNode *)cur[i].wait_parent;
                                         nd->swizzle_parent_idx = (uint16_t)cur[i].wait_cidx;
@@ -11232,19 +11342,38 @@ CbtreeStatus cbtree_stats(CbtreeDB *db, CbtreeStats *out_stats) {
     BtPager *p = db->pager;
     out_stats->checkpoint_lsn = atomic_load_explicit(&p->ckpt_lsn, memory_order_relaxed);
     out_stats->checkpoint_epoch = atomic_load_explicit(&p->ckpt_epoch, memory_order_relaxed);
-    cache_lock(p); /* a background checkpoint may release its frozen WAL */
+    cache_lock(p); /* a background checkpoint may release its frozen WAL; readers update cache.count */
     out_stats->wal_frames = p->wal->committed_frames;
     out_stats->wal_dirty_pages = (uint32_t)p->wal->index_count;
     if (p->wal_frozen) {
         out_stats->wal_frames += p->wal_frozen->committed_frames;
         out_stats->wal_dirty_pages += (uint32_t)p->wal_frozen->index_count;
     }
+    out_stats->cache_entries = p->cache.count;
+    out_stats->cache_capacity = p->cache.cap;
     cache_unlock(p);
     out_stats->wal_file_bytes = bt_wal_file_size(db->pager->wal);
     out_stats->db_file_bytes = bt_pager_db_file_size(db->pager);
-    out_stats->cache_entries = db->pager->cache.count;
-    out_stats->cache_capacity = db->pager->cache.cap;
     pthread_mutex_unlock(&db->write_mu);
+    return CBTREE_OK;
+}
+
+static CbtreeStatus wal_append_info_txns(const BtWAL *w, CbtreeWALRecordSummary *dst, uint32_t *pos) {
+    for (uint32_t i = 0; i < w->txn_count; i++) {
+        const BtWALTxnEntry *src_e = &w->txns[i];
+        uint32_t k = (*pos)++;
+        dst[k].lsn = src_e->lsn;
+        dst[k].op = src_e->op;
+        dst[k].offset = src_e->offset;
+        dst[k].page_count = src_e->page_count;
+        if (src_e->page_count > 0) {
+            CbtreePageID *pc = malloc(src_e->page_count * sizeof(CbtreePageID));
+            if (!pc) return CBTREE_ERR_NOMEM;
+            const CbtreePageID *src_p = src_e->page_count <= 4 ? src_e->inline_pages : src_e->heap_pages;
+            memcpy(pc, src_p, src_e->page_count * sizeof(CbtreePageID));
+            dst[k].pages = pc;
+        }
+    }
     return CBTREE_OK;
 }
 
@@ -11255,7 +11384,38 @@ CbtreeStatus cbtree_wal_info(CbtreeDB *db, CbtreeWALInfo *out_info) {
         pthread_mutex_unlock(&db->write_mu);
         return CBTREE_ERR_TX_ACTIVE;
     }
-    CbtreeStatus st = bt_wal_get_info(db->pager->wal, out_info);
+    BtPager *p = db->pager;
+    cache_lock(p); /* snapshot active + optional frozen WAL consistently with bg checkpointer */
+    const BtWAL *w = p->wal;
+    const BtWAL *fz = p->wal_frozen;
+    CbtreeStatus st = CBTREE_OK;
+    if (!fz) {
+        st = bt_wal_get_info(w, out_info);
+    } else {
+        memset(out_info, 0, sizeof(*out_info));
+        snprintf(out_info->path, sizeof(out_info->path), "%s", w->path);
+        out_info->file_size = bt_wal_file_size(w) + bt_wal_file_size(fz);
+        out_info->valid_end_offset = w->valid_end;
+        out_info->salt = w->salt;
+        out_info->page_size = w->page_size;
+        out_info->committed_txns = fz->txn_count + w->txn_count;
+        out_info->committed_frames = fz->committed_frames + w->committed_frames;
+        out_info->dirty_page_count = (uint32_t)(fz->index_count + w->index_count);
+        uint32_t total_txns = fz->txn_count + w->txn_count;
+        if (total_txns > 0) {
+            out_info->txns = calloc(total_txns, sizeof(CbtreeWALRecordSummary));
+            if (!out_info->txns) {
+                st = CBTREE_ERR_NOMEM;
+            } else {
+                out_info->txn_count = total_txns;
+                uint32_t pos = 0;
+                st = wal_append_info_txns(fz, out_info->txns, &pos);
+                if (st == CBTREE_OK) st = wal_append_info_txns(w, out_info->txns, &pos);
+                if (st != CBTREE_OK) cbtree_wal_info_free(out_info);
+            }
+        }
+    }
+    cache_unlock(p);
     pthread_mutex_unlock(&db->write_mu);
     return st;
 }
@@ -11642,12 +11802,30 @@ CbtreeStatus cbtree_sync(CbtreeDB *db) {
         return CBTREE_ERR_TX_ACTIVE;
     }
     BtPager *p = db->pager;
+    /* Wait for any active background checkpoint so a no-sync rotated frozen WAL cannot be left
+     * unsynced while the newer WAL becomes durable (which would cause CORRUPT_WAL on restart). */
+    pager_ckpt_wait_idle(p);
     int err = 0;
     if (p->wal && p->wal->fd >= 0) {
         if (fdatasync(p->wal->fd) != 0) err = 1;
     }
-    if (p->db_fd >= 0) {
-        if (fdatasync(p->db_fd) != 0) err = 1;
+    cache_lock(p);
+    int fz_fd = (p->wal_frozen && p->wal_frozen->fd >= 0) ? p->wal_frozen->fd : -1;
+    cache_unlock(p);
+    if (fz_fd >= 0) {
+        if (fdatasync(fz_fd) != 0) err = 1;
+    }
+    int db_fd = atomic_load_explicit(&p->db_fd, memory_order_acquire);
+    if (db_fd >= 0) {
+        if (fdatasync(db_fd) != 0) err = 1;
+    }
+    if (err) {
+        wal_poison(p->wal);
+    } else if (p->wal) {
+        uint64_t wlsn = atomic_load_explicit(&p->wal->written_lsn, memory_order_acquire);
+        pthread_mutex_lock(&p->wal->sync_mu);
+        if (wlsn > p->wal->durable_lsn) p->wal->durable_lsn = wlsn;
+        pthread_mutex_unlock(&p->wal->sync_mu);
     }
     pthread_mutex_unlock(&db->write_mu);
     return err ? CBTREE_ERR_IO : CBTREE_OK;
@@ -12930,6 +13108,7 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
     pager_remap_db_locked(p);
     atomic_fetch_add_explicit(&p->src_seq, 1, memory_order_seq_cst); /* new file, reset WAL */
     st = bt_wal_reset(p->wal, p->page_size, p->meta.checkpoint_epoch + 1, !p->opts.disable_sync);
+    if (st != CBTREE_OK) wal_poison(p->wal); /* compacted DB already replaced db_path: fail-stop */
     /* Readers that hit a stale generation detect it under cache_mu, i.e. after this bump, so they
      * re-descend from the new root instead of reporting corruption. */
     atomic_fetch_add_explicit(&p->publish_seq, 1, memory_order_release);
