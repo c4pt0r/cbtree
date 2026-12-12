@@ -9698,10 +9698,10 @@ static void put_combine_locked(CbtreeDB *db) {
  * (put_coalesce_locked). Waiters spin briefly, then park until their put is done (and run the
  * queue themselves if they get write_mu first). Each caller then waits for its commit to be
  * durable (group commit), so writers stop sleeping on write_mu between their durability wait
- * and their next commit, and more puts share each fdatasync. Without durability there is no
- * such wait and the queue only adds overhead (measured: combining no-sync puts, alone or
- * coalesced, is 3-14% slower than the single-leaf fast path), so those puts lock write_mu
- * directly. */
+ * and their next commit, and more puts share each fdatasync. No-sync puts take write_mu directly
+ * when it is free and nobody is queued (the single-leaf fast path, then they serve the queue);
+ * under contention they queue too, and wait by spinning and yielding rather than parking, since
+ * their round finishes in microseconds (4-64 writers: +8-21% over blocking on write_mu). */
 CbtreeStatus cbtree_put(CbtreeDB *db, const void *key, size_t key_len, const void *val, size_t val_len) {
     if (!db) return CBTREE_ERR_INVALID_ARG;
     CbtreeStatus wck = db_check_writable(db);
@@ -9713,10 +9713,16 @@ CbtreeStatus cbtree_put(CbtreeDB *db, const void *key, size_t key_len, const voi
     uint64_t sync_lsn = 0;
     bool route_batch = false;
     CbtreeStatus st;
-    if (db->pager->opts.disable_sync) {
-        db_write_lock(db);
+    bool nosync = db->pager->opts.disable_sync;
+    if (nosync && atomic_load_explicit(&db->put_q, memory_order_relaxed) == NULL &&
+        !atomic_load_explicit(&db->pager->ckpt_lock_wait, memory_order_relaxed) &&
+        pthread_mutex_trylock(&db->write_mu) == 0) {
+        /* No-sync and uncontended: put directly, then serve whatever queued meanwhile. */
         st = put_locked(db, key, key_len, val, val_len, &sync_lsn, &route_batch);
+        bool queued = atomic_load_explicit(&db->put_q, memory_order_relaxed) != NULL;
+        if (queued) put_combine_locked(db);
         pthread_mutex_unlock(&db->write_mu);
+        if (queued) put_wake_waiters(db);
     } else {
         PutReq r = {.key = key, .key_len = key_len, .val = val, .val_len = val_len};
         atomic_init(&r.done, 0);
@@ -9739,6 +9745,10 @@ CbtreeStatus cbtree_put(CbtreeDB *db, const void *key, size_t key_len, const voi
                 park_ns = 50000;
             } else if (spin < 256) {
                 CBTREE_CPU_RELAX();
+            } else if (nosync && spin < 256 + 4096) {
+                /* A no-sync put completes in ~2 us: parking (a futex round trip) costs more than
+                 * waiting, and yielding lets the combiner run when threads outnumber cores. */
+                sched_yield();
             } else {
                 struct timespec ts;
                 clock_gettime(CLOCK_REALTIME, &ts);
