@@ -3357,6 +3357,103 @@ static void *i17_reader_fn(void *arg) {
 /* Issue #17: lock-free readers that reach a node freed by a concurrent merge (unswizzled child,
  * next_page, prev_page) must re-descend instead of failing with CORRUPT_PAGE or walking the free
  * list. Even keys are never deleted; odd keys are deleted and re-inserted in bulk to force merges. */
+/* Point reads that miss a tiny cache search the page image without caching it (read-through).
+ * While a writer splits and merges leaves and checkpoints / compaction overwrite page images,
+ * every stable key must stay visible with a value that belongs to it. */
+typedef struct {
+    CbtreeDB *db;
+    _Atomic int *stop;
+    _Atomic int *bad;
+    unsigned seed;
+} RtArgs;
+
+static void *rt_reader(void *arg) {
+    RtArgs *a = (RtArgs *)arg;
+    unsigned s = a->seed;
+    while (!atomic_load(a->stop)) {
+        s = s * 1103515245u + 12345u;
+        char k[24], buf[96];
+        int id = (int)((s >> 8) % 3000);
+        snprintf(k, sizeof(k), "stable-%05d", id);
+        size_t gl = 0;
+        CbtreeStatus st = cbtree_get_into(a->db, k, strlen(k), buf, sizeof(buf), &gl);
+        if (st != CBTREE_OK || gl < strlen(k) || memcmp(buf, k, strlen(k)) != 0) {
+            fprintf(stderr, "read-through: get_into %s -> %s (len %zu)\n", k, cbtree_status_str(st), gl);
+            atomic_store(a->bad, 1);
+        }
+        bool ex = false;
+        if (cbtree_exists(a->db, k, strlen(k), &ex) != CBTREE_OK || !ex) {
+            fprintf(stderr, "read-through: exists %s failed\n", k);
+            atomic_store(a->bad, 1);
+        }
+        uint8_t *v = NULL;
+        size_t vl = 0;
+        if (cbtree_get(a->db, k, strlen(k), &v, &vl) != CBTREE_OK || vl < strlen(k) ||
+            memcmp(v, k, strlen(k)) != 0) {
+            fprintf(stderr, "read-through: get %s failed\n", k);
+            atomic_store(a->bad, 1);
+        }
+        free(v);
+    }
+    return NULL;
+}
+
+static void test_point_read_through_under_churn(void) {
+    /* Both read paths: the db mapping, and pread on the db fd (which compaction swaps). */
+    for (int no_mmap = 0; no_mmap < 2; no_mmap++) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "readthrough");
+    CbtreeOptions opts = {.page_size = 512, .cache_size = 16, .auto_checkpoint_frames = 64, .disable_sync = true,
+                          .disable_mmap = no_mmap};
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    for (int i = 0; i < 3000; i++) {
+        char k[24], v[64];
+        snprintf(k, sizeof(k), "stable-%05d", i);
+        snprintf(v, sizeof(v), "%s=v0", k);
+        ASSERT_OK(cbtree_put(db, k, strlen(k), v, strlen(v)));
+    }
+    ASSERT_OK(cbtree_checkpoint(db));
+
+    _Atomic int stop = 0, bad = 0;
+    pthread_t th[4];
+    RtArgs args[4];
+    for (int t = 0; t < 4; t++) {
+        args[t] = (RtArgs){.db = db, .stop = &stop, .bad = &bad, .seed = 77u + (unsigned)t};
+        ASSERT_TRUE(pthread_create(&th[t], NULL, rt_reader, &args[t]) == 0);
+    }
+    unsigned s = 4242;
+    for (int round = 0; round < 6000 && !atomic_load(&bad); round++) {
+        s = s * 1103515245u + 12345u;
+        char k[24], v[64];
+        int id = (int)((s >> 8) % 3000);
+        if (round % 3 == 0) {
+            snprintf(k, sizeof(k), "stable-%05d", id);
+            snprintf(v, sizeof(v), "%s=v%d", k, round);
+            ASSERT_OK(cbtree_put(db, k, strlen(k), v, strlen(v)));
+        } else {
+            /* Churn keys interleave with the stable ones: splits and merges move them around. */
+            snprintf(k, sizeof(k), "stable-%05d-c%d", id, (int)((s >> 4) % 4));
+            if (round % 3 == 1) {
+                ASSERT_OK(cbtree_put(db, k, strlen(k), "churn-value-padding-padding", 27));
+            } else {
+                bool del = false;
+                ASSERT_OK(cbtree_delete(db, k, strlen(k), &del));
+            }
+        }
+        if (round % 1500 == 700) ASSERT_OK(cbtree_checkpoint(db));
+        if (round % 3000 == 2900) ASSERT_OK(cbtree_compact(db));
+    }
+    atomic_store(&stop, 1);
+    for (int t = 0; t < 4; t++) pthread_join(th[t], NULL);
+    ASSERT_TRUE(!atomic_load(&bad));
+    verify_db(db, "read-through churn");
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    }
+    tests_run++;
+}
+
 static void test_issue17_readers_vs_merges(void) {
     char path[256];
     make_temp_db_path(path, sizeof(path), "issue17");
@@ -3967,6 +4064,7 @@ int main(void) {
     test_issue15_single_put_batch_vs_eviction();
     test_issue16_read_only_stale_wal_and_dw();
     test_issue17_readers_vs_merges();
+    test_point_read_through_under_churn();
     test_issue19_logical_paths_auto_checkpoint();
     test_slot_only_flat_leaf_64k_and_updates();
     test_get_batch_cold_uring_and_overflow();

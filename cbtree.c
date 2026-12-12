@@ -2384,6 +2384,16 @@ typedef struct {
     uint64_t miss_seq;            /* Cold loads so far (under cache_mu) */
     uint64_t contended_at;        /* miss_seq + 1 when a reader last found cache_mu taken (0 = never) */
 
+    /* Bumped BEFORE any stored page image (a db page or a WAL frame) can be overwritten in place:
+     * checkpoint flushes, WAL resets/clears (the file is then reused), compaction. A point read that
+     * copied a page without cache_mu re-checks it to know it saw the version it snapshotted. */
+    alignas(64) _Atomic uint64_t src_seq;
+    /* Admission filter for point-read leaf misses (see pager_admit_locked): count-min sketch of
+     * miss frequencies, 4-bit counters halved every 10 * (freq_mask + 1) increments. */
+    _Atomic uint8_t *freq;
+    uint32_t freq_mask;
+    _Atomic uint32_t freq_adds;
+
     /* WAL rotation (see bt_pager_checkpoint_background): `wal` is always the active WAL handle,
      * `wal_alt` the second WAL file (<db>.wal-old), which is either the spare or, while a
      * background checkpoint flushes it, frozen (`wal_frozen == wal_alt`, else NULL). Readers look
@@ -4584,6 +4594,11 @@ static CbtreeStatus bt_pager_open(const char *db_path, const CbtreeOptions *raw_
     atomic_init(&p->root_cache_id, 0);
     atomic_init(&p->root_cache_node, NULL);
     pager_remap_db_locked(p);
+    /* Admission sketch: 8 counters per cached page (a NULL sketch admits every miss). */
+    uint32_t fw = 1024;
+    while (fw < 8U * p->opts.cache_size && fw < (1U << 24)) fw <<= 1;
+    p->freq = calloc(fw, sizeof(*p->freq));
+    p->freq_mask = p->freq ? fw - 1 : 0;
 #if CBTREE_HAVE_LINUX_NVME
     (void)bt_uring_init(&p->uring, 64);
 #endif
@@ -4603,6 +4618,7 @@ static void bt_pager_close(BtPager *p) {
         atomic_store_explicit(&p->db_map, NULL, memory_order_relaxed);
     }
     free(p->logical_dirty);
+    free((void *)p->freq);
     free(p->logical_dirty_fz);
     for (int b = 0; b < 3; b++) {
         free(p->pid_quarantine[b]);
@@ -4884,6 +4900,8 @@ static CbtreeStatus bt_pager_pin_node_from(BtPager *p, CbtreePageID id, const Bt
     return st;
 }
 
+static CbtreeStatus pin_child_locked(BtPager *p, BtNode *parent, size_t cidx, BtNode **out_child);
+
 static CbtreeStatus bt_pager_pin_child_mut(BtPager *p, BtNode *parent, size_t cidx, BtNode **out_child) {
     if (CBTREE_LIKELY(parent->swizzled != NULL)) {
         BtNode *sw = atomic_load_explicit(&parent->swizzled[cidx], memory_order_acquire);
@@ -4908,7 +4926,12 @@ static CbtreeStatus bt_pager_pin_child_mut(BtPager *p, BtNode *parent, size_t ci
         pthread_mutex_unlock(&p->cache_mu);
         return (CbtreeStatus)CBTREE_INTERNAL_RETRY;
     }
+    return pin_child_locked(p, parent, cidx, out_child);
+}
 
+/* Second half of bt_pager_pin_child_mut(): caller holds cache_mu (released here) and has checked
+ * that `parent` is not stale and its slot is not swizzled. */
+static CbtreeStatus pin_child_locked(BtPager *p, BtNode *parent, size_t cidx, BtNode **out_child) {
     /* Protect `parent` from eviction while loading `child`. */
     if (p->cache.cap >= 2 && p->cache.count >= p->cache.cap) {
         BtCacheNode *pcn = cache_find(&p->cache, parent->id);
@@ -4937,6 +4960,208 @@ static CbtreeStatus bt_pager_pin_child_mut(BtPager *p, BtNode *parent, size_t ci
     pthread_mutex_unlock(&p->cache_mu);
     if (st == CBTREE_OK) *out_child = child;
     return st;
+}
+
+/* ---- Point-read leaf misses without caching (read-through) ----
+ * Decoding a missed leaf into the cache costs an allocation, a copy of the page, a second cache_mu
+ * section and an eviction; for a working set larger than the cache that work is wasted, and on
+ * many cores the two cache_mu sections per miss serialize every reader. Point reads therefore
+ * search the verified page image directly unless the admission filter (TinyLFU: the page missed
+ * more often than the entry CLOCK would evict) wants it cached. Internal pages are always cached.
+ *
+ * Safety: the page's source (WAL frame or db page) and src_seq are snapshotted under cache_mu
+ * while the parent is current, then read without it. The reader's EBR guard keeps the page ID from
+ * being reused (quarantine) and the mapping / fd alive; a source overwritten meanwhile (checkpoint,
+ * WAL reuse, compaction) bumped src_seq first, so the read is discarded and redone on the cached
+ * path. Nothing is cached from it, so a successful read is just this call's snapshot. */
+
+static inline void freq_slots(const BtPager *p, CbtreePageID id, uint32_t out[4]) {
+    uint64_t h1 = hash_u64(id), h2 = hash_u64(id ^ 0x9E3779B97F4A7C15ULL) | 1;
+    for (int r = 0; r < 4; r++) out[r] = (uint32_t)(h1 + (uint64_t)r * h2) & p->freq_mask;
+}
+
+static uint32_t freq_estimate(const BtPager *p, CbtreePageID id) {
+    uint32_t sl[4];
+    freq_slots(p, id, sl);
+    uint32_t m = 15;
+    for (int r = 0; r < 4; r++) {
+        uint32_t v = atomic_load_explicit(&p->freq[sl[r]], memory_order_relaxed);
+        if (v < m) m = v;
+    }
+    return m;
+}
+
+/* Counts a miss of `id` (racy increments may be lost: the sketch is approximate) and returns its
+ * new estimate. Every 10 * width misses all counters are halved, so old popularity fades. */
+static uint32_t freq_bump(BtPager *p, CbtreePageID id) {
+    uint32_t sl[4];
+    freq_slots(p, id, sl);
+    uint32_t m = 15;
+    for (int r = 0; r < 4; r++) {
+        uint32_t v = atomic_load_explicit(&p->freq[sl[r]], memory_order_relaxed);
+        if (v < 15) atomic_store_explicit(&p->freq[sl[r]], (uint8_t)(v + 1), memory_order_relaxed);
+        if (v + (v < 15) < m) m = v + (v < 15);
+    }
+    uint32_t width = p->freq_mask + 1;
+    if (atomic_fetch_add_explicit(&p->freq_adds, 1, memory_order_relaxed) + 1 == 10U * width) {
+        for (uint32_t i = 0; i < width; i++) {
+            uint8_t v = atomic_load_explicit(&p->freq[i], memory_order_relaxed);
+            atomic_store_explicit(&p->freq[i], (uint8_t)(v >> 1), memory_order_relaxed);
+        }
+        atomic_store_explicit(&p->freq_adds, 0, memory_order_relaxed);
+    }
+    return m;
+}
+
+/* Caller holds cache_mu: should missed page `id` be decoded into the cache? */
+static bool pager_admit_locked(BtPager *p, CbtreePageID id) {
+    if (!p->freq) return true;
+    uint32_t f = freq_bump(p, id);
+    if (p->cache.count < p->cache.cap) return true;
+    BtCacheNode *victim = cache_clean_victim(p, NULL);
+    return !victim || f > freq_estimate(p, victim->id);
+}
+
+typedef struct {
+    const uint8_t *page; /* verified leaf image (db mapping, tl_point_page or `heap`), NULL if none */
+    uint8_t *heap;
+    uint64_t seq0;       /* src_seq when the source was snapshotted */
+} PointRaw;
+
+/* Copy target for images that are not mapped (WAL frames, pread): kept off the stack so the hot
+ * point-read path does not carry a page-sized frame. A thread runs one point read at a time. */
+static _Thread_local alignas(64) uint8_t tl_point_page[4096];
+
+/* Releases `raw`; true iff no source was overwritten since its snapshot (the reads made from it,
+ * which must all precede this call, saw the snapshotted version). */
+static bool point_raw_done(BtPager *p, PointRaw *raw) {
+    atomic_thread_fence(memory_order_acquire);
+    bool same = atomic_load_explicit(&p->src_seq, memory_order_relaxed) == raw->seq0;
+    free(raw->heap);
+    raw->heap = NULL;
+    raw->page = NULL;
+    return same;
+}
+
+/* bt_pager_pin_child_mut() for point reads: on a miss the admission filter rejects, returns the
+ * child's verified leaf image in `raw` (and *out_child = NULL) instead of caching it. */
+static CbtreeStatus bt_pager_peek_child(BtPager *p, BtNode *parent, size_t cidx, BtNode **out_child,
+                                        PointRaw *raw) {
+    raw->page = NULL;
+    raw->heap = NULL;
+    *out_child = NULL;
+    if (CBTREE_LIKELY(parent->swizzled != NULL)) {
+        BtNode *sw = atomic_load_explicit(&parent->swizzled[cidx], memory_order_acquire);
+        if (CBTREE_LIKELY(sw != NULL)) {
+            node_touch(sw);
+            *out_child = sw;
+            return CBTREE_OK;
+        }
+    }
+
+    pager_lock_cache(p);
+    if (parent->swizzled != NULL) {
+        BtNode *sw = atomic_load_explicit(&parent->swizzled[cidx], memory_order_acquire);
+        if (sw != NULL) {
+            pthread_mutex_unlock(&p->cache_mu);
+            *out_child = sw;
+            return CBTREE_OK;
+        }
+    }
+    if (CBTREE_UNLIKELY(node_ids_stale(p, parent))) {
+        pthread_mutex_unlock(&p->cache_mu);
+        return (CbtreeStatus)CBTREE_INTERNAL_RETRY;
+    }
+    CbtreePageID cid = parent->children[cidx];
+    if (cid == CBTREE_META_PAGE_ID || cache_find(&p->cache, cid) || pager_admit_locked(p, cid)) {
+        return pin_child_locked(p, parent, cidx, out_child);
+    }
+    int64_t packed = 0;
+    const BtWAL *w = pager_wal_lookup(p, cid, &packed);
+    int wal_fd = w ? w->fd : -1;
+    const BtMap *map = atomic_load_explicit(&p->db_map, memory_order_relaxed);
+    raw->seq0 = atomic_load_explicit(&p->src_seq, memory_order_relaxed);
+    pthread_mutex_unlock(&p->cache_mu);
+
+    size_t ps = p->page_size;
+    size_t off = (size_t)(cid * (uint64_t)ps);
+    const uint8_t *page = NULL;
+    if (!w && map && off + ps <= map->len) {
+        page = map->base + off; /* no copy: point_raw_done() validates afterwards */
+    } else {
+        uint8_t *buf = ps <= sizeof(tl_point_page) ? tl_point_page : (raw->heap = bt_alloc_aligned64(ps));
+        CbtreeStatus rst = buf ? pager_read_raw_unlocked(p, cid, w != NULL, wal_fd, packed, NULL, buf)
+                               : CBTREE_ERR_NOMEM;
+        if (rst == CBTREE_OK) page = buf;
+    }
+    if (page && bt_get_u32(page + 4) == page_checksum(page, (uint32_t)ps)) {
+        if ((BtPageType)page[0] == CBTREE_PAGE_LEAF) {
+            raw->page = page;
+            return CBTREE_OK;
+        }
+        if ((BtPageType)page[0] == CBTREE_PAGE_FREE && point_raw_done(p, raw)) {
+            return (CbtreeStatus)CBTREE_INTERNAL_RETRY; /* see bt_pager_pin_child_mut() */
+        }
+    }
+    /* Internal page, changed under us, unreadable or corrupt: the cached path decides. */
+    (void)point_raw_done(p, raw);
+    return bt_pager_pin_child_mut(p, parent, cidx, out_child);
+}
+
+enum { RAW_ABSENT = 0, RAW_FOUND = 1, RAW_BAD = 2 };
+
+/* Searches a verified leaf image (records sorted by key). Bounds-checked: the bytes may have been
+ * overwritten after verification, which point_raw_done() then reports. */
+static int raw_leaf_find(const uint8_t *page, uint32_t page_size, const uint8_t *key, size_t key_len,
+                         const uint8_t **out_val, uint16_t *out_raw_vlen) {
+    uint32_t n = bt_get_u16(page + 2);
+    size_t off = CBTREE_PAGE_HEADER_SIZE;
+    for (uint32_t i = 0; i < n; i++) {
+        if (off + 4 > page_size) return RAW_BAD;
+        uint16_t kl = bt_get_u16(page + off);
+        uint16_t raw_vl = bt_get_u16(page + off + 2);
+        size_t vl = bt_val_inline_len(raw_vl);
+        off += 4;
+        if (off + kl + vl > page_size) return RAW_BAD;
+        int c = bt_bytes_cmp(page + off, kl, key, key_len);
+        if (c == 0) {
+            *out_val = page + off + kl;
+            *out_raw_vlen = raw_vl;
+            return RAW_FOUND;
+        }
+        if (c > 0) return RAW_ABSENT;
+        off += kl + vl;
+    }
+    return RAW_ABSENT;
+}
+
+/* descend_swizzled_leaf() for point reads: ends either at a cached leaf (*out_leaf) or, for an
+ * unadmitted leaf miss, with its image in `raw` (*out_leaf = NULL). */
+static CBTREE_ALWAYS_INLINE CbtreeStatus descend_point_read(BtPager *p, const uint8_t *key, size_t key_len,
+                                                            uint32_t kpfx, BtNode **out_leaf, PointRaw *raw) {
+    raw->page = NULL;
+    raw->heap = NULL;
+    BtNode *n = NULL;
+    CbtreeStatus st = bt_pager_pin_root(p, &n);
+    if (CBTREE_UNLIKELY(st != CBTREE_OK)) return st;
+    while (n->type == CBTREE_PAGE_INTERNAL) {
+        size_t cidx = bt_node_find_child(n, key, key_len, kpfx);
+        BtNode *sw = n->swizzled ? atomic_load_explicit(&n->swizzled[cidx], memory_order_acquire) : NULL;
+        if (CBTREE_LIKELY(sw != NULL)) {
+            node_touch(sw);
+            n = sw;
+            continue;
+        }
+        st = bt_pager_peek_child(p, n, cidx, &n, raw);
+        if (CBTREE_UNLIKELY(st != CBTREE_OK)) return st;
+        if (!n) {
+            *out_leaf = NULL;
+            return CBTREE_OK;
+        }
+    }
+    if (CBTREE_UNLIKELY(n->type != CBTREE_PAGE_LEAF)) return CBTREE_ERR_CORRUPT_PAGE;
+    *out_leaf = n;
+    return CBTREE_OK;
 }
 
 /* Lock-free leaf-to-leaf swizzled next step (zero mutex on hot sequential scans!). */
@@ -5327,6 +5552,7 @@ static CbtreeStatus checkpoint_page(const BtPager *p, const CkptJob *job, size_t
  * until the job is published. */
 static CbtreeStatus checkpoint_flush(BtPager *p, const CkptJob *job) {
     CbtreeStatus st = CBTREE_OK;
+    atomic_fetch_add_explicit(&p->src_seq, 1, memory_order_seq_cst); /* db pages get overwritten */
     const CkptSrc *srcs = job->srcs;
     size_t id_count = job->count;
     uint8_t *page_buf = bt_alloc_aligned64(p->page_size);
@@ -5541,6 +5767,7 @@ static CbtreeStatus bt_pager_checkpoint(BtPager *p) {
     pager_remap_db_locked(p);
     logical_dirty_clear(p);
     cache_shrink_locked(p, NULL); /* all pages are clean now: drop any No-Steal over-commit */
+    atomic_fetch_add_explicit(&p->src_seq, 1, memory_order_seq_cst); /* WAL offsets get reused */
     wal_reset_mem(p->wal, p->page_size, job.meta.checkpoint_epoch + 1);
     if (fz) {
         wal_clear_mem(fz);
@@ -5700,6 +5927,7 @@ static CbtreeStatus bt_pager_checkpoint_background(BtPager *p) {
         pager_remap_db_locked(p);
         logical_dirty_drop_frozen(p);
         cache_shrink_locked(p, NULL);
+        atomic_fetch_add_explicit(&p->src_seq, 1, memory_order_seq_cst); /* the frozen file is recycled */
         wal_clear_mem(b);
         p->wal_frozen = NULL;
         pthread_mutex_unlock(&p->cache_mu);
@@ -6659,9 +6887,34 @@ static CbtreeStatus tree_get_into(ReadCtx *ctx, const uint8_t *key, size_t key_l
     const BtNode *leaf = NULL;
 
     if (CBTREE_LIKELY(ctx->ts == NULL)) {
+        BtPager *p = ctx->pager;
         BtNode *mleaf = NULL;
-        CbtreeStatus st = descend_swizzled_leaf(ctx->pager, key, key_len, kpfx, &mleaf, NULL, NULL);
+        PointRaw raw;
+        CbtreeStatus st = descend_point_read(p, key, key_len, kpfx, &mleaf, &raw);
         if (CBTREE_UNLIKELY(st != CBTREE_OK)) return st;
+        if (!mleaf) {
+            const uint8_t *v = NULL;
+            uint16_t rvl = 0;
+            int r = raw_leaf_find(raw.page, p->page_size, key, key_len, &v, &rvl);
+            bool done = (r == RAW_ABSENT || (r == RAW_FOUND && !bt_val_is_overflow(rvl)));
+            /* Stage the value: `buf` and *out_len are written only once the image is validated. */
+            uint8_t stage[512];
+            size_t copy_n = (r == RAW_FOUND && done && buf) ? (rvl < buf_cap ? rvl : buf_cap) : 0;
+            uint8_t *tmp = copy_n <= sizeof(stage) ? stage : malloc(copy_n);
+            if (tmp && copy_n > 0) memcpy(tmp, v, copy_n);
+            if (point_raw_done(p, &raw) && done && tmp) {
+                if (r == RAW_ABSENT) return CBTREE_ERR_NOT_FOUND;
+                if (out_len) *out_len = rvl;
+                if (copy_n > 0) memcpy(buf, tmp, copy_n);
+                if (buf && rvl < buf_cap) buf[rvl] = '\0';
+                if (tmp != stage) free(tmp);
+                return CBTREE_UNLIKELY(rvl > buf_cap) ? CBTREE_ERR_BUFFER_TOO_SMALL : CBTREE_OK;
+            }
+            if (tmp != stage) free(tmp);
+            /* Source changed, overflow value or unparsable image: take the cached path. */
+            st = descend_swizzled_leaf(p, key, key_len, kpfx, &mleaf, NULL, NULL);
+            if (CBTREE_UNLIKELY(st != CBTREE_OK)) return st;
+        }
         leaf = mleaf;
     } else {
         CbtreePageID cur_id = ctx_root_id(ctx);
@@ -6719,9 +6972,38 @@ static CbtreeStatus tree_get(ReadCtx *ctx, const uint8_t *key, size_t key_len,
     const BtNode *leaf = NULL;
 
     if (CBTREE_LIKELY(ctx->ts == NULL)) {
+        BtPager *p = ctx->pager;
         BtNode *mleaf = NULL;
-        CbtreeStatus st = descend_swizzled_leaf(ctx->pager, key, key_len, kpfx, &mleaf, NULL, NULL);
+        PointRaw raw;
+        CbtreeStatus st = descend_point_read(p, key, key_len, kpfx, &mleaf, &raw);
         if (CBTREE_UNLIKELY(st != CBTREE_OK)) return st;
+        if (!mleaf) {
+            const uint8_t *v = NULL;
+            uint16_t rvl = 0;
+            int r = raw_leaf_find(raw.page, p->page_size, key, key_len, &v, &rvl);
+            uint8_t *vcopy = NULL;
+            CbtreeStatus res = CBTREE_ERR_NOT_FOUND;
+            if (r == RAW_FOUND && !bt_val_is_overflow(rvl)) {
+                vcopy = malloc((size_t)rvl + 1);
+                if (vcopy) {
+                    if (rvl > 0) memcpy(vcopy, v, rvl);
+                    vcopy[rvl] = '\0';
+                }
+                res = vcopy ? CBTREE_OK : CBTREE_ERR_NOMEM;
+            }
+            bool done = (r == RAW_ABSENT || (r == RAW_FOUND && !bt_val_is_overflow(rvl)));
+            if (point_raw_done(p, &raw) && done) {
+                if (res == CBTREE_OK) {
+                    *out_val = vcopy;
+                    if (out_len) *out_len = rvl;
+                }
+                return res;
+            }
+            free(vcopy);
+            /* Source changed, overflow value or unparsable image: take the cached path. */
+            st = descend_swizzled_leaf(p, key, key_len, kpfx, &mleaf, NULL, NULL);
+            if (CBTREE_UNLIKELY(st != CBTREE_OK)) return st;
+        }
         leaf = mleaf;
     } else {
         CbtreePageID cur_id = ctx_root_id(ctx);
@@ -10119,7 +10401,20 @@ CbtreeStatus cbtree_exists(CbtreeDB *db, const void *key, size_t key_len, bool *
     for (;;) {
         uint64_t seq0 = read_attempt_begin(db->pager);
         slot = bt_ebr_enter(&db->pager->ebr);
-        st = descend_swizzled_leaf(db->pager, (const uint8_t *)key, key_len, kpfx, &leaf, NULL, NULL);
+        PointRaw raw;
+        st = descend_point_read(db->pager, (const uint8_t *)key, key_len, kpfx, &leaf, &raw);
+        if (st == CBTREE_OK && !leaf) {
+            const uint8_t *v = NULL;
+            uint16_t rvl = 0;
+            int r = raw_leaf_find(raw.page, db->pager->page_size, (const uint8_t *)key, key_len, &v, &rvl);
+            if (point_raw_done(db->pager, &raw) && r != RAW_BAD) {
+                bt_ebr_exit(&db->pager->ebr, slot);
+                *out_exists = (r == RAW_FOUND);
+                return CBTREE_OK;
+            }
+            /* Source changed or unparsable image: take the cached path. */
+            st = descend_swizzled_leaf(db->pager, (const uint8_t *)key, key_len, kpfx, &leaf, NULL, NULL);
+        }
         if (CBTREE_LIKELY(st != (CbtreeStatus)CBTREE_INTERNAL_RETRY)) break;
         bt_ebr_exit(&db->pager->ebr, slot);
         if (!read_attempt_should_retry(db->pager, seq0)) return CBTREE_ERR_CORRUPT_PAGE;
@@ -11169,6 +11464,8 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
     /* Nodes evicted earlier are stamped EVICTED and stay valid only until the next publish: count
      * this one BEFORE a lock-free overflow reader can load the new fd (it re-checks afterwards). */
     atomic_fetch_add_explicit(&p->publish_seq, 1, memory_order_release);
+    /* Likewise for point reads that snapshotted a db page and load the fd only to read it. */
+    atomic_fetch_add_explicit(&p->src_seq, 1, memory_order_seq_cst);
     int old_fd = atomic_load_explicit(&p->db_fd, memory_order_relaxed);
     atomic_store_explicit(&p->db_fd, new_fd, memory_order_release);
     pager_retire_res_locked(p, old_fd, NULL);
@@ -11184,6 +11481,7 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
     atomic_store_explicit(&p->ckpt_epoch, new_meta.checkpoint_epoch, memory_order_relaxed);
     atomic_store_explicit(&p->ckpt_lsn, new_meta.checkpoint_lsn, memory_order_relaxed);
     pager_remap_db_locked(p);
+    atomic_fetch_add_explicit(&p->src_seq, 1, memory_order_seq_cst); /* new file, reset WAL */
     st = bt_wal_reset(p->wal, p->page_size, p->meta.checkpoint_epoch + 1, !p->opts.disable_sync);
     /* Readers that hit a stale generation detect it under cache_mu, i.e. after this bump, so they
      * re-descend from the new root instead of reporting corruption. */
