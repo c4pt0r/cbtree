@@ -4007,7 +4007,7 @@ static void cache_evict_if_present(BtPager *p, CbtreePageID id) {
             __atomic_store_n(pp, cn->hash_next, __ATOMIC_RELEASE);
             cache_lru_detach(c, cn);
             BtNode *old = cn->node;
-            cn->node = NULL;
+            __atomic_store_n(&cn->node, (BtNode *)NULL, __ATOMIC_RELEASE);
             __atomic_store_n(&cn->id, (CbtreePageID)0, __ATOMIC_RELEASE);
             __atomic_store_n(&cn->hash_next, c->free_head, __ATOMIC_RELEASE);
             c->free_head = cn;
@@ -4068,7 +4068,7 @@ static void cache_unlink_retire(BtPager *p, BtCacheNode *cn) {
     node_unswizzle_on_retire(c, old);
     node_stamp_detached_locked(p, old, false);
     bt_ebr_retire(&p->ebr, old);
-    cn->node = NULL;
+    __atomic_store_n(&cn->node, (BtNode *)NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&cn->id, (CbtreePageID)0, __ATOMIC_RELEASE);
 }
 
@@ -4102,7 +4102,7 @@ static BtNode *cache_put_owned_ex(BtPager *p, CbtreePageID id, BtNode *node, boo
     BtCacheNode *cn = cache_find(c, id);
     if (cn) {
         BtNode *old = cn->node;
-        cn->node = node;
+        __atomic_store_n(&cn->node, node, __ATOMIC_RELEASE);
         if (c->head != cn) {
             cache_lru_detach(c, cn);
             cache_lru_push_front(c, cn);
@@ -4149,7 +4149,7 @@ static BtNode *cache_put_owned_ex(BtPager *p, CbtreePageID id, BtNode *node, boo
     }
 
     __atomic_store_n(&cn->id, id, __ATOMIC_RELEASE);
-    cn->node = node;
+    __atomic_store_n(&cn->node, node, __ATOMIC_RELEASE);
     size_t b = hash_u64(id) & (c->num_buckets - 1);
     __atomic_store_n(&cn->hash_next, c->buckets[b], __ATOMIC_RELEASE);
     __atomic_store_n(&c->buckets[b], cn, __ATOMIC_RELEASE);
@@ -5053,11 +5053,43 @@ static CbtreeStatus bt_pager_pin_root(BtPager *p, BtNode **out_root) {
     return st;
 }
 
+/* The cached node of page `id` without cache_mu, or NULL (not cached, or the lookup raced with a
+ * cache_mu holder: the caller then takes the lock). Validated by cache_seq like the optimistic
+ * misses; the caller's EBR guard keeps the node alive after it leaves the cache. */
+static BtNode *pager_cached_node_racy(BtPager *p, CbtreePageID id) {
+    const BtPageCache *c = &p->cache;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        uint64_t s1 = atomic_load_explicit(&p->cache_seq, memory_order_acquire);
+        if (s1 & 1) {
+            CBTREE_CPU_RELAX();
+            continue;
+        }
+        BtNode *n = NULL;
+        size_t b = hash_u64(id) & (c->num_buckets - 1);
+        BtCacheNode *cn = __atomic_load_n(&c->buckets[b], __ATOMIC_ACQUIRE);
+        for (int steps = 0; cn && steps < 64; steps++) {
+            if (__atomic_load_n(&cn->id, __ATOMIC_ACQUIRE) == id) {
+                n = __atomic_load_n(&cn->node, __ATOMIC_ACQUIRE);
+                break;
+            }
+            cn = __atomic_load_n(&cn->hash_next, __ATOMIC_ACQUIRE);
+        }
+        if (atomic_load_explicit(&p->cache_seq, memory_order_relaxed) == s1) return n;
+    }
+    return NULL;
+}
+
 static CbtreeStatus bt_pager_pin_node_mut(BtPager *p, CbtreePageID id, BtNode **out_node) {
     if (CBTREE_UNLIKELY(id == CBTREE_META_PAGE_ID)) return CBTREE_ERR_CORRUPT_PAGE;
 
     BtNode *rn = atomic_load_explicit(&p->root_cache_node, memory_order_acquire);
     if (rn != NULL && rn->id == id) {
+        *out_node = rn;
+        return CBTREE_OK;
+    }
+    rn = pager_cached_node_racy(p, id); /* writers' descents, iterator re-pins: usually cached */
+    if (CBTREE_LIKELY(rn != NULL)) {
+        node_touch(rn);
         *out_node = rn;
         return CBTREE_OK;
     }
