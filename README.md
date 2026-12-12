@@ -67,7 +67,7 @@ Comparison against [`XiangpengHao/bbtree`](https://github.com/XiangpengHao/bbtre
 - **Cache-Conscious & SIMD-Accelerated:** 128B (2-cacheline) `BtNode`, 4B per-node prefix-stripped `key_prefixes[]` (16 keys/cacheline), 8B `BtLeafSlot` over interleaved `[key][val]` 64B-aligned slabs, AVX2 8-way scan (`n <= 64`), and branchless `cmov` binary search (`n > 64`).
 - **Lock-Free Multi-Core Reads:** Atomic pointer swizzling (internal children + leaf `swizzled_next`), high-water 3-Epoch Memory Reclamation (`BtEbr`), and lock-free parallel overflow page reads (up to 1 GiB values).
 - **Zero-Data-Loss NVMe Persistence:** Physical (`WALF`) + compact 59B/entry Logical (`WALL`) WAL, Doublewrite (`<db>.dw`) torn-page guard, `fallocate` extent preallocation, adaptive Group Commit, `pwritev2(RWF_DSYNC)`, PCLMULQDQ CRC32, and native Linux `io_uring` (QD=64) checkpointing.
-- **Verified Correctness:** 33 unit/crash/concurrency tests (ASan+UBSan & TSan), 5 chaos fault-injection suites (real `SIGKILL` storm, WAL bit-flip/truncation, Doublewrite crash, 13-thread eviction storm, 5,000-step differential fuzz), and 8 Lean 4 machine-checked abstract-model theorems (0 `sorry`).
+- **Verified Correctness:** 50 unit/crash/concurrency tests (ASan+UBSan & TSan), 5 chaos fault-injection suites (real `SIGKILL` storm, WAL bit-flip/truncation, Doublewrite crash, 13-thread eviction storm, 5,000-step differential fuzz), and 8 Lean 4 machine-checked abstract-model theorems (0 `sorry`).
 
 ---
 
@@ -76,8 +76,8 @@ Comparison against [`XiangpengHao/bbtree`](https://github.com/XiangpengHao/bbtre
 ```bash
 make             # builds libcbtree.a and libcbtree.so
 make server      # builds cbtree-redis (RESP2 server example)
-make test        # 33 unit/crash/concurrency tests under ASan + UBSan
-make test-tsan   # 33 tests under ThreadSanitizer (0 data races)
+make test        # 50 unit/crash/concurrency tests under ASan + UBSan
+make test-tsan   # 50 tests under ThreadSanitizer (0 data races)
 make chaos       # 5 chaos fault-injection suites under ASan + UBSan
 make chaos-tsan  # 5 chaos suites under ThreadSanitizer (0 data races)
 make bench       # builds and runs bench_cbtree

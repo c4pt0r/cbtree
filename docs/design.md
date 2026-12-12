@@ -80,7 +80,8 @@ Offset  Size  Field           Description
 ```
 
 - **Salt-Epoch Binding:** Every WAL header and frame carries `salt = meta.checkpoint_epoch + 1`. Stale frames left over in a preallocated WAL file from earlier epochs fail the `salt` check and stop replay deterministically.
-- **Extent Preallocation (`wal_prealloc_bytes`):** On open/reset, `fallocate` + zero-write converts the WAL file into allocated written extents so `fdatasync` does not trigger ext4 `jbd2` `i_size` metadata journaling.
+- **Extent Preallocation (`wal_prealloc_bytes`):** On first allocation, `fallocate` + zero-write converts the WAL file into allocated written extents so `fdatasync` does not trigger ext4 `jbd2` `i_size` metadata journaling. Reopening does not rewrite the extent (see §5.3, stale tail).
+- **Index packing:** the in-memory WAL index stores `offset (47 bits) | compact length << 47`; bit 63 must stay clear because negative values mark empty slots (frames of 32 KiB or more were invisible with the former `<< 48` layout).
 
 ---
 
@@ -139,6 +140,12 @@ db->write_mu  (serializes all mutating transactions & checkpoints)
 
 Readers (`cbtree_get`, `cbtree_get_into`, `cbtree_scan`, `cbtree_prefix_scan`) **never acquire `write_mu`** and only acquire `cache_mu` on cache/swizzle misses.
 
+Holding `write_mu` does **not** keep a borrowed cached node alive: readers can evict and EBR-retire any clean page at any time. Every writer path that borrows nodes (`cbtree_put`/`delete` slow paths, batch paths, each `cbtree_tx_*` call, `cbtree_verify`, `cbtree_dump_tree`) therefore holds an EBR guard for the duration of the call (per call, never across `begin..commit`).
+
+- **Cold loads run outside `cache_mu` under contention:** reader lock sites use `pager_lock_cache()` (trylock first); while some reader had to wait for `cache_mu` within the last 256 misses, `pager_pin_node_locked()` snapshots the page's source under the lock (WAL index entry, `wal->reset_seq`, current mapping), drops the lock to read, verify and decode into a private buffer, and re-locks. The decoded node is kept only if nobody cached the page meanwhile and its source is unchanged (same index entry, no WAL reset); otherwise the page is reloaded under the lock. Callers pass the node the ID was read from (re-checked with `node_ids_stale` after re-locking, see §4.5), and `bt_pager_pin_root()` loops until the root ID it loaded is still the root. Replaced mappings and db fds are retired through EBR (`res_quarantine`), so an unlocked reader never touches an unmapped region or a recycled fd. Without recent contention the miss is loaded under the lock as before (no second lock round-trip).
+- **CLOCK second chance:** lock-free hits (root pointer, swizzled child / next pointers) never touch the LRU list, so they set the node's `ref` bit instead (test-before-set, so hot nodes' read-mostly cacheline stays shared). Eviction walks from the LRU tail and rotates referenced pages, and logical-dirty pages it may not evict, to the head: each is skipped once per LRU cycle instead of on every miss.
+- **A FREE child is a retry:** a reader that reaches a page freed by a concurrent merge gets the private retry status instead of `CBTREE_ERR_CORRUPT_PAGE` (see also §4.5 for stale parents).
+
 ### 4.2 Atomic Pointer Swizzling & Unswizzle Protocol
 
 1. **Install (under `cache_mu`):**
@@ -177,18 +184,28 @@ Reader Thread:
 
 - **Single publish section:** `bt_tx_state_commit()` appends the WAL frames and publishes the new nodes in **one** `cache_mu` critical section, then bumps `publish_seq`. A reader that sees a FREE page while `publish_seq` is unchanged therefore found a corrupt tree, not a race.
 - **Page-ID quarantine:** page IDs freed by a transaction are quarantined in the current EBR bucket only **after** the publish has unlinked the nodes referencing them (`pager_publish_done_locked`). They are never reused within the freeing transaction, and they become reusable once that bucket drains (two epoch advances). A reused ID can therefore never be observed by a reader that still holds an old leaf.
+- **Contiguous runs:** chains are usually allocated at the file end, so `bt_pager_read_overflow_run()` checks up to 64 consecutive page IDs (at most 256 KiB) against the WAL index in one `cache_mu` round-trip and reads them with one `pread`, verifying each page as above, while `next == id + 1`. Anything else falls back to the per-page path.
 - **Retry everywhere:** `cbtree_get`/`get_into`/`exists` retry from the root; `cbtree_scan`/`prefix_scan` resume at the undelivered key, or strictly after the last passed key when the restart happens at a leaf boundary (`ScanResume.exclusive`); iterators repeat the step from their unchanged position, or re-seek to the key they had already moved to (`iter_step`). The private status never reaches API callers.
 
-### 4.5 Compaction vs Lock-Free Readers (File Generation)
+### 4.5 Stale Nodes: Node Stamps (Supersede, Evict, Compaction)
 
-`cbtree_compact()` rewrites the tree into a new file in which every page ID changes, while lock-free readers may still hold nodes of the old file through EBR. Following an old node's child, `next_page`/`prev_page` or overflow ID into the new file would land on an unrelated page.
+A lock-free reader may hold a node that is no longer the current version of its page. Resolving one of its page IDs (child, `next_page`/`prev_page`, overflow chain) would then mix versions: after a split, merge or rebalance the newer neighbours cover different key ranges (keys are skipped or seen twice), and after `cbtree_compact()` every page ID names an unrelated page of the new file. Every node therefore carries a 16-bit stamp `BtNode.file_gen`:
 
-- **Generation stamp:** `BtPager.file_gen` (low 16 bits never 0) is stamped into `BtNode.file_gen` by `cache_put_owned()`. Tx-private nodes keep 0 and are exempt: only writers see them, and writers hold `write_mu`, which excludes compaction. The stamp fits in `BtNode`'s former padding (16 bits), so a reader would have to stay inside one operation across 65535 compactions to see a false match.
-- **Checked under `cache_mu`:** every by-ID load taken from a node (`bt_pager_pin_child_mut`, `bt_pager_pin_next_leaf`, `bt_pager_pin_node_gen`, overflow reads) compares the source node's stamp with `file_gen` under `cache_mu` and returns `CBTREE_INTERNAL_RETRY` on mismatch. The lock-free overflow `pread` re-checks after the read and falls back to the locked path.
-- **Swap order (under `cache_mu`):** bump `file_gen` -> publish the new `db_fd` -> evict all cached nodes -> reset the WAL -> bump `publish_seq`. Because stale stamps are only acted on under `cache_mu`, a reader that sees one also sees the `publish_seq` bump and re-descends instead of reporting corruption.
-- **Old fd:** the replaced `db_fd` is not closed immediately: it is retired into the current EBR bucket (`fd_quarantine`) and closed when the bucket drains, so an overflow reader that already loaded it never `pread`s a recycled descriptor.
+| Stamp | Meaning | IDs from it may be resolved |
+|---|---|---|
+| `0` | tx-private node (only writers, under `write_mu`) | always |
+| current `BtPager.file_gen` | cached, current version | yes |
+| older file generation | from a file `cbtree_compact()` replaced | never |
+| `CBTREE_GEN_SUPERSEDED` (0xFFFF) | a commit published a newer version (`cache_put_owned` replace, `cache_evict_if_present`) | never |
+| `CBTREE_GEN_EVICTED` (0xFFFE) + `evict_seq` | evicted while current (clean), or rewritten in place by a fast put (same neighbours) | until the next `publish_seq` bump |
+
+- `node_ids_stale(p, src)` implements the table. `evict_seq` shares storage with `swizzle_parent`, which is cleared when a node leaves the cache. File generations skip 0, 0xFFFE and 0xFFFF; with 16 bits, a reader would have to stay inside one operation across ~65k compactions to see a false match.
+- **Checked under `cache_mu`:** every by-ID load from a node (`bt_pager_pin_child_mut`, `bt_pager_pin_next_leaf`, `bt_pager_pin_node_from`, overflow reads, the re-check after an unlocked cold load) returns `CBTREE_INTERNAL_RETRY` for a stale source. Every event that makes a node stale bumps `publish_seq` in the same critical section (tx and logical publishes, compaction), so the reader re-descends instead of reporting corruption. The lock-free overflow `pread` re-checks afterwards and falls back to the locked path.
+- **Why a reader can rely on `EVICTED`:** it can only hold an evicted node it reached before the eviction (eviction unswizzles it and clears the root pointer), so its attempt's `seq0` is at most `evict_seq`; any later publish makes the node stale *and* lets the attempt retry.
+- **Compaction swap order (under `cache_mu`):** bump `file_gen`, bump `publish_seq` (before a lock-free overflow reader can load the new fd, so `EVICTED` nodes from before become stale), publish the new `db_fd`, evict all cached nodes as superseded, reset the WAL, bump `publish_seq`.
+- **Old fd:** the replaced `db_fd` is not closed immediately: it is retired into the current EBR bucket (`res_quarantine`, shared with replaced mappings) and closed when the bucket drains, so an overflow reader that already loaded it never `pread`s a recycled descriptor.
 - **Cross-process lock:** the compacted file is opened and `flock`ed **before** `rename()`, so another process cannot lock the new inode in between.
-- **Iterators** remember `leaf_gen`; a stale one skips the `leaf_id` fast path and re-seeks by key.
+- **Iterators** treat `leaf_id` as a hint: the pinned page must still hold the current key at `leaf_idx`, and any failure (including an ID renumbered by compaction) falls through to a re-seek by key.
 
 ---
 
@@ -207,26 +224,34 @@ Reader Thread:
      - swizzled descent + `bt_node_cow_flat_leaf` + `try_flat_leaf_put` (overwriting equal/smaller values in-place inside the private CoW copy);
      - `tx_unflatten_node` + `tree_put_ex` fallback only when a leaf splits.
   5. If the resulting dirty pages would exceed `cache.cap`, commits them as one physical `WALF` transaction instead (after a checkpoint if logical dirty pages exist). The integer parent hints stashed in `swizzle_parent` are cleared before nodes enter the cache.
-  6. Otherwise appends a single `WALL` logical batch frame, then publishes dirty flat leaves zero-copy into the LRU cache (`bt_tx_state_publish_logical`), re-swizzling parents via integer `hint_parent_id` lookup, and records dirty IDs in `logical_dirty`.
-  7. Releases `write_mu` and calls `bt_wal_wait_durable(wal, next_lsn)` if `!disable_sync`.
+  6. Otherwise does every allocation the publish needs first (`bt_tx_state_prepare_logical`: cache-ready copies of non-flat nodes, `logical_dirty` capacity, over-commit cache entries), so an OOM fails the batch with nothing logged; then appends a single `WALL` logical batch frame and publishes dirty flat leaves zero-copy into the LRU cache (`bt_tx_state_publish_logical`, which cannot fail), re-swizzling parents via integer `hint_parent_id` lookup, and records dirty IDs in `logical_dirty`. The single-key fast path marks the page dirty, appends the WALL record and publishes in **one** `cache_mu` section, so a reader can never evict the new page as clean in between.
+  7. Checkpoints when the dirty set reaches 3/4 of the cache **or** the WAL reached `auto_checkpoint_frames` (each WALL record counts as one frame), so rewriting a small hot set cannot grow the WAL without bound.
+  8. Releases `write_mu` and calls `bt_wal_wait_durable(wal, next_lsn)` if `!disable_sync`.
 
 ### 5.2 Adaptive WAL Group Commit (`bt_wal_wait_durable`)
 
 When multiple threads wait for durability (`target_lsn > durable_lsn`):
 - The first thread becomes the **Leader** (`sync_in_progress = true`); concurrent arrivals sleep on `sync_cv` as **Followers**.
-- On multi-core bursts (`waiters > 0`), the Leader briefly yields to coalesce in-flight `write_mu` commits before issuing a single `fdatasync(wal->fd)`, then updates `durable_lsn = flush_target` and broadcasts `sync_cv`.
+- On multi-core bursts (`waiters > 0`), the Leader briefly yields to coalesce in-flight `write_mu` commits before issuing a single `fdatasync(wal->fd)`, then updates `durable_lsn = flush_target` and broadcasts `sync_cv`. The window is a quarter of the smoothed `fdatasync` latency (`fsync_ewma_ns`), capped at 60 µs (150 µs with 4+ writers), so fast devices are not slowed by a fixed sleep.
 - When only 1 thread is active (`waiters == 0`), the Leader flushes immediately with **zero added delay**.
 
 ### 5.3 Checkpoint & Crash Recovery State Machine
 
 ```text
-Checkpoint (under write_mu + cache_mu):
-  1. Collect all dirty page IDs (wal->index U logical_dirty).
+Checkpoint (under write_mu; cache_mu only in steps 1 and 5):
+  1. [cache_mu] Snapshot the dirty set: every page in wal->index U logical_dirty, with its image
+     source (the cached node of a logical-dirty page, else its WAL frame offset).
   2. Write dirty pages sequentially to <db>.dw + fdatasync(<db>.dw).
   3. Flush dirty pages to <db> in parallel via native io_uring (QD=64) + fdatasync(<db>).
   4. Encode & write Meta Page (checkpoint_epoch += 1, checkpoint_lsn = last_lsn) + RWF_DSYNC.
-  5. Remap read-only db_mmap, clear logical_dirty, shrink any No-Steal cache over-commit, reset WAL with new salt = epoch + 1.
-  6. unlink(<db>.dw) + fsync(parent dir).
+  5. [cache_mu] Publish meta, remap db_mmap, clear logical_dirty, shrink any No-Steal cache
+     over-commit, clear the in-memory WAL index (wal_reset_mem: readers now resolve to <db>).
+  6. Rewrite the WAL header with new salt = epoch + 1, truncate / keep prealloc, fsync (wal_reset_file).
+  7. unlink(<db>.dw) + fsync(parent dir).
+  Steps 2-4 run without cache_mu: write_mu freezes the WAL, the dirty set and the dirty nodes, and
+  readers never read a page being overwritten (it resolves to the WAL index or to the pinned cache
+  entry until step 5). A reader that took a WAL offset before step 5 gets a short read or a changed
+  reset_seq and reloads under cache_mu.
 
 Fail-stop: any failed fsync / RWF_DSYNC write (WAL, DB, DW, meta) or DB page write poisons the handle
 (`wal->io_failed`). Every mutating API and checkpoint then returns CBTREE_ERR_IO before touching
@@ -239,7 +264,10 @@ Recovery on cbtree_open():
   3. Scan <db>.wal with expected salt = checkpoint_epoch + 1:
      - WALF frames: validate CRC32 & commit boundary; index latest physical page offsets.
      - WALL frames: validate CRC32 & LSN > checkpoint_lsn; replay logical KV batches into B+Tree.
-     - Stop at first torn/corrupt/stale-salt frame and truncate/zero tail.
+     - Stop at first torn/corrupt/stale-salt frame and truncate the tail. A preallocated tail is
+       not zeroed (that cost O(prealloc) on every open): frames with the current salt may still
+       follow the stop point, so cbtree_open() runs one checkpoint, which moves to a new salt and
+       makes the whole old tail permanently invalid (wal->stale_tail).
 ```
 
 ---
@@ -269,7 +297,7 @@ Key tuning knobs in `CbtreeOptions`:
 - `cache_size`: LRU page cache capacity in pages (default `256`).
 - `auto_checkpoint_frames`: WAL frame threshold for automatic checkpointing (default `1000`).
 - `wal_prealloc_bytes`: Preallocated WAL extent size in bytes (e.g., `32 MiB`–`64 MiB` for optimal NVMe `--sync` latency).
-- `read_only`: Opens an existing DB read-only with a shared `flock(LOCK_SH | LOCK_NB)`; mutating APIs return `CBTREE_ERR_READ_ONLY` (default `false`).
+- `read_only`: Opens an existing DB read-only with a shared `flock(LOCK_SH | LOCK_NB)`; mutating APIs return `CBTREE_ERR_READ_ONLY` (default `false`). A WAL from a superseded epoch is ignored (neither overlaid nor replayed). If a valid `<db>.dw` newer than the meta exists (a checkpoint crashed mid-flush, so the file may hold torn pages), the open fails with `CBTREE_ERR_READ_ONLY`: open it read-write once to finish recovery.
 - `disable_sync`: Skips `fdatasync` on commit (survives process `SIGKILL` via OS page cache, does not survive power loss; call `cbtree_sync()` to flush on demand; default `false`).
 - `disable_pointer_swizzling`: Disables atomic pointer swizzling (diagnostic/testing flag; default `false`).
 
@@ -282,7 +310,7 @@ Application developers integrating `cbtree` should be aware of the following rem
 ### 8.1 Key & Value Constraints
 - **Non-empty keys up to 512 bytes:** `key == NULL` or `key_len == 0` returns `CBTREE_ERR_KEY_EMPTY`. Maximum key length is `min((page_size - 32) / 4 - 16, 512)` (i.e., **512 bytes** at default 4 KiB pages, down to 40 bytes at 256-byte pages); larger keys return `CBTREE_ERR_KEY_TOO_LARGE`.
 - **Fixed bytewise ordering:** Keys are strictly ordered by unsigned bytewise lexicographical order (`memcmp`). Custom comparators are not supported.
-- **Values up to 1 GiB:** Empty values (`val_len == 0`) are valid. Maximum value size is `0x3FFFFFFF` (1 GiB - 1 B); larger values return `CBTREE_ERR_VALUE_TOO_LARGE`. Values exceeding half-page inline capacity (`4 + key_len + val_len > (page_size - 32) / 2`, ~2,032 B on 4 KiB pages) are stored in overflow page chains outside the hot leaf cache and incur extra `pread()` + CRC32 work on reads.
+- **Values up to 1 GiB:** Empty values (`val_len == 0`) are valid. Maximum value size is `0x3FFFFFFF` (1 GiB - 1 B); larger values return `CBTREE_ERR_VALUE_TOO_LARGE`. Values exceeding half-page inline capacity (`4 + key_len + val_len > (page_size - 32) / 2`, ~2,032 B on 4 KiB pages) are stored in overflow page chains outside the hot leaf cache and incur extra `pread()` + CRC32 work on reads (one `pread` per contiguous run of up to 64 pages).
 
 ### 8.2 Read & Scan Semantics
 - **No multi-page MVCC snapshot isolation:** Point lookups (`cbtree_get` / `cbtree_get_into` / `cbtree_exists`) are linearizable. Multi-page traversals (`cbtree_scan` and `CbtreeIter`) provide Read-Committed semantics rather than a frozen point-in-time MVCC snapshot across concurrent writes.
@@ -290,7 +318,7 @@ Application developers integrating `cbtree` should be aware of the following rem
 
 ### 8.3 Write & Concurrency Constraints
 - **Single-writer serialization & explicit transaction rules:** Mutating operations (`put`, `put_batch`, `batch_commit`, `delete`, `begin`, `compact`) serialize on `db->write_mu`. `cbtree_begin()` holds `write_mu` until `cbtree_tx_commit()` or `cbtree_tx_rollback()` (so concurrent writer threads block until the transaction finishes; use `cbtree_try_begin()` for non-blocking acquire). Do not call auto-commit write APIs on the same thread while holding an open `CbtreeTx` (would self-deadlock), and always commit/rollback on the same thread that called `cbtree_begin()`.
-- **Checkpoint lock scope:** Cached/swizzled reads remain lock-free during `fdatasync` and checkpoints, whereas cache misses and overflow page reads briefly acquire `cache_mu` and will wait while an active checkpoint holds `cache_mu`.
+- **Checkpoint lock scope:** Reads never wait for checkpoint I/O: a checkpoint holds `cache_mu` only to snapshot the dirty set and to publish its result (§5.3). It still runs synchronously on the writer that triggers it (no background checkpointer).
 - **Cache sizing vs. logical dirty set:** `cbtree_put_batch()` and `cbtree_batch_commit()` enforce the No-Steal invariant; batches whose size could exceed 75% of `cache_size` automatically route to the atomic `WALF` transactional path. As a last line of defence the cache never evicts an uncheckpointed logical dirty page: if every resident page is dirty (for example when replaying a WAL written with a larger `cache_size`), it temporarily over-commits beyond `cache_size` and shrinks back once pages become clean.
 - **Durability failures are fail-stop:** after any fsync/dsync failure the handle rejects all writes with `CBTREE_ERR_IO` (see §5.3); close and reopen to recover.
 

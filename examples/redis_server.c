@@ -270,6 +270,8 @@ static bool exec_resp_cmd(CbtreeDB *db, const RespCmd *c, DynBuf *out) {
             if (st == CBTREE_OK) {
                 dbuf_append_bulk(out, big, vlen);
                 free(big);
+            } else if (st == CBTREE_ERR_NOT_FOUND) {
+                dbuf_append_str(out, "$-1\r\n"); /* deleted between the two reads */
             } else {
                 dbuf_append_err(out, cbtree_status_str(st));
             }
@@ -386,12 +388,21 @@ static bool exec_resp_cmd(CbtreeDB *db, const RespCmd *c, DynBuf *out) {
                 dbuf_append_err(out, "value is not an integer or out of range");
                 return true;
             }
+        } else if (st == CBTREE_ERR_BUFFER_TOO_SMALL) {
+            /* Longer than any int64 rendering: cannot be an integer. */
+            pthread_mutex_unlock(&g_incr_mu);
+            dbuf_append_err(out, "value is not an integer or out of range");
+            return true;
         } else if (st != CBTREE_ERR_NOT_FOUND) {
             pthread_mutex_unlock(&g_incr_mu);
             dbuf_append_err(out, cbtree_status_str(st));
             return true;
         }
-        cur += delta;
+        if (__builtin_add_overflow(cur, delta, &cur)) {
+            pthread_mutex_unlock(&g_incr_mu);
+            dbuf_append_err(out, "increment or decrement would overflow");
+            return true;
+        }
         char nbuf[32];
         int nl = snprintf(nbuf, sizeof(nbuf), "%lld", (long long)cur);
         st = cbtree_put(db, c->args[1].ptr, c->args[1].len, nbuf, (size_t)nl);
