@@ -4670,6 +4670,85 @@ static void test_stale_cold_load_under_compaction(void) {
     tests_run++;
 }
 
+/* Overflow chains are freed last page first (so the free list keeps chains contiguous) and read
+ * back in contiguous runs. Overwrites, deletes, rolled-back transactions, checkpoints, compaction
+ * and reopening must never free a live page: every value and the page accounting stay intact. */
+static void ovf_test_val(char *v, size_t len, int key, int ver) {
+    for (size_t i = 0; i < len; i++) v[i] = (char)('a' + (key * 7 + ver * 13 + (int)i) % 26);
+}
+
+static void test_overflow_chain_free_and_runs(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "ovfruns");
+    CbtreeOptions opts = {.page_size = 512, .cache_size = 32, .disable_sync = true};
+    enum { NK = 120 };
+    int ver[NK];
+    size_t len[NK];
+    memset(ver, 0, sizeof(ver));
+    memset(len, 0, sizeof(len)); /* 0: absent */
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    unsigned s = 9001;
+    char v[3000];
+    for (int round = 0; round < 6000; round++) {
+        s = s * 1103515245u + 12345u;
+        int k = (int)((s >> 8) % NK);
+        char key[16];
+        snprintf(key, sizeof(key), "ovf-%04d", k);
+        unsigned op = (s >> 4) % 10;
+        size_t vl = 300 + (s >> 12) % 2400; /* 1 to 6 overflow pages */
+        if (op < 6) {
+            ovf_test_val(v, vl, k, round);
+            ASSERT_OK(cbtree_put(db, key, strlen(key), v, vl));
+            ver[k] = round;
+            len[k] = vl;
+        } else if (op < 8) {
+            bool del = false;
+            ASSERT_OK(cbtree_delete(db, key, strlen(key), &del));
+            ASSERT_TRUE(del == (len[k] != 0));
+            len[k] = 0;
+        } else {
+            /* Rolled back: creates and frees chains that never commit. */
+            CbtreeTx *tx = NULL;
+            ASSERT_OK(cbtree_begin(db, &tx));
+            for (int j = 0; j < 3; j++) {
+                char k2[16];
+                snprintf(k2, sizeof(k2), "ovf-%04d", (k + j * 17) % NK);
+                ovf_test_val(v, vl, k, -round);
+                ASSERT_OK(cbtree_tx_put(tx, k2, strlen(k2), v, vl));
+            }
+            bool del = false;
+            ASSERT_OK(cbtree_tx_delete(tx, key, strlen(key), &del));
+            cbtree_tx_rollback(tx);
+        }
+        if (round % 1000 == 500) ASSERT_OK(cbtree_checkpoint(db));
+        if (round % 2000 == 1500) ASSERT_OK(cbtree_compact(db));
+        if (round % 3000 == 2999) {
+            ASSERT_OK(cbtree_close(db));
+            ASSERT_OK(cbtree_open(path, &opts, &db));
+        }
+    }
+    for (int k = 0; k < NK; k++) {
+        char key[16];
+        snprintf(key, sizeof(key), "ovf-%04d", k);
+        uint8_t *got = NULL;
+        size_t gl = 0;
+        CbtreeStatus st = cbtree_get(db, key, strlen(key), &got, &gl);
+        if (len[k] == 0) {
+            ASSERT_TRUE(st == CBTREE_ERR_NOT_FOUND);
+        } else {
+            ASSERT_OK(st);
+            ovf_test_val(v, len[k], k, ver[k]);
+            ASSERT_TRUE(gl == len[k] && memcmp(got, v, gl) == 0);
+        }
+        free(got);
+    }
+    verify_db(db, "overflow chain free");
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
 int main(void) {
     test_crc32_pclmul_matches_reference();
     test_basic_crud_and_validation();
@@ -4732,6 +4811,7 @@ int main(void) {
     test_prealloc_wal_from_other_timeline();
     test_combined_durable_puts();
     test_combined_put_returns_while_write_mu_held();
+    test_overflow_chain_free_and_runs();
     test_stale_cold_load_under_compaction();
 
     printf("ALL %d CBTREE LIBRARY TESTS PASSED!\n", tests_run);

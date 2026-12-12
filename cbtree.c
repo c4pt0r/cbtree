@@ -7066,28 +7066,6 @@ static CbtreeStatus alloc_overflow_chain(BtTxState *ts, const uint8_t *val, size
     return CBTREE_OK;
 }
 
-static CbtreeStatus free_overflow_chain(BtTxState *ts, CbtreePageID first_id) {
-    CbtreePageID cur = first_id;
-    while (cur != 0) {
-        CbtreePageID next = 0;
-        BtTxSlot *staged = tx_slot_find(ts, cur);
-        if (staged && staged->node) {
-            if (staged->node->type != CBTREE_PAGE_OVERFLOW) return CBTREE_ERR_CORRUPT_PAGE;
-            next = staged->node->next_page;
-        } else {
-            /* Read next_page via stack buffer without polluting the hot index LRU cache! */
-            uint16_t dlen = 0;
-            CbtreeStatus st = bt_pager_read_overflow_page(ts->pager, cur, NULL, NULL, 0, &dlen, &next);
-            /* A FREE page in a chain we own (write_mu held) is corruption, not a reader retry. */
-            if (st == (CbtreeStatus)CBTREE_INTERNAL_RETRY) return CBTREE_ERR_CORRUPT_PAGE;
-            if (st != CBTREE_OK) return st;
-        }
-        CbtreeStatus st = bt_tx_state_free_page(ts, cur);
-        if (st != CBTREE_OK) return st;
-        cur = next;
-    }
-    return CBTREE_OK;
-}
 
 /* Reads a physically contiguous run of an overflow chain (page k+1 follows page k on disk, none of
  * them in the WAL) with ONE lock-free pread and one cache_mu round-trip, instead of one of each per
@@ -7148,6 +7126,64 @@ static size_t bt_pager_read_overflow_run(BtPager *p, CbtreePageID id, const BtNo
     *out_bytes = bytes;
     *out_next = next;
     return used;
+}
+
+/* Frees the overflow chain of value stub `stub`. The pages are freed last to first, so the free
+ * list hands them out first to last again: chains stay physically contiguous, and both reading
+ * a value and freeing it later take one pread per contiguous run (bt_pager_read_overflow_run)
+ * instead of a locked lookup, a pread and a CRC per page. */
+static CbtreeStatus free_overflow_chain(BtTxState *ts, const uint8_t *stub) {
+    BtPager *p = ts->pager;
+    uint32_t total_len = bt_get_u32(stub);
+    CbtreePageID cur = bt_get_u64(stub + 4);
+    size_t chunk = CBTREE_OVERFLOW_PAYLOAD(p);
+    size_t pages_left = ((size_t)total_len + chunk - 1) / chunk;
+    CbtreePageID inline_ids[16];
+    CbtreePageID *ids = inline_ids;
+    size_t n = 0, cap = 16;
+    CbtreeStatus st = CBTREE_OK;
+    while (cur != 0) {
+        CbtreePageID next = 0;
+        size_t got = 0;
+        BtTxSlot *staged = tx_slot_find(ts, cur);
+        if (staged && staged->node) {
+            if (staged->node->type != CBTREE_PAGE_OVERFLOW) {
+                st = CBTREE_ERR_CORRUPT_PAGE;
+                break;
+            }
+            next = staged->node->next_page;
+        } else {
+            size_t run_bytes = 0;
+            got = bt_pager_read_overflow_run(p, cur, NULL, pages_left, NULL, 0, &run_bytes, &next);
+            if (got == 0) {
+                /* Read next_page via stack buffer without polluting the hot index LRU cache! */
+                uint16_t dlen = 0;
+                st = bt_pager_read_overflow_page(p, cur, NULL, NULL, 0, &dlen, &next);
+                /* A FREE page in a chain we own (write_mu held) is corruption, not a reader retry. */
+                if (st == (CbtreeStatus)CBTREE_INTERNAL_RETRY) st = CBTREE_ERR_CORRUPT_PAGE;
+                if (st != CBTREE_OK) break;
+            }
+        }
+        size_t take = got > 0 ? got : 1;
+        if (n + take > cap) {
+            size_t ncap = cap * 2 > n + take ? cap * 2 : n + take;
+            CbtreePageID *ni = malloc(ncap * sizeof(CbtreePageID));
+            if (!ni) {
+                st = CBTREE_ERR_NOMEM;
+                break;
+            }
+            memcpy(ni, ids, n * sizeof(CbtreePageID));
+            if (ids != inline_ids) free(ids);
+            ids = ni;
+            cap = ncap;
+        }
+        for (size_t k = 0; k < take; k++) ids[n++] = cur + k;
+        pages_left = pages_left > take ? pages_left - take : 0;
+        cur = next;
+    }
+    while (st == CBTREE_OK && n > 0) st = bt_tx_state_free_page(ts, ids[--n]);
+    if (ids != inline_ids) free(ids);
+    return st;
 }
 
 /* `src` is the leaf holding `stub` (see node_ids_stale). */
@@ -8152,8 +8188,7 @@ static CbtreeStatus tree_put_ex(BtTxState *ts, const uint8_t *key, size_t key_le
     size_t idx = bt_node_find_leaf(leaf, key, key_len, kpfx, &found);
     if (found) {
         if (bt_val_is_overflow(leaf->val_lens[idx])) {
-            CbtreePageID old_ovf = bt_get_u64(leaf->vals[idx] + 4);
-            st = free_overflow_chain(ts, old_ovf);
+            st = free_overflow_chain(ts, leaf->vals[idx]);
             if (st != CBTREE_OK) return st;
         }
         bool oom = false;
@@ -8645,8 +8680,7 @@ static CbtreeStatus tree_delete(BtTxState *ts, const uint8_t *key, size_t key_le
     if (!found) return CBTREE_OK;
 
     if (bt_val_is_overflow(leaf->val_lens[idx])) {
-        CbtreePageID ovf_id = bt_get_u64(leaf->vals[idx] + 4);
-        st = free_overflow_chain(ts, ovf_id);
+        st = free_overflow_chain(ts, leaf->vals[idx]);
         if (st != CBTREE_OK) return st;
     }
 
