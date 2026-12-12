@@ -9932,7 +9932,68 @@ typedef struct {
     CbtreeStatus io_st;
     bool use_uring;
     int uring_res;
+    bool raw_ok;      /* the admission filter rejected the page: a leaf is searched, not cached */
+    bool raw_done;    /* its waiting keys were answered from `raw` */
+    uint64_t src0;    /* src_seq when the source was snapshotted (see point_raw_done) */
 } BtGetBatchMiss;
+
+/* Keys per get_batch_chunk(): every wave rescans all cursors of a chunk, and the chunk holds one
+ * EBR guard throughout, so large batches are split (a wave still issues up to 64 reads). */
+#define CBTREE_GET_BATCH_CHUNK 256
+
+/* Answers every key of the wave waiting on leaf image `m->raw` (a private copy, verified and
+ * validated) without decoding or caching it, like a point read-through. Results are staged and
+ * only published if every key resolves inline; otherwise the page takes the decode path. */
+static bool get_batch_raw_leaf(BtGetBatchMiss *m, uint32_t page_size, BtGetBatchCursor *cur,
+                               const void *const *keys, const size_t *key_lens, size_t count,
+                               uint8_t **out_vals, size_t *out_lens, CbtreeStatus *out_statuses,
+                               size_t *remaining) {
+    uint8_t *vals[CBTREE_GET_BATCH_CHUNK];
+    uint16_t lens[CBTREE_GET_BATCH_CHUNK];
+    int found[CBTREE_GET_BATCH_CHUNK];
+    bool ok = true;
+    for (size_t i = 0; i < count; i++) {
+        found[i] = -1;
+        vals[i] = NULL;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (cur[i].state != 1 || cur[i].wait_pid != m->pid) continue;
+        const uint8_t *vp = NULL;
+        uint16_t raw_vl = 0;
+        int r = raw_leaf_find(m->raw, page_size, (const uint8_t *)keys[i], key_lens[i], &vp, &raw_vl);
+        if (r == RAW_BAD || (r == RAW_FOUND && bt_val_is_overflow(raw_vl))) {
+            ok = false;
+            break;
+        }
+        found[i] = r;
+        lens[i] = raw_vl;
+        if (r == RAW_FOUND) {
+            vals[i] = malloc((size_t)raw_vl + 1);
+            if (!vals[i]) {
+                ok = false;
+                break;
+            }
+            if (raw_vl > 0) memcpy(vals[i], vp, raw_vl);
+            vals[i][raw_vl] = '\0';
+        }
+    }
+    if (!ok) {
+        for (size_t i = 0; i < count; i++) free(vals[i]);
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (found[i] < 0) continue;
+        if (found[i] == RAW_FOUND) {
+            out_vals[i] = vals[i];
+            if (out_lens) out_lens[i] = lens[i];
+        }
+        out_statuses[i] = found[i] == RAW_FOUND ? CBTREE_OK : CBTREE_ERR_NOT_FOUND;
+        cur[i].cur = NULL;
+        cur[i].state = 2;
+        (*remaining)--;
+    }
+    return true;
+}
 
 typedef struct {
 #if CBTREE_HAVE_LINUX_NVME
@@ -9983,9 +10044,6 @@ static BtGetBatchTls *gbatch_tls_get(void) {
     return t;
 }
 
-/* Keys per get_batch_chunk(): every wave rescans all cursors of a chunk, and the chunk holds one
- * EBR guard throughout, so large batches are split (a wave still issues up to 64 reads). */
-#define CBTREE_GET_BATCH_CHUNK 256
 
 static CbtreeStatus get_batch_chunk(CbtreeDB *db,
                                     const void *const *keys, const size_t *key_lens,
@@ -10265,6 +10323,8 @@ static CbtreeStatus get_batch_chunk(CbtreeDB *db,
                     .io_st = CBTREE_OK,
                     .use_uring = !in_mmap,
                     .uring_res = -1,
+                    .raw_ok = pid != CBTREE_META_PAGE_ID && !pager_admit_locked(p, pid, 0),
+                    .src0 = atomic_load_explicit(&p->src_seq, memory_order_relaxed),
                 };
                 if (!in_mmap) uring_cnt++;
                 miss_cnt++;
@@ -10394,6 +10454,20 @@ static CbtreeStatus get_batch_chunk(CbtreeDB *db,
                                                                   misses[m].wal_fd, misses[m].packed,
                                                                   misses[m].map, misses[m].raw);
                     }
+                    if (misses[m].io_st == CBTREE_OK && misses[m].raw_ok) {
+                        /* Read-through: a leaf the admission filter rejected is searched as is. The
+                         * copy was taken while the parents were current (phase B); it is used only
+                         * if no source was overwritten during the copy. */
+                        const uint8_t *rp = misses[m].raw;
+                        PointRaw pr = {.seq0 = misses[m].src0};
+                        if ((BtPageType)rp[0] == CBTREE_PAGE_LEAF &&
+                            bt_get_u32(rp + 4) == page_checksum(rp, page_size) && point_raw_done(p, &pr) &&
+                            get_batch_raw_leaf(&misses[m], page_size, cur, keys, key_lens, count, out_vals,
+                                               out_lens, out_statuses, &remaining)) {
+                            misses[m].raw_done = true;
+                            continue;
+                        }
+                    }
                     if (misses[m].io_st == CBTREE_OK) {
                         misses[m].io_st = bt_node_decode_ex(misses[m].pid, misses[m].raw, page_size,
                                                             p->opts.leaf_slot_headroom,
@@ -10421,6 +10495,7 @@ static CbtreeStatus get_batch_chunk(CbtreeDB *db,
                     }
                 } else {
                     for (size_t m = 0; m < miss_cnt; m++) {
+                        if (misses[m].raw_done) continue;
                         BtNode *cached = cache_pin(&p->cache, misses[m].pid);
                         if (cached) {
                             bt_node_free(misses[m].decoded);
