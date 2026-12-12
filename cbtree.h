@@ -238,7 +238,10 @@ void cbtree_wal_info_free(CbtreeWALInfo *info);
 CbtreeStatus cbtree_dump_tree(CbtreeDB *db, FILE *out);
 CbtreeStatus cbtree_verify(CbtreeDB *db, char *err_buf, size_t err_buf_len);
 
-/* Explicit atomic read-write transactions */
+/* Explicit atomic read-write transactions. If cbtree_tx_put/cbtree_tx_delete fail after their
+ * arguments were accepted (I/O error, out of memory, corrupt page), the transaction may be
+ * partly applied and is aborted: later calls return that error, and cbtree_tx_commit rolls it
+ * back and returns it. Argument errors (empty or oversized key/value) leave it usable. */
 CbtreeStatus cbtree_begin(CbtreeDB *db, CbtreeTx **out_tx);
 CbtreeStatus cbtree_try_begin(CbtreeDB *db, CbtreeTx **out_tx);
 CbtreeStatus cbtree_tx_put(CbtreeTx *tx, const void *key, size_t key_len,

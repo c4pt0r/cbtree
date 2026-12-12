@@ -6945,6 +6945,9 @@ struct CbtreeTx {
     CbtreeDB *db;
     BtTxState ts;
     bool finished;
+    /* First error of a put/delete that may have changed the tx's staged pages partway (e.g. an
+     * old overflow chain freed before an allocation failed): the tx can no longer commit. */
+    CbtreeStatus failed;
 };
 
 typedef struct {
@@ -11076,15 +11079,20 @@ CbtreeStatus cbtree_begin(CbtreeDB *db, CbtreeTx **out_tx) {
  * from evicting them); the guard is per call so an open transaction never stalls reclamation. */
 CbtreeStatus cbtree_tx_put(CbtreeTx *tx, const void *key, size_t key_len, const void *val, size_t val_len) {
     if (!tx || tx->finished) return CBTREE_ERR_TX_ACTIVE;
+    if (tx->failed != CBTREE_OK) return tx->failed;
+    CbtreeStatus st = validate_kv(tx->db->pager->page_size, key, key_len, val_len);
+    if (st != CBTREE_OK) return st; /* rejected before anything changed */
     BtEbr *ebr = &tx->db->pager->ebr;
     int slot = bt_ebr_enter(ebr);
-    CbtreeStatus st = tree_put(&tx->ts, (const uint8_t *)key, key_len, (const uint8_t *)val, val_len);
+    st = tree_put(&tx->ts, (const uint8_t *)key, key_len, (const uint8_t *)val, val_len);
     bt_ebr_exit(ebr, slot);
+    if (st != CBTREE_OK) tx->failed = st;
     return st;
 }
 
 CbtreeStatus cbtree_tx_get(CbtreeTx *tx, const void *key, size_t key_len, uint8_t **out_val, size_t *out_len) {
     if (!tx || tx->finished) return CBTREE_ERR_TX_ACTIVE;
+    if (tx->failed != CBTREE_OK) return tx->failed;
     if (!out_val) return CBTREE_ERR_INVALID_ARG;
     if (!key || key_len == 0) return CBTREE_ERR_KEY_EMPTY;
 
@@ -11096,12 +11104,16 @@ CbtreeStatus cbtree_tx_get(CbtreeTx *tx, const void *key, size_t key_len, uint8_
 }
 
 CbtreeStatus cbtree_tx_delete(CbtreeTx *tx, const void *key, size_t key_len, bool *out_deleted) {
+    if (out_deleted) *out_deleted = false;
     if (!tx || tx->finished) return CBTREE_ERR_TX_ACTIVE;
+    if (tx->failed != CBTREE_OK) return tx->failed;
+    if (!key || key_len == 0) return CBTREE_ERR_KEY_EMPTY; /* rejected before anything changed */
     bool deleted = false;
     BtEbr *ebr = &tx->db->pager->ebr;
     int slot = bt_ebr_enter(ebr);
     CbtreeStatus st = tree_delete(&tx->ts, (const uint8_t *)key, key_len, &deleted);
     bt_ebr_exit(ebr, slot);
+    if (st != CBTREE_OK) tx->failed = st;
     if (out_deleted) *out_deleted = deleted;
     return st;
 }
@@ -11138,6 +11150,11 @@ CbtreeStatus cbtree_tx_prefix_scan(CbtreeTx *tx, const void *prefix, size_t pref
 
 CbtreeStatus cbtree_tx_commit(CbtreeTx *tx) {
     if (!tx || tx->finished) return CBTREE_ERR_TX_ACTIVE;
+    if (tx->failed != CBTREE_OK) { /* staged pages may be half-changed: roll back instead */
+        CbtreeStatus fst = tx->failed;
+        cbtree_tx_rollback(tx);
+        return fst;
+    }
     CbtreeDB *db = tx->db;
     tx->finished = true;
     uint64_t sync_lsn = 0;
