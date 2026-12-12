@@ -4031,11 +4031,14 @@ static void *get_batch_reader_fn(void *arg) {
 
 /* A batch larger than one internal chunk (256 keys): every result must match cbtree_get(). */
 static void test_get_batch_spans_chunks(void) {
+    /* With the db mapping get_batch answers key by key; without it, in io_uring waves. */
+    for (int no_mmap = 0; no_mmap < 2; no_mmap++) {
     char path[256];
     make_temp_db_path(path, sizeof(path), "gbatch_chunks");
     CbtreeOptions opts = cbtree_options_default();
     opts.cache_size = 16;
     opts.disable_sync = true;
+    opts.disable_mmap = no_mmap;
     CbtreeDB *db = NULL;
     ASSERT_OK(cbtree_open(path, &opts, &db));
     for (int i = 0; i < 4000; i += 2) {
@@ -4078,6 +4081,7 @@ static void test_get_batch_spans_chunks(void) {
     }
     ASSERT_OK(cbtree_close(db));
     cleanup_db_files(path);
+    }
     tests_run++;
 }
 
