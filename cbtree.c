@@ -11621,6 +11621,7 @@ static CbtreeStatus iter_load_entry(CbtreeIter *it, const BtNode *leaf, size_t i
 static bool iter_take_raw(CbtreeIter *it, BtPager *p, PointRaw *pr) {
     size_t ps = p->page_size;
     CbtreePageID id = pr->id;
+    it->raw = false; /* rbuf is overwritten below: only a successful take makes it current again */
     if (!it->rbuf) it->rbuf = bt_alloc_aligned64(ps);
     if (!it->roffs) it->roffs = malloc((ps / 4) * sizeof(uint16_t));
     if (!it->rbuf || !it->roffs) {
@@ -11737,7 +11738,11 @@ static CbtreeStatus iter_forward_from(CbtreeIter *it, BtPager *p, const BtNode *
             it->raw = false;
             return st;
         }
-        if (nx->type != CBTREE_PAGE_LEAF) return CBTREE_ERR_CORRUPT_PAGE;
+        if (nx->type != CBTREE_PAGE_LEAF) {
+            it->valid = false;
+            it->raw = false;
+            return CBTREE_ERR_CORRUPT_PAGE;
+        }
         if (nx->count > 0) return iter_load_entry(it, nx, 0);
         leaf = nx;
     }
@@ -12145,7 +12150,9 @@ static CbtreeStatus iter_step_once(CbtreeIter *it, IterOp op, const void *key, s
 
 /* Runs one iterator step, repeating it while it hits a page freed by a concurrent commit or
  * renumbered by compaction (see read_attempt_should_retry). Until the step loads a new entry,
- * kbuf and leaf_id still describe the starting position, so the step itself is repeated. */
+ * kbuf still holds the starting key, so the step itself is repeated (leaf_id is only a hint: a
+ * read-through step may have moved it to an empty neighbour, and the cached path re-finds the
+ * position by key). */
 static CbtreeStatus iter_step(CbtreeIter *it, IterOp op, const void *key, size_t key_len) {
     if (!it) return CBTREE_ERR_INVALID_ARG;
     bool was_valid = it->valid;
