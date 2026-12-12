@@ -58,6 +58,15 @@ The 79 MB database is larger than the default cache (16,384 pages = 64 MiB), so 
 
 Cache misses read through without caching (admission filter, lock-free optimistic misses), so throughput keeps scaling with threads when the working set exceeds the cache: before read-through the same default-cache run reached `3.7M` GetInto ops/s at 16 threads and `3.2M` mixed reads.
 
+**Tuning `page_size`.** 4 KiB (the default) is the best all-round choice. Smaller pages make each cache miss verify and copy fewer bytes, so random point reads on data larger than the cache get faster, at the cost of scans, bulk loads and large values. Same benchmark, equal cache memory:
+
+| `page_size` | Point reads, 40% cached (1 / 16 threads) | Mixed reads, 40% cached | Fully cached: GetInto 16T / full scan / batch load / 4 KB-value get |
+|---|---:|---:|---:|
+| 4096 (default) | 1.99M / 14.3M | 13.0M | 57.6M / 81.5M keys/s / 1.58M / 972K |
+| 2048 | 2.43M / 16.8M | 15.6M | 51.6M / 49.0M keys/s / 1.18M / 809K |
+
+Size `cache_size` to hold at least the internal pages (about 1% of the database at 4 KiB pages): point reads also stay fast when internal pages do not fit (they are read through without caching), but each descent then reads them from the page cache.
+
 ### 3. Embedded Read Comparison vs [`bbtree-store`](https://github.com/XiangpengHao/bbtree) (1M Keys, 20B Key + 32B Value)
 
 Comparison against [`XiangpengHao/bbtree`](https://github.com/XiangpengHao/bbtree) (`bbtree-store`) on an identical 1M-entry hashed-key workload:
