@@ -954,6 +954,7 @@ static CbtreeStatus bt_wal_reset(BtWAL *w, uint32_t page_size, uint64_t new_salt
 static CbtreeStatus bt_wal_prepare_txn_bytes(BtWAL *w, size_t total_bytes, uint8_t **out_buf);
 static CbtreeStatus bt_wal_write_txn(BtWAL *w, uint64_t lsn, CbtreeOpType op,
                                      const CbtreePageID *page_ids, const uint32_t *payload_lens,
+                                     const uint64_t *payload_states,
                                      size_t frame_count, bool do_sync, pthread_mutex_t *index_mu, _Atomic uint64_t *index_seq,
                                      int64_t *out_start);
 static void bt_wal_index_txn(BtWAL *w, const CbtreePageID *page_ids, const uint32_t *payload_lens,
@@ -1739,8 +1740,28 @@ static CbtreeStatus wal_index_reserve(BtWAL *w, size_t extra, pthread_mutex_t *i
  * pwrite (RWF_DSYNC with `do_sync`). Readers keep resolving pages to the previous images until
  * bt_wal_index_txn() runs, so the syscall stays out of cache_mu. Everything that could fail is done
  * here, before or instead of the write: a frame on disk past an error could be replayed later. */
+static inline uint32_t crc32_append_zeros(uint32_t crc_state, uint32_t zero_len);
+
+/* wal_frame_checksum() of a page frame, derived from `page_state`: the raw CRC state of its
+ * payload with the page-checksum field (bytes 4..7) read as zeros, which encoding computed
+ * anyway (bt_node_encode_state). The CRC is affine in its input, so with A_n = appending n zero
+ * bytes and r_h the state after the 44-byte header:
+ *   state(hdr || payload) = A_plen(r_h ^ init) ^ page_state ^ A_(plen-8)(crc_0(0000 || cksum))
+ * which costs two zero extensions instead of hashing the payload a second time. */
+static uint32_t wal_frame_checksum_derived(const uint8_t *hdr, const uint8_t *payload, uint32_t plen,
+                                           uint32_t page_state) {
+    uint32_t rh = bt_crc32_update(bt_crc32_init(), hdr, 44);
+    uint32_t a = crc32_append_zeros(rh ^ 0xFFFFFFFFU, plen);
+    const uint8_t d[8] = {0, 0, 0, 0, payload[4], payload[5], payload[6], payload[7]};
+    uint32_t b = crc32_append_zeros(bt_crc32_update(0, d, 8), plen - 8);
+    return bt_crc32_final(a ^ page_state ^ b);
+}
+
+/* payload_states: NULL, or per frame (1 << 32 | state) for a page encoded by
+ * bt_node_encode_state (frames with 0 are hashed in full). */
 static CbtreeStatus bt_wal_write_txn(BtWAL *w, uint64_t lsn, CbtreeOpType op,
                                      const CbtreePageID *page_ids, const uint32_t *payload_lens,
+                                     const uint64_t *payload_states,
                                      size_t frame_count, bool do_sync, pthread_mutex_t *index_mu, _Atomic uint64_t *index_seq,
                                      int64_t *out_start) {
     if (wal_poisoned(w)) return CBTREE_ERR_IO;
@@ -1773,7 +1794,9 @@ static CbtreeStatus bt_wal_write_txn(BtWAL *w, uint64_t lsn, CbtreeOpType op,
         hdr[37] = flags;
         bt_put_u16(hdr + 38, enc_plen);
         bt_put_u32(hdr + 40, w->page_size);
-        uint32_t sum = wal_frame_checksum(hdr, payload, plen);
+        uint32_t sum = payload_states && (payload_states[i] >> 32) && plen >= CBTREE_PAGE_HEADER_SIZE
+                           ? wal_frame_checksum_derived(hdr, payload, plen, (uint32_t)payload_states[i])
+                           : wal_frame_checksum(hdr, payload, plen);
         bt_put_u32(hdr + 44, sum);
 
         pos += (size_t)CBTREE_WAL_FRAME_HEADER_SIZE + (size_t)plen;
@@ -2386,6 +2409,8 @@ static CbtreeStatus bt_leaf_ensure_cap(BtNode *leaf, size_t need);
 static CbtreeStatus bt_internal_ensure_cap(BtNode *internal, size_t need_keys);
 
 static CbtreeStatus bt_node_encode_ex(const BtNode *n, uint32_t page_size, uint8_t *out_buf, uint32_t *out_used_len);
+static CbtreeStatus bt_node_encode_state(const BtNode *n, uint32_t page_size, uint8_t *out_buf, uint32_t *out_used_len,
+                                         uint64_t *out_state);
 static void bt_meta_encode_compact(const BtMetaPage *m, uint8_t out_buf[CBTREE_META_ENCODED_SIZE]);
 static CbtreeStatus bt_node_decode_ex(CbtreePageID id, const uint8_t *buf, uint32_t page_size,
                            uint32_t slot_headroom, uint32_t arena_headroom, BtNode **out_node);
@@ -3715,6 +3740,13 @@ static bool page_verify(const uint8_t *buf, uint32_t page_size) {
 }
 
 static CbtreeStatus bt_node_encode_ex(const BtNode *n, uint32_t page_size, uint8_t *out_buf, uint32_t *out_used_len) {
+    return bt_node_encode_state(n, page_size, out_buf, out_used_len, NULL);
+}
+
+/* bt_node_encode_ex(), also returning (1 << 32 | raw CRC state of the used bytes with the
+ * checksum field read as zeros) for wal_frame_checksum_derived(). */
+static CbtreeStatus bt_node_encode_state(const BtNode *n, uint32_t page_size, uint8_t *out_buf, uint32_t *out_used_len,
+                                         uint64_t *out_state) {
     if (!bt_node_fits(n, page_size)) return CBTREE_ERR_CORRUPT_PAGE;
     memset(out_buf, 0, CBTREE_PAGE_HEADER_SIZE);
     out_buf[0] = n->type;
@@ -3795,7 +3827,10 @@ static CbtreeStatus bt_node_encode_ex(const BtNode *n, uint32_t page_size, uint8
     }
 
     uint32_t used = (uint32_t)off;
-    uint32_t sum = page_checksum_compact(out_buf, used, page_size);
+    /* page_checksum_compact(), keeping the payload state (bytes 4..7 are still zero here). */
+    uint32_t state = bt_crc32_update(bt_crc32_init(), out_buf, used);
+    uint32_t sum = bt_crc32_final(crc32_append_zeros(state, page_size - used));
+    if (out_state) *out_state = (1ULL << 32) | state;
     bt_put_u32(out_buf + 4, sum);
     if (out_used_len) {
         *out_used_len = used;
@@ -6771,11 +6806,14 @@ static CbtreeStatus bt_tx_state_commit(BtTxState *ts, CbtreeOpType op, uint64_t 
 
     CbtreePageID stack_pids[17];
     uint32_t stack_plens[17];
+    uint64_t stack_pstates[17];
     CbtreePageID *page_ids = total_frames <= 17 ? stack_pids : malloc(total_frames * sizeof(CbtreePageID));
     uint32_t *payload_lens = total_frames <= 17 ? stack_plens : malloc(total_frames * sizeof(uint32_t));
-    if (!page_ids || !payload_lens) {
+    uint64_t *payload_states = total_frames <= 17 ? stack_pstates : malloc(total_frames * sizeof(uint64_t));
+    if (!page_ids || !payload_lens || !payload_states) {
         if (page_ids && page_ids != stack_pids) free(page_ids);
         if (payload_lens && payload_lens != stack_plens) free(payload_lens);
+        if (payload_states && payload_states != stack_pstates) free(payload_states);
         if (dirty_slots && dirty_slots != stack_slots) free(dirty_slots);
         return CBTREE_ERR_NOMEM;
     }
@@ -6786,7 +6824,7 @@ static CbtreeStatus bt_tx_state_commit(BtTxState *ts, CbtreeOpType op, uint64_t 
         BtTxSlot *slot = dirty_slots[i];
         uint8_t *dest = wal_buf + wal_pos + CBTREE_WAL_FRAME_HEADER_SIZE;
         uint32_t used_len = 0;
-        st = bt_node_encode_ex(slot->node, p->page_size, dest, &used_len);
+        st = bt_node_encode_state(slot->node, p->page_size, dest, &used_len, &payload_states[i]);
         if (st != CBTREE_OK) break;
         page_ids[i] = slot->id;
         payload_lens[i] = used_len;
@@ -6799,6 +6837,7 @@ static CbtreeStatus bt_tx_state_commit(BtTxState *ts, CbtreeOpType op, uint64_t 
         bt_meta_encode_compact(&ts->meta, meta_dest);
         page_ids[dirty_count] = CBTREE_META_PAGE_ID;
         payload_lens[dirty_count] = CBTREE_META_ENCODED_SIZE;
+        payload_states[dirty_count] = 0;
 
         /* The frames are written without cache_mu; the WAL index update and the cache publish
          * share ONE cache_mu critical section: lock-free readers must never observe freed pages
@@ -6807,7 +6846,7 @@ static CbtreeStatus bt_tx_state_commit(BtTxState *ts, CbtreeOpType op, uint64_t 
         /* Defer fdatasync outside write_mu for group commit (unless out_sync_lsn is NULL). */
         bool sync_now = (!p->opts.disable_sync && out_sync_lsn == NULL);
         int64_t wal_start = 0;
-        st = bt_wal_write_txn(p->wal, ts->meta.last_lsn, op, page_ids, payload_lens, total_frames,
+        st = bt_wal_write_txn(p->wal, ts->meta.last_lsn, op, page_ids, payload_lens, payload_states, total_frames,
                               sync_now, &p->cache_mu, &p->cache_seq, &wal_start);
         if (st == CBTREE_OK) {
             cache_lock(p);
@@ -6817,6 +6856,7 @@ static CbtreeStatus bt_tx_state_commit(BtTxState *ts, CbtreeOpType op, uint64_t 
 
     if (page_ids != stack_pids) free(page_ids);
     if (payload_lens != stack_plens) free(payload_lens);
+    if (payload_states != stack_pstates) free(payload_states);
 
     if (st != CBTREE_OK) {
         if (dirty_slots && dirty_slots != stack_slots) free(dirty_slots);
@@ -9424,16 +9464,18 @@ static CbtreeStatus bt_put_fast(BtPager *p, const uint8_t *key, size_t key_len,
                        (size_t)CBTREE_WAL_FRAME_HEADER_SIZE + (size_t)CBTREE_META_ENCODED_SIZE;
     CbtreeStatus st = bt_wal_prepare_txn_bytes(p->wal, max_bytes, &wal_buf);
     uint32_t leaf_used = 0;
+    uint64_t leaf_state = 0;
     if (st == CBTREE_OK) {
-        st = bt_node_encode_ex(nleaf, page_size, wal_buf + CBTREE_WAL_FRAME_HEADER_SIZE, &leaf_used);
+        st = bt_node_encode_state(nleaf, page_size, wal_buf + CBTREE_WAL_FRAME_HEADER_SIZE, &leaf_used, &leaf_state);
     }
     if (st == CBTREE_OK) {
         size_t meta_off = (size_t)CBTREE_WAL_FRAME_HEADER_SIZE + (size_t)leaf_used + (size_t)CBTREE_WAL_FRAME_HEADER_SIZE;
         bt_meta_encode_compact(&new_meta, wal_buf + meta_off);
         CbtreePageID pids[2] = {nleaf->id, CBTREE_META_PAGE_ID};
         uint32_t plens[2] = {leaf_used, CBTREE_META_ENCODED_SIZE};
+        uint64_t pstates[2] = {leaf_state, 0};
         int64_t wal_start = 0;
-        st = bt_wal_write_txn(p->wal, new_meta.last_lsn, CBTREE_OP_PUT, pids, plens, 2, false,
+        st = bt_wal_write_txn(p->wal, new_meta.last_lsn, CBTREE_OP_PUT, pids, plens, pstates, 2, false,
                               &p->cache_mu, &p->cache_seq, &wal_start);
         if (st == CBTREE_OK) {
             cache_lock(p);
