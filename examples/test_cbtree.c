@@ -3529,6 +3529,117 @@ static void *rt_batch_reader(void *arg) {
     return NULL;
 }
 
+/* Iterators keep a private copy of a leaf the cache does not admit and re-validate it each step.
+ * Forward and backward, every stable key between two positions must be returned exactly once, in
+ * order, with its own value. */
+static void *rt_iterator(void *arg) {
+    RtArgs *a = (RtArgs *)arg;
+    unsigned s = a->seed;
+    CbtreeIter *it = cbtree_iter_new(a->db);
+    if (!it) {
+        atomic_store(a->bad, 1);
+        return NULL;
+    }
+    while (!atomic_load(a->stop)) {
+        s = s * 1103515245u + 12345u;
+        int id = (int)((s >> 8) % 3000);
+        bool fwd = (s >> 20) & 1;
+        char k[24];
+        snprintf(k, sizeof(k), "stable-%05d", id);
+        CbtreeStatus st = cbtree_iter_seek(it, k, strlen(k));
+        int expect = id;
+        for (int step = 0; step < 120 && st == CBTREE_OK && cbtree_iter_valid(it); step++) {
+            size_t kl = 0, vl = 0;
+            const uint8_t *kp = cbtree_iter_key(it, &kl);
+            const uint8_t *vp = cbtree_iter_val(it, &vl);
+            char key[32];
+            memcpy(key, kp, kl < 31 ? kl : 31);
+            key[kl < 31 ? kl : 31] = '\0';
+            int sid = -1, c = -1;
+            bool churn = sscanf(key, "stable-%05d-c%d", &sid, &c) == 2;
+            if (!churn) {
+                if (sscanf(key, "stable-%05d", &sid) != 1 || sid != expect || vl < kl || memcmp(vp, kp, kl) != 0) {
+                    fprintf(stderr, "read-through: iterator %s at %s, expected stable-%05d\n", fwd ? "next" : "prev",
+                            key, expect);
+                    atomic_store(a->bad, 1);
+                    break;
+                }
+                expect += fwd ? 1 : -1;
+            }
+            st = fwd ? cbtree_iter_next(it) : cbtree_iter_prev(it);
+        }
+        if (st != CBTREE_OK) {
+            fprintf(stderr, "read-through: iterator step -> %s\n", cbtree_status_str(st));
+            atomic_store(a->bad, 1);
+        }
+    }
+    cbtree_iter_free(it);
+    return NULL;
+}
+
+/* An iterator positioned in a leaf it read without caching must see writes committed before each
+ * step (here: its own), not its copy. */
+static void test_iterator_read_through_sees_writes(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "iterrt");
+    CbtreeOptions opts = {.page_size = 512, .cache_size = 8, .disable_sync = true};
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    char k[24];
+    for (int i = 0; i < 4000; i++) {
+        snprintf(k, sizeof(k), "it-%05d", i * 10);
+        ASSERT_OK(cbtree_put(db, k, strlen(k), "v", 1));
+    }
+    ASSERT_OK(cbtree_checkpoint(db));
+    CbtreeIter *it = cbtree_iter_new(db);
+    ASSERT_TRUE(it != NULL);
+    unsigned s = 5;
+    for (int round = 0; round < 400; round++) {
+        /* Touch unrelated keys so the target leaf is unlikely to be cached. */
+        for (int j = 0; j < 20; j++) {
+            s = s * 1103515245u + 12345u;
+            snprintf(k, sizeof(k), "it-%05d", (int)((s >> 8) % 4000) * 10);
+            bool ex = false;
+            ASSERT_OK(cbtree_exists(db, k, strlen(k), &ex));
+        }
+        s = s * 1103515245u + 12345u;
+        int base = (int)((s >> 8) % 3990) * 10;
+        snprintf(k, sizeof(k), "it-%05d", base);
+        ASSERT_OK(cbtree_iter_seek(it, k, strlen(k)));
+        ASSERT_TRUE(cbtree_iter_valid(it));
+        size_t kl = 0;
+        const uint8_t *kp = cbtree_iter_key(it, &kl);
+        char cur[24];
+        memcpy(cur, kp, kl);
+        cur[kl] = '\0';
+        int at = atoi(cur + 3);
+        /* Delete the next key and insert one before it; the next step must see both. */
+        char nk[24], ins[24];
+        snprintf(nk, sizeof(nk), "it-%05d", at + 10);
+        snprintf(ins, sizeof(ins), "it-%05d", at + 5);
+        bool del = false;
+        ASSERT_OK(cbtree_delete(db, nk, strlen(nk), &del));
+        ASSERT_OK(cbtree_put(db, ins, strlen(ins), "w", 1));
+        ASSERT_OK(cbtree_iter_next(it));
+        ASSERT_TRUE(cbtree_iter_valid(it));
+        kp = cbtree_iter_key(it, &kl);
+        ASSERT_TRUE(kl == strlen(ins) && memcmp(kp, ins, kl) == 0);
+        ASSERT_OK(cbtree_iter_next(it));
+        if (cbtree_iter_valid(it)) {
+            kp = cbtree_iter_key(it, &kl);
+            ASSERT_TRUE(!(kl == strlen(nk) && memcmp(kp, nk, kl) == 0));
+        }
+        /* Restore for later rounds. */
+        ASSERT_OK(cbtree_delete(db, ins, strlen(ins), &del));
+        ASSERT_OK(cbtree_put(db, nk, strlen(nk), "v", 1));
+    }
+    cbtree_iter_free(it);
+    verify_db(db, "iterator read-through");
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
 static void test_point_read_through_under_churn(void) {
     /* Both read paths: the db mapping, and pread on the db fd (which compaction swaps). */
     for (int no_mmap = 0; no_mmap < 2; no_mmap++) {
@@ -3547,11 +3658,11 @@ static void test_point_read_through_under_churn(void) {
     ASSERT_OK(cbtree_checkpoint(db));
 
     _Atomic int stop = 0, bad = 0;
-    pthread_t th[9];
-    RtArgs args[9];
-    for (int t = 0; t < 9; t++) {
+    pthread_t th[11];
+    RtArgs args[11];
+    for (int t = 0; t < 11; t++) {
         args[t] = (RtArgs){.db = db, .stop = &stop, .bad = &bad, .seed = 77u + (unsigned)t};
-        void *(*fn)(void *) = t < 4 ? rt_reader : t < 7 ? rt_scanner : rt_batch_reader;
+        void *(*fn)(void *) = t < 4 ? rt_reader : t < 7 ? rt_scanner : t < 9 ? rt_batch_reader : rt_iterator;
         ASSERT_TRUE(pthread_create(&th[t], NULL, fn, &args[t]) == 0);
     }
     unsigned s = 4242;
@@ -3583,7 +3694,7 @@ static void test_point_read_through_under_churn(void) {
         if (round % 3000 == 2900) ASSERT_OK(cbtree_compact(db));
     }
     atomic_store(&stop, 1);
-    for (int t = 0; t < 9; t++) pthread_join(th[t], NULL);
+    for (int t = 0; t < 11; t++) pthread_join(th[t], NULL);
     ASSERT_TRUE(!atomic_load(&bad));
     verify_db(db, "read-through churn");
     ASSERT_OK(cbtree_close(db));
@@ -4610,6 +4721,7 @@ int main(void) {
     test_issue16_read_only_stale_wal_and_dw();
     test_issue17_readers_vs_merges();
     test_point_read_through_under_churn();
+    test_iterator_read_through_sees_writes();
     test_issue19_logical_paths_auto_checkpoint();
     test_slot_only_flat_leaf_64k_and_updates();
     test_get_batch_cold_uring_and_overflow();
