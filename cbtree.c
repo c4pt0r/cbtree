@@ -3767,6 +3767,13 @@ static CbtreeStatus bt_node_encode_state(const BtNode *n, uint32_t page_size, ui
                 bt_put_u16(out_buf + off, kl);
                 bt_put_u16(out_buf + off + 2, sl.raw_vlen);
                 off += 4;
+                if (CBTREE_LIKELY((uint32_t)sl.v_off == (uint32_t)sl.k_off + kl)) {
+                    /* Decoded records and fast-path inserts keep the value right after its key
+                     * in the arena: one copy for both. */
+                    memcpy(out_buf + off, arena + sl.k_off, (size_t)kl + vl);
+                    off += (size_t)kl + vl;
+                    continue;
+                }
                 if (kl > 0) {
                     memcpy(out_buf + off, arena + sl.k_off, kl);
                     off += kl;
@@ -3909,17 +3916,11 @@ static CbtreeStatus bt_node_decode_impl(CbtreePageID id, const uint8_t *buf, uin
             uint16_t vl = bt_val_inline_len(raw_vl);
             off += 4;
             uint16_t k_off = (uint16_t)aoff;
-            if (kl > 0) {
-                memcpy(arena + aoff, buf + off, kl);
-                aoff += kl;
-            }
-            off += kl;
-            uint16_t v_off = (uint16_t)aoff;
-            if (vl > 0) {
-                memcpy(arena + aoff, buf + off, vl);
-                aoff += vl;
-            }
-            off += vl;
+            uint16_t v_off = (uint16_t)(aoff + kl);
+            /* Key and value are adjacent in the page and stay adjacent in the arena: one copy. */
+            memcpy(arena + aoff, buf + off, (size_t)kl + vl);
+            aoff += (size_t)kl + vl;
+            off += (size_t)kl + vl;
             n->slots[i] = (BtLeafSlot){
                 .k_off = k_off,
                 .k_len = kl,
