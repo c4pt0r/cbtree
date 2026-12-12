@@ -4111,6 +4111,71 @@ static void test_prealloc_wal_from_other_timeline(void) {
     tests_run++;
 }
 
+/* Durable puts from many threads are combined: whichever writer holds write_mu runs the queued
+ * puts. Interleaved logical batches (which route queued puts through cbtree_put_batch) and
+ * explicit transactions (which hold write_mu) must not lose or reorder any of them. */
+typedef struct {
+    CbtreeDB *db;
+    int tid;
+} CombArgs;
+
+static void *comb_writer(void *arg) {
+    CombArgs *a = (CombArgs *)arg;
+    for (int i = 0; i < 150; i++) {
+        char k[32], v[32];
+        snprintf(k, sizeof(k), "c%02d-%04d", a->tid, i % 50); /* rewrites: last value must win */
+        snprintf(v, sizeof(v), "v%02d-%04d", a->tid, i);
+        if (a->tid == 0 && i % 10 == 0) {
+            const void *kp[1] = {k}, *vp[1] = {v};
+            size_t kl[1] = {strlen(k)}, vl[1] = {strlen(v)};
+            ASSERT_OK(cbtree_put_batch(a->db, kp, kl, vp, vl, 1));
+        } else if (a->tid == 1 && i % 25 == 0) {
+            CbtreeTx *tx = NULL;
+            ASSERT_OK(cbtree_begin(a->db, &tx));
+            ASSERT_OK(cbtree_tx_put(tx, k, strlen(k), v, strlen(v)));
+            ASSERT_OK(cbtree_tx_commit(tx));
+        } else {
+            ASSERT_OK(cbtree_put(a->db, k, strlen(k), v, strlen(v)));
+        }
+    }
+    return NULL;
+}
+
+static void test_combined_durable_puts(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "combine");
+    CbtreeOptions opts = cbtree_options_default(); /* durable: puts are combined */
+    opts.auto_checkpoint_frames = 200;
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    enum { T = 8 };
+    pthread_t th[T];
+    CombArgs args[T];
+    for (int t = 0; t < T; t++) {
+        args[t] = (CombArgs){.db = db, .tid = t};
+        ASSERT_TRUE(pthread_create(&th[t], NULL, comb_writer, &args[t]) == 0);
+    }
+    for (int t = 0; t < T; t++) pthread_join(th[t], NULL);
+    for (int pass = 0; pass < 2; pass++) {
+        for (int t = 0; t < T; t++) {
+            for (int j = 0; j < 50; j++) {
+                char k[32], want[32], got[32];
+                snprintf(k, sizeof(k), "c%02d-%04d", t, j);
+                snprintf(want, sizeof(want), "v%02d-%04d", t, 100 + j);
+                size_t gl = 0;
+                ASSERT_OK(cbtree_get_into(db, k, strlen(k), got, sizeof(got), &gl));
+                ASSERT_TRUE(gl == strlen(want) && memcmp(got, want, gl) == 0);
+            }
+        }
+        verify_db(db, "combined durable puts");
+        ASSERT_OK(cbtree_close(db));
+        ASSERT_OK(cbtree_open(path, &opts, &db)); /* and again after recovery */
+    }
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
 int main(void) {
     test_crc32_pclmul_matches_reference();
     test_basic_crud_and_validation();
@@ -4170,6 +4235,7 @@ int main(void) {
     test_large_batch_stays_on_logical_wal();
     test_issue24_background_checkpoint_crash_points();
     test_prealloc_wal_from_other_timeline();
+    test_combined_durable_puts();
 
     printf("ALL %d CBTREE LIBRARY TESTS PASSED!\n", tests_run);
     return 0;
