@@ -5056,24 +5056,26 @@ static CbtreeStatus bt_pager_pin_root(BtPager *p, BtNode **out_root) {
 /* The cached node of page `id` without cache_mu, or NULL (not cached, or the lookup raced with a
  * cache_mu holder: the caller then takes the lock). Validated by cache_seq like the optimistic
  * misses; the caller's EBR guard keeps the node alive after it leaves the cache. */
+/* The hash walk of pager_cached_node_racy(); the result means nothing until the caller validated
+ * cache_seq (and must not be dereferenced before). */
+static inline BtNode *cache_node_walk_racy(const BtPageCache *c, CbtreePageID id) {
+    size_t b = hash_u64(id) & (c->num_buckets - 1);
+    BtCacheNode *cn = __atomic_load_n(&c->buckets[b], __ATOMIC_ACQUIRE);
+    for (int steps = 0; cn && steps < 64; steps++) {
+        if (__atomic_load_n(&cn->id, __ATOMIC_ACQUIRE) == id) return __atomic_load_n(&cn->node, __ATOMIC_ACQUIRE);
+        cn = __atomic_load_n(&cn->hash_next, __ATOMIC_ACQUIRE);
+    }
+    return NULL;
+}
+
 static BtNode *pager_cached_node_racy(BtPager *p, CbtreePageID id) {
-    const BtPageCache *c = &p->cache;
     for (int attempt = 0; attempt < 4; attempt++) {
         uint64_t s1 = atomic_load_explicit(&p->cache_seq, memory_order_acquire);
         if (s1 & 1) {
             CBTREE_CPU_RELAX();
             continue;
         }
-        BtNode *n = NULL;
-        size_t b = hash_u64(id) & (c->num_buckets - 1);
-        BtCacheNode *cn = __atomic_load_n(&c->buckets[b], __ATOMIC_ACQUIRE);
-        for (int steps = 0; cn && steps < 64; steps++) {
-            if (__atomic_load_n(&cn->id, __ATOMIC_ACQUIRE) == id) {
-                n = __atomic_load_n(&cn->node, __ATOMIC_ACQUIRE);
-                break;
-            }
-            cn = __atomic_load_n(&cn->hash_next, __ATOMIC_ACQUIRE);
-        }
+        BtNode *n = cache_node_walk_racy(&p->cache, id);
         if (atomic_load_explicit(&p->cache_seq, memory_order_relaxed) == s1) return n;
     }
     return NULL;
@@ -5449,6 +5451,25 @@ static CbtreeStatus bt_pager_peek_next(BtPager *p, const BtNode *leaf, CbtreePag
             node_touch(sw);
             *out_next = sw;
             return CBTREE_OK;
+        }
+    }
+    if (!leaf && next_id != CBTREE_META_PAGE_ID) {
+        /* From a raw copy to a cached neighbour: no lock if publish_seq still validates the link. */
+        for (int attempt = 0; attempt < 4; attempt++) {
+            uint64_t s1 = atomic_load_explicit(&p->cache_seq, memory_order_acquire);
+            if (s1 & 1) {
+                CBTREE_CPU_RELAX();
+                continue;
+            }
+            if (atomic_load_explicit(&p->publish_seq, memory_order_acquire) != src_pub) break;
+            BtNode *cn = cache_node_walk_racy(&p->cache, next_id);
+            if (atomic_load_explicit(&p->cache_seq, memory_order_relaxed) != s1) continue;
+            if (cn && cn->type != CBTREE_PAGE_FREE) {
+                node_touch(cn);
+                *out_next = cn;
+                return CBTREE_OK;
+            }
+            break;
         }
     }
     int64_t packed = 0;
@@ -11813,6 +11834,69 @@ static CbtreeStatus iter_forward_from(CbtreeIter *it, BtPager *p, const BtNode *
     }
 }
 
+/* For following a link of cached node `n` with bt_pager_peek_next(NULL, ...): the publish_seq
+ * read in one cache_seq window in which `n` was not stale. False: `n` is stale (a publish
+ * happened since it was read; the caller retries). */
+static bool node_link_pub(BtPager *p, const BtNode *n, uint64_t *pub) {
+    for (int attempt = 0; attempt < 64; attempt++) {
+        uint64_t s1 = atomic_load_explicit(&p->cache_seq, memory_order_acquire);
+        if (s1 & 1) {
+            CBTREE_CPU_RELAX();
+            continue;
+        }
+        bool stale = node_ids_stale(p, n);
+        *pub = atomic_load_explicit(&p->publish_seq, memory_order_acquire);
+        if (atomic_load_explicit(&p->cache_seq, memory_order_relaxed) == s1) return !stale;
+    }
+    pager_lock_cache(p);
+    bool stale = node_ids_stale(p, n);
+    *pub = atomic_load_explicit(&p->publish_seq, memory_order_relaxed);
+    cache_unlock(p);
+    return !stale;
+}
+
+/* Moves to the last entry of the first non-empty leaf before the raw leaf, whose prev link is
+ * `prev_id`, valid while publish_seq is `pub` (bt_pager_peek_next works for either link of a raw
+ * copy). Cached predecessors continue on the cached path (bt_pager_pin_node_from). */
+static CbtreeStatus iter_backward_from(CbtreeIter *it, BtPager *p, CbtreePageID prev_id, uint64_t pub) {
+    for (;;) {
+        if (prev_id == 0) {
+            it->valid = false;
+            it->raw = false;
+            return CBTREE_OK;
+        }
+        PointRaw pr;
+        const BtNode *nx = NULL;
+        CbtreeStatus st = bt_pager_peek_next(p, NULL, prev_id, pub, false, &nx, &pr);
+        if (st == CBTREE_OK && !nx) {
+            uint64_t npub = pr.pub0;
+            if (iter_take_raw(it, p, &pr)) {
+                if (it->rcount > 0) return iter_raw_load(it, it->rcount - 1, false);
+                prev_id = bt_get_u64(it->rbuf + 8);
+                pub = npub;
+                continue;
+            }
+            st = bt_pager_peek_next(p, NULL, prev_id, pub, true, &nx, &pr); /* through the cache */
+        }
+        while (st == CBTREE_OK) {
+            if (nx->type != CBTREE_PAGE_LEAF) {
+                st = CBTREE_ERR_CORRUPT_PAGE;
+                break;
+            }
+            if (nx->count > 0) return iter_load_entry(it, nx, nx->count - 1);
+            if (nx->prev_page == 0) {
+                it->valid = false;
+                it->raw = false;
+                return CBTREE_OK;
+            }
+            st = bt_pager_pin_node_from(p, nx->prev_page, nx, &nx);
+        }
+        it->valid = false;
+        it->raw = false;
+        return st;
+    }
+}
+
 static const uint8_t *iter_leaf_key(const BtNode *leaf, size_t idx, size_t *out_len) {
     if (leaf->slots && leaf->arena_cap <= 65535U) {
         BtLeafSlot sl = leaf->slots[idx];
@@ -12075,12 +12159,13 @@ static CbtreeStatus iter_prev_once(CbtreeIter *it) {
 
     if (it->raw) {
         uint64_t pub = 0;
-        if (it->leaf_idx > 0 && iter_raw_current(p, it, &pub)) {
-            CbtreeStatus rst = iter_raw_load(it, (uint32_t)it->leaf_idx - 1, false);
+        if (iter_raw_current(p, it, &pub)) {
+            CbtreeStatus rst = it->leaf_idx > 0 ? iter_raw_load(it, (uint32_t)it->leaf_idx - 1, false)
+                                                : iter_backward_from(it, p, bt_get_u64(it->rbuf + 8), pub);
             bt_ebr_exit(&p->ebr, slot);
             return rst;
         }
-        it->raw = false; /* previous leaf (or changed): the cached path */
+        it->raw = false; /* changed, or cached now: the cached path re-finds the position */
     }
 
     const BtNode *leaf = NULL;
@@ -12090,27 +12175,15 @@ static CbtreeStatus iter_prev_once(CbtreeIter *it) {
     if (st == CBTREE_OK && iter_leaf_matches_cur(it, leaf)) {
         if (it->leaf_idx > 0) {
             st = iter_load_entry(it, leaf, it->leaf_idx - 1);
-            bt_ebr_exit(&p->ebr, slot);
-            return st;
+        } else {
+            /* Leaves have no swizzled prev pointer: follow the link like from a raw copy, with the
+             * publish_seq that validates it (read while `leaf` was not stale). */
+            uint64_t pub = 0;
+            st = node_link_pub(p, leaf, &pub) ? iter_backward_from(it, p, leaf->prev_page, pub)
+                                              : (CbtreeStatus)CBTREE_INTERNAL_RETRY;
         }
-        while (leaf->prev_page != 0) {
-            const BtNode *prv = NULL;
-            st = bt_pager_pin_node_from(p, leaf->prev_page, leaf, &prv);
-            if (st != CBTREE_OK) {
-                it->valid = false;
-                bt_ebr_exit(&p->ebr, slot);
-                return st;
-            }
-            leaf = prv;
-            if (leaf->count > 0) {
-                st = iter_load_entry(it, leaf, leaf->count - 1);
-                bt_ebr_exit(&p->ebr, slot);
-                return st;
-            }
-        }
-        it->valid = false;
         bt_ebr_exit(&p->ebr, slot);
-        return CBTREE_OK;
+        return st;
     }
 
     /* Fallback if concurrent writes modified/split the leaf: descend to cur key and step back 1. */
