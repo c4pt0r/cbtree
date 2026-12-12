@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -4111,6 +4112,161 @@ static void test_prealloc_wal_from_other_timeline(void) {
     tests_run++;
 }
 
+/* Durable puts from many threads are combined: whichever writer holds write_mu runs the queued
+ * puts. Interleaved logical batches (which route queued puts through cbtree_put_batch) and
+ * explicit transactions (which hold write_mu) must not lose or reorder any of them. */
+typedef struct {
+    CbtreeDB *db;
+    int tid;
+} CombArgs;
+
+static void *comb_writer(void *arg) {
+    CombArgs *a = (CombArgs *)arg;
+    for (int i = 0; i < 150; i++) {
+        char k[32], v[32];
+        snprintf(k, sizeof(k), "c%02d-%04d", a->tid, i % 50); /* rewrites: last value must win */
+        snprintf(v, sizeof(v), "v%02d-%04d", a->tid, i);
+        if (a->tid == 0 && i % 10 == 0) {
+            const void *kp[1] = {k}, *vp[1] = {v};
+            size_t kl[1] = {strlen(k)}, vl[1] = {strlen(v)};
+            ASSERT_OK(cbtree_put_batch(a->db, kp, kl, vp, vl, 1));
+        } else if (a->tid == 1 && i % 25 == 0) {
+            CbtreeTx *tx = NULL;
+            ASSERT_OK(cbtree_begin(a->db, &tx));
+            ASSERT_OK(cbtree_tx_put(tx, k, strlen(k), v, strlen(v)));
+            ASSERT_OK(cbtree_tx_commit(tx));
+        } else {
+            ASSERT_OK(cbtree_put(a->db, k, strlen(k), v, strlen(v)));
+        }
+    }
+    return NULL;
+}
+
+static void test_combined_durable_puts(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "combine");
+    CbtreeOptions opts = cbtree_options_default(); /* durable: puts are combined */
+    opts.auto_checkpoint_frames = 200;
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    enum { T = 8 };
+    pthread_t th[T];
+    CombArgs args[T];
+    for (int t = 0; t < T; t++) {
+        args[t] = (CombArgs){.db = db, .tid = t};
+        ASSERT_TRUE(pthread_create(&th[t], NULL, comb_writer, &args[t]) == 0);
+    }
+    for (int t = 0; t < T; t++) pthread_join(th[t], NULL);
+    for (int pass = 0; pass < 2; pass++) {
+        for (int t = 0; t < T; t++) {
+            for (int j = 0; j < 50; j++) {
+                char k[32], want[32], got[32];
+                snprintf(k, sizeof(k), "c%02d-%04d", t, j);
+                snprintf(want, sizeof(want), "v%02d-%04d", t, 100 + j);
+                size_t gl = 0;
+                ASSERT_OK(cbtree_get_into(db, k, strlen(k), got, sizeof(got), &gl));
+                ASSERT_TRUE(gl == strlen(want) && memcmp(got, want, gl) == 0);
+            }
+        }
+        verify_db(db, "combined durable puts");
+        ASSERT_OK(cbtree_close(db));
+        ASSERT_OK(cbtree_open(path, &opts, &db)); /* and again after recovery */
+    }
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
+/* A combined put that is done (committed, visible) must return even while another thread holds
+ * write_mu: e.g. a thread that saw the value and began a transaction that waits for the putter. */
+typedef struct {
+    CbtreeDB *db;
+    _Atomic int *stop;
+} HostageBg;
+
+static void *hostage_bg(void *arg) {
+    HostageBg *a = (HostageBg *)arg;
+    unsigned s = (unsigned)(uintptr_t)a ^ 99u;
+    while (!atomic_load(a->stop)) {
+        s = s * 1103515245u + 12345u;
+        char k[24];
+        snprintf(k, sizeof(k), "bg-%06u", (s >> 8) % 5000);
+        ASSERT_OK(cbtree_put(a->db, k, strlen(k), "x", 1));
+    }
+    return NULL;
+}
+
+typedef struct {
+    CbtreeDB *db;
+    _Atomic int round;    /* probe round the prober is on */
+    _Atomic int returned; /* last round whose put returned */
+} HostageProbe;
+
+static void *hostage_prober(void *arg) {
+    HostageProbe *h = (HostageProbe *)arg;
+    for (int r = 1; r <= 40; r++) {
+        atomic_store(&h->round, r);
+        char v[16];
+        snprintf(v, sizeof(v), "%d", r);
+        ASSERT_OK(cbtree_put(h->db, "probe", 5, v, strlen(v)));
+        atomic_store(&h->returned, r);
+        while (atomic_load(&h->round) == r) sched_yield(); /* the checker advances it */
+    }
+    return NULL;
+}
+
+static void test_combined_put_returns_while_write_mu_held(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "hostage");
+    CbtreeOptions opts = cbtree_options_default(); /* durable: puts are combined */
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    _Atomic int stop = 0;
+    HostageBg bg[6];
+    pthread_t bgt[6];
+    for (int i = 0; i < 6; i++) {
+        bg[i] = (HostageBg){.db = db, .stop = &stop};
+        ASSERT_TRUE(pthread_create(&bgt[i], NULL, hostage_bg, &bg[i]) == 0);
+    }
+    HostageProbe h = {.db = db};
+    atomic_init(&h.round, 0);
+    atomic_init(&h.returned, 0);
+    pthread_t pt;
+    ASSERT_TRUE(pthread_create(&pt, NULL, hostage_prober, &h) == 0);
+    int stuck = 0;
+    for (int r = 1; r <= 40; r++) {
+        char want[16];
+        snprintf(want, sizeof(want), "%d", r);
+        for (;;) { /* wait until round r's value is visible */
+            char got[16];
+            size_t gl = 0;
+            if (cbtree_get_into(db, "probe", 5, got, sizeof(got), &gl) == CBTREE_OK && gl == strlen(want) &&
+                memcmp(got, want, gl) == 0) {
+                break;
+            }
+            sched_yield();
+        }
+        CbtreeTx *tx = NULL;
+        ASSERT_OK(cbtree_begin(db, &tx)); /* holds write_mu until commit */
+        int waited_ms = 0;
+        while (atomic_load(&h.returned) < r && waited_ms < 2000) {
+            nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+            waited_ms++;
+        }
+        if (atomic_load(&h.returned) < r) stuck++;
+        ASSERT_OK(cbtree_tx_commit(tx));
+        while (atomic_load(&h.returned) < r) sched_yield();
+        atomic_store(&h.round, r + 1);
+    }
+    pthread_join(pt, NULL);
+    atomic_store(&stop, 1);
+    for (int i = 0; i < 6; i++) pthread_join(bgt[i], NULL);
+    ASSERT_TRUE(stuck == 0);
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
 int main(void) {
     test_crc32_pclmul_matches_reference();
     test_basic_crud_and_validation();
@@ -4170,6 +4326,8 @@ int main(void) {
     test_large_batch_stays_on_logical_wal();
     test_issue24_background_checkpoint_crash_points();
     test_prealloc_wal_from_other_timeline();
+    test_combined_durable_puts();
+    test_combined_put_returns_while_write_mu_held();
 
     printf("ALL %d CBTREE LIBRARY TESTS PASSED!\n", tests_run);
     return 0;

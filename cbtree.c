@@ -6745,10 +6745,27 @@ static CbtreeStatus bt_tx_state_publish_logical(BtTxState *ts, uint64_t lsn) {
 
 
 
+/* A cbtree_put waiting to be run by whichever writer holds write_mu (see cbtree_put). Lives on
+ * the caller's stack until `done` is set. */
+typedef struct PutReq {
+    const void *key;
+    size_t key_len;
+    const void *val;
+    size_t val_len;
+    CbtreeStatus st;
+    uint64_t sync_lsn;
+    bool route_batch;
+    _Atomic int done;
+    struct PutReq *next;
+} PutReq;
+
 struct CbtreeDB {
     BtPager *pager;
     pthread_mutex_t write_mu;
     bool tx_active;
+    _Atomic(PutReq *) put_q; /* durable puts queued for combining (LIFO stack) */
+    pthread_mutex_t put_mu;  /* parks waiters of queued puts (never held with write_mu waits) */
+    pthread_cond_t put_cv;   /* broadcast after each combining round and unlock */
 };
 
 /* Takes write_mu for an API call, first deferring to a background checkpointer that is waiting for
@@ -8805,6 +8822,8 @@ CbtreeStatus cbtree_open(const char *db_path, const CbtreeOptions *opts, CbtreeD
     }
     db->pager = pager;
     pthread_mutex_init(&db->write_mu, NULL);
+    pthread_mutex_init(&db->put_mu, NULL);
+    pthread_cond_init(&db->put_cv, NULL);
     if (!pager->opts.read_only && !pager->opts.disable_background_checkpoint && pager->wal_alt &&
         pager->wal_alt->fd >= 0) {
         pager->write_mu = &db->write_mu;
@@ -8836,6 +8855,8 @@ CbtreeStatus cbtree_close(CbtreeDB *db) {
     pthread_mutex_unlock(&db->write_mu);
     db_stop_checkpointer(db);
     pthread_mutex_destroy(&db->write_mu);
+    pthread_cond_destroy(&db->put_cv);
+    pthread_mutex_destroy(&db->put_mu);
     bt_pager_close(db->pager);
     free(db);
     return CBTREE_OK;
@@ -9003,39 +9024,22 @@ static CbtreeStatus bt_put_fast(BtPager *p, const uint8_t *key, size_t key_len,
     return st;
 }
 
-CbtreeStatus cbtree_put(CbtreeDB *db, const void *key, size_t key_len, const void *val, size_t val_len) {
-    if (!db) return CBTREE_ERR_INVALID_ARG;
-    CbtreeStatus wck = db_check_writable(db);
-    if (wck != CBTREE_OK) return wck;
-
-    CbtreeStatus vst = validate_kv(db->pager->page_size, key, key_len, val_len);
-    if (vst != CBTREE_OK) return vst;
-
-    uint64_t sync_lsn = 0;
-    db_write_lock(db);
-    if (db->tx_active) {
-        pthread_mutex_unlock(&db->write_mu);
-        return CBTREE_ERR_TX_ACTIVE;
-    }
+/* One put (caller holds write_mu). *route_batch: logical pages are dirty, so the caller must
+ * retry through cbtree_put_batch() (physical frames must not follow logical ones in an epoch). */
+static CbtreeStatus put_locked(CbtreeDB *db, const void *key, size_t key_len, const void *val, size_t val_len,
+                               uint64_t *sync_lsn, bool *route_batch) {
+    *sync_lsn = 0;
+    *route_batch = false;
+    if (db->tx_active) return CBTREE_ERR_TX_ACTIVE;
     if (CBTREE_UNLIKELY(db->pager->logical_dirty_count > 0)) {
-        /* Physical (WALF) frames must not follow logical (WALL) ones within an epoch, so instead
-         * of checkpointing, route this put through the logical batch path (which itself falls
-         * back to a checkpoint + transaction only for overflow values). */
-        pthread_mutex_unlock(&db->write_mu);
-        return cbtree_put_batch(db, &key, &key_len, &val, &val_len, 1);
+        *route_batch = true;
+        return CBTREE_OK;
     }
-
     if (!db->pager->opts.disable_fast_put) {
         bool handled = false;
         CbtreeStatus st = bt_put_fast(db->pager, (const uint8_t *)key, key_len,
-                                      (const uint8_t *)val, val_len, &handled, &sync_lsn);
-        if (st != CBTREE_OK || handled) {
-            pthread_mutex_unlock(&db->write_mu);
-            if (st == CBTREE_OK && sync_lsn > 0) {
-                st = bt_wal_wait_durable(db->pager->wal, sync_lsn);
-            }
-            return st;
-        }
+                                      (const uint8_t *)val, val_len, &handled, sync_lsn);
+        if (st != CBTREE_OK || handled) return st;
     }
 
     BtTxState ts;
@@ -9047,14 +9051,111 @@ CbtreeStatus cbtree_put(CbtreeDB *db, const void *key, size_t key_len, const voi
         st = tree_put(&ts, (const uint8_t *)key, key_len, (const uint8_t *)val, val_len);
         bt_ebr_exit(&db->pager->ebr, ebr_slot); /* the commit publishes tx-owned nodes only */
         if (st == CBTREE_OK) {
-            st = bt_tx_state_commit(&ts, CBTREE_OP_PUT, &sync_lsn);
+            st = bt_tx_state_commit(&ts, CBTREE_OP_PUT, sync_lsn);
         }
         bt_tx_state_destroy(&ts);
     }
-    pthread_mutex_unlock(&db->write_mu);
-    if (st == CBTREE_OK && sync_lsn > 0) {
-        st = bt_wal_wait_durable(db->pager->wal, sync_lsn);
+    return st;
+}
+
+/* Wakes every parked put waiter (some are done, the others may take write_mu now). */
+static void put_wake_waiters(CbtreeDB *db) {
+    pthread_mutex_lock(&db->put_mu);
+    pthread_cond_broadcast(&db->put_cv);
+    pthread_mutex_unlock(&db->put_mu);
+}
+
+/* Caller holds write_mu: runs the queued puts, oldest first (a few rounds of arrivals, so one
+ * holder cannot keep write_mu indefinitely; none once the checkpointer is waiting for it). */
+static void put_combine_locked(CbtreeDB *db) {
+    for (int round = 0; round < 4; round++) {
+        if (round > 0 && atomic_load_explicit(&db->pager->ckpt_lock_wait, memory_order_relaxed)) return;
+        PutReq *list = atomic_exchange_explicit(&db->put_q, NULL, memory_order_acquire);
+        if (!list) return;
+        PutReq *fifo = NULL;
+        while (list) {
+            PutReq *nx = list->next;
+            list->next = fifo;
+            fifo = list;
+            list = nx;
+        }
+        while (fifo) {
+            PutReq *nx = fifo->next; /* read before `done`: its owner may return right after */
+            fifo->st = put_locked(db, fifo->key, fifo->key_len, fifo->val, fifo->val_len,
+                                  &fifo->sync_lsn, &fifo->route_batch);
+            atomic_store_explicit(&fifo->done, 1, memory_order_release);
+            fifo = nx;
+        }
+        put_wake_waiters(db); /* completed puts return without waiting for write_mu */
     }
+}
+
+/* Durable puts from many threads are combined: each queues itself, and whichever writer gets
+ * write_mu runs every queued put back to back. Waiters spin briefly, then block on write_mu
+ * (and run the queue themselves if they get it first). Each put still commits on its own and
+ * its caller waits for its own LSN afterwards (group commit), so semantics are unchanged; the
+ * gain is that writers stop sleeping on write_mu between their durability wait and their next
+ * commit, so more commits share each fdatasync. Without durability there is no such wait and
+ * the queue only adds overhead, so those puts lock write_mu directly. */
+CbtreeStatus cbtree_put(CbtreeDB *db, const void *key, size_t key_len, const void *val, size_t val_len) {
+    if (!db) return CBTREE_ERR_INVALID_ARG;
+    CbtreeStatus wck = db_check_writable(db);
+    if (wck != CBTREE_OK) return wck;
+
+    CbtreeStatus vst = validate_kv(db->pager->page_size, key, key_len, val_len);
+    if (vst != CBTREE_OK) return vst;
+
+    uint64_t sync_lsn = 0;
+    bool route_batch = false;
+    CbtreeStatus st;
+    if (db->pager->opts.disable_sync) {
+        db_write_lock(db);
+        st = put_locked(db, key, key_len, val, val_len, &sync_lsn, &route_batch);
+        pthread_mutex_unlock(&db->write_mu);
+    } else {
+        PutReq r = {.key = key, .key_len = key_len, .val = val, .val_len = val_len};
+        atomic_init(&r.done, 0);
+        PutReq *head = atomic_load_explicit(&db->put_q, memory_order_relaxed);
+        do {
+            r.next = head;
+        } while (!atomic_compare_exchange_weak_explicit(&db->put_q, &head, &r, memory_order_release,
+                                                        memory_order_relaxed));
+        /* A waiter never sleeps on write_mu: its put may complete (and become visible) while a
+         * later holder keeps write_mu, and the call must then return at once. It parks on put_cv
+         * instead, which combiners broadcast; the timed wait covers write_mu being released by
+         * holders that do not combine (transactions, checkpoints). */
+        long park_ns = 50000;
+        for (int spin = 0; !atomic_load_explicit(&r.done, memory_order_acquire); spin++) {
+            if (!atomic_load_explicit(&db->pager->ckpt_lock_wait, memory_order_relaxed) &&
+                pthread_mutex_trylock(&db->write_mu) == 0) {
+                put_combine_locked(db);
+                pthread_mutex_unlock(&db->write_mu);
+                put_wake_waiters(db);
+                park_ns = 50000;
+            } else if (spin < 256) {
+                CBTREE_CPU_RELAX();
+            } else {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += park_ns;
+                if (ts.tv_nsec >= 1000000000L) {
+                    ts.tv_sec++;
+                    ts.tv_nsec -= 1000000000L;
+                }
+                pthread_mutex_lock(&db->put_mu);
+                if (!atomic_load_explicit(&r.done, memory_order_acquire)) {
+                    (void)pthread_cond_timedwait(&db->put_cv, &db->put_mu, &ts);
+                }
+                pthread_mutex_unlock(&db->put_mu);
+                if (park_ns < 2000000) park_ns *= 2;
+            }
+        }
+        st = r.st;
+        sync_lsn = r.sync_lsn;
+        route_batch = r.route_batch;
+    }
+    if (route_batch) return cbtree_put_batch(db, &key, &key_len, &val, &val_len, 1);
+    if (st == CBTREE_OK && sync_lsn > 0) st = bt_wal_wait_durable(db->pager->wal, sync_lsn);
     return st;
 }
 
