@@ -3583,10 +3583,16 @@ static void crc32_gf2_mat_sq(uint32_t sq[32], const uint32_t mat[32]) {
 }
 
 static uint32_t g_crc32_zero_pow[20][32];
+#if CBTREE_HAVE_PCLMUL
+/* Appending n zero bytes multiplies the raw CRC state by x^(8n) mod P: g_crc32_zero_mul[k] is
+ * x^(8 * 2^k) mod P (bit-reflected), and one product is a carry-less multiply plus the Barrett
+ * reduction of bt_crc32_update. No tables to keep in cache (readers verify a page per miss). */
+static uint32_t g_crc32_zero_mul[20];
+#else
 /* g_crc32_zero_tab[k][j][b] = g_crc32_zero_pow[k] applied to byte b at byte position j of the
- * state: one matrix-vector product becomes 4 lookups (it was a 32-step loop with a
- * data-dependent branch per bit, about 3,000 cycles per page checksum in total). */
+ * state: one matrix-vector product becomes 4 lookups instead of a 32-step loop. */
 static uint32_t g_crc32_zero_tab[20][4][256];
+#endif
 static pthread_once_t g_crc32_zero_once = PTHREAD_ONCE_INIT;
 
 static void crc32_zero_tables_init(void) {
@@ -3600,6 +3606,9 @@ static void crc32_zero_tables_init(void) {
     for (int k = 1; k < 20; k++) {
         crc32_gf2_mat_sq(g_crc32_zero_pow[k], g_crc32_zero_pow[k - 1]);
     }
+#if CBTREE_HAVE_PCLMUL
+    for (int k = 0; k < 20; k++) g_crc32_zero_mul[k] = crc32_gf2_mat_vec(g_crc32_zero_pow[k], 0x80000000U);
+#else
     for (int k = 0; k < 20; k++) {
         for (int j = 0; j < 4; j++) {
             for (uint32_t b = 0; b < 256; b++) {
@@ -3607,7 +3616,22 @@ static void crc32_zero_tables_init(void) {
             }
         }
     }
+#endif
 }
+
+#if CBTREE_HAVE_PCLMUL
+/* a * b mod P on bit-reflected CRC values (the product's bit order is one off from the
+ * reflected 64-bit layout the Barrett step of bt_crc32_update expects, hence the shift). */
+static inline uint32_t crc32_mulmod(uint32_t a, uint32_t b) {
+    __m128i t = _mm_clmulepi64_si128(_mm_cvtsi32_si128((int)a), _mm_cvtsi32_si128((int)b), 0x00);
+    t = _mm_slli_epi64(t, 1);
+    const __m128i mu_p = _mm_set_epi64x((long long)0x1db710641ULL, (long long)0x1f7011641ULL);
+    const __m128i mask32 = _mm_set_epi32(0, 0, 0, (int)0xFFFFFFFFU);
+    __m128i q = _mm_clmulepi64_si128(_mm_and_si128(t, mask32), mu_p, 0x00);
+    __m128i r = _mm_clmulepi64_si128(_mm_and_si128(q, mask32), mu_p, 0x10);
+    return (uint32_t)_mm_extract_epi32(_mm_xor_si128(t, r), 1);
+}
+#endif
 
 static inline uint32_t crc32_append_zeros(uint32_t crc_state, uint32_t zero_len) {
     if (zero_len == 0) return crc_state;
@@ -3617,8 +3641,12 @@ static inline uint32_t crc32_append_zeros(uint32_t crc_state, uint32_t zero_len)
     int bit = 0;
     while (zero_len > 0 && bit < 20) {
         if (zero_len & 1U) {
+#if CBTREE_HAVE_PCLMUL
+            v = crc32_mulmod(v, g_crc32_zero_mul[bit]);
+#else
             const uint32_t (*t)[256] = g_crc32_zero_tab[bit];
             v = t[0][v & 0xFFU] ^ t[1][(v >> 8) & 0xFFU] ^ t[2][(v >> 16) & 0xFFU] ^ t[3][v >> 24];
+#endif
         }
         zero_len >>= 1;
         bit++;
@@ -3641,6 +3669,49 @@ static uint32_t page_checksum_compact(const uint8_t *buf, uint32_t used_len, uin
 
 static uint32_t page_checksum(const uint8_t *buf, uint32_t page_size) {
     return page_checksum_compact(buf, page_size, page_size);
+}
+
+/* Bytes of a page image its encoder wrote (header + records), from its own (unverified)
+ * header: bounds-checked, 0 if the image does not parse. */
+static uint32_t page_used_len(const uint8_t *buf, uint32_t page_size) {
+    uint32_t n = bt_get_u16(buf + 2);
+    size_t off = CBTREE_PAGE_HEADER_SIZE;
+    switch ((BtPageType)buf[0]) {
+        case CBTREE_PAGE_LEAF:
+            for (uint32_t i = 0; i < n; i++) {
+                if (off + 4 > page_size) return 0;
+                off += 4 + (size_t)bt_get_u16(buf + off) + bt_val_inline_len(bt_get_u16(buf + off + 2));
+            }
+            break;
+        case CBTREE_PAGE_INTERNAL:
+            for (uint32_t i = 0; i < n; i++) {
+                if (off + 10 > page_size) return 0;
+                off += 10 + (size_t)bt_get_u16(buf + off);
+            }
+            break;
+        case CBTREE_PAGE_OVERFLOW:
+            off += n; /* payload bytes */
+            break;
+        case CBTREE_PAGE_FREE:
+            break;
+        default:
+            return 0;
+    }
+    return off <= page_size ? (uint32_t)off : 0;
+}
+
+/* Verifies a page image's checksum. Encoders checksum the used bytes followed by zeros
+ * (page_checksum_compact), so only the used prefix is hashed and the zero tail is folded in by
+ * table lookups (a 4 KiB leaf with 2 KiB of records: about half the hashing). A mismatch falls
+ * back to the full-page check, so every image that verified before still does. */
+static bool page_verify(const uint8_t *buf, uint32_t page_size) {
+    /* The used length is found by walking record headers, a chain of dependent loads: fetch the
+     * image's lines in parallel first, as the streaming full-page hash would. */
+    for (uint32_t i = 0; i < page_size; i += 64) CBTREE_PREFETCH_R(buf + i);
+    uint32_t want = bt_get_u32(buf + 4);
+    uint32_t used = page_used_len(buf, page_size);
+    if (used >= 8 && used < page_size && page_checksum_compact(buf, used, page_size) == want) return true;
+    return page_checksum(buf, page_size) == want;
 }
 
 static CbtreeStatus bt_node_encode_ex(const BtNode *n, uint32_t page_size, uint8_t *out_buf, uint32_t *out_used_len) {
@@ -3741,9 +3812,7 @@ static CbtreeStatus bt_node_encode_ex(const BtNode *n, uint32_t page_size, uint8
 static CbtreeStatus bt_node_decode_ex(CbtreePageID id, const uint8_t *buf, uint32_t page_size,
                            uint32_t slot_headroom, uint32_t arena_headroom, BtNode **out_node) {
     if (page_size < CBTREE_PAGE_HEADER_SIZE) return CBTREE_ERR_CORRUPT_PAGE;
-    uint32_t want = bt_get_u32(buf + 4);
-    uint32_t got = page_checksum(buf, page_size);
-    if (want != got) return CBTREE_ERR_CORRUPT_PAGE;
+    if (!page_verify(buf, page_size)) return CBTREE_ERR_CORRUPT_PAGE;
 
     BtPageType type = (BtPageType)buf[0];
     uint16_t num_keys = bt_get_u16(buf + 2);
@@ -5344,7 +5413,7 @@ static int peek_read_page(BtPager *p, CbtreePageID id, bool in_wal, int wal_fd, 
                                : CBTREE_ERR_NOMEM;
         if (rst == CBTREE_OK) page = buf;
     }
-    if (page && bt_get_u32(page + 4) == page_checksum(page, (uint32_t)ps)) {
+    if (page && page_verify(page, (uint32_t)ps)) {
         if ((BtPageType)page[0] == CBTREE_PAGE_LEAF) {
             raw->page = page;
             return 1;
@@ -5740,9 +5809,8 @@ static CbtreeStatus bt_pager_read_overflow_page(BtPager *p, CbtreePageID id, con
         ssize_t n = bt_pread_full(wal_fd, raw, plen, (off_t)off);
         if (n == (ssize_t)plen) {
             if (plen < p->page_size) memset(raw + plen, 0, p->page_size - plen);
-            uint32_t want = bt_get_u32(raw + 4);
             if ((BtPageType)raw[0] == CBTREE_PAGE_OVERFLOW && overflow_page_id_matches(raw, id) &&
-                want == page_checksum(raw, p->page_size)) {
+                page_verify(raw, p->page_size)) {
                 ok = true;
             }
         }
@@ -5752,9 +5820,8 @@ static CbtreeStatus bt_pager_read_overflow_page(BtPager *p, CbtreePageID id, con
         off_t offset = (off_t)(id * (uint64_t)p->page_size);
         ssize_t n = bt_pread_full(fd, raw, p->page_size, offset);
         if (n == (ssize_t)p->page_size) {
-            uint32_t want = bt_get_u32(raw + 4);
             if ((BtPageType)raw[0] == CBTREE_PAGE_OVERFLOW && overflow_page_id_matches(raw, id) &&
-                want == page_checksum(raw, p->page_size)) {
+                page_verify(raw, p->page_size)) {
                 ok = true;
             }
         }
@@ -5779,8 +5846,7 @@ static CbtreeStatus bt_pager_read_overflow_page(BtPager *p, CbtreePageID id, con
             if (raw != stack_raw) free(raw);
             return st;
         }
-        uint32_t want = bt_get_u32(raw + 4);
-        if (want != page_checksum(raw, p->page_size)) {
+        if (!page_verify(raw, p->page_size)) {
             if (raw != stack_raw) free(raw);
             return CBTREE_ERR_CORRUPT_PAGE;
         }
@@ -7148,7 +7214,7 @@ static size_t bt_pager_read_overflow_run(BtPager *p, CbtreePageID id, const BtNo
         const uint8_t *pg = raw + used * ps;
         uint16_t dlen = bt_get_u16(pg + 2);
         if ((BtPageType)pg[0] != CBTREE_PAGE_OVERFLOW || !overflow_page_id_matches(pg, id + used) ||
-            (uint32_t)dlen > ps - CBTREE_PAGE_HEADER_SIZE || bt_get_u32(pg + 4) != page_checksum(pg, (uint32_t)ps)) {
+            (uint32_t)dlen > ps - CBTREE_PAGE_HEADER_SIZE || !page_verify(pg, (uint32_t)ps)) {
             break;
         }
         if (out && bytes < out_cap && dlen > 0) {
@@ -10650,7 +10716,7 @@ static CbtreeStatus get_batch_chunk(CbtreeDB *db,
                         const uint8_t *rp = misses[m].raw;
                         PointRaw pr = {.seq0 = misses[m].src0};
                         if ((BtPageType)rp[0] == CBTREE_PAGE_LEAF &&
-                            bt_get_u32(rp + 4) == page_checksum(rp, page_size) && point_raw_done(p, &pr) &&
+                            page_verify(rp, page_size) && point_raw_done(p, &pr) &&
                             get_batch_raw_leaf(&misses[m], page_size, cur, keys, key_lens, count, out_vals,
                                                out_lens, out_statuses, &remaining)) {
                             misses[m].raw_done = true;
