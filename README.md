@@ -39,14 +39,24 @@ Redis 7.0.15 (`jemalloc-5.3.0`) was configured with `--io-threads 8 --io-threads
 
 ### 2. Embedded `cbtree` Benchmarks (1M Keys, 79 MB DB, Real `--sync`)
 
-| Benchmark (`bench_cbtree --keys 1000000 --threads 16 --sync --wal-prealloc 64`) | Result | Latency / Notes |
+The 79 MB database is larger than the default cache (16,384 pages = 64 MiB), so the first table caches the whole database (`--cache-size 32768`); the second keeps the default cache, so part of every read workload misses it. Ranges are over 3 runs.
+
+| Benchmark (`bench_cbtree --keys 1000000 --threads 16 --sync --wal-prealloc 64 --cache-size 32768`) | Result | Latency / Notes |
 |---|---:|---|
-| **1M Logical Batch Load (`--sync`, 50k/batch)** | **`1,301,510 ops/s`** | `768.3 ns/op` (`0.77 s` total, real `fdatasync`) |
-| **1-Thread Random Put (`--sync`)** | **`787-795 ops/s`** | `1,270 us/op` (~100% of raw NVMe `782 ops/s`) |
-| **16-Thread Group Commit Put (`--sync`)** | **`7,422-7,964 ops/s`** | Every ACKed write physically synced to NVMe |
-| **1M Random GetInto (1 / 8 / 16 threads)** | **`3.94M` / `34.98M` / `60.28M ops/s`** | `253.5 ns` / `28.6 ns` / **`16.6 ns/op`** |
-| **1M Full Scan / Bounded Range64** | **`77.08M keys/s`** / **`952K scans/s`** | `12.97 ns/key` / `1,050 ns/scan` |
-| **Mixed 15 Readers + 1 `--sync` Writer** | **`69.74M read ops/s`** + `737 write ops/s` | Lock-free reads unblocked by disk flushes |
+| **1M Logical Batch Load (`--sync`, 50k/batch)** | **`1,534,496 ops/s`** | `651.7 ns/op` (real `fdatasync`) |
+| **1-Thread Random Put (`--sync`)** | **`784-788 ops/s`** | `1,270 us/op` (~100% of raw NVMe `782 ops/s`) |
+| **16-Thread Group Commit Put (`--sync`)** | **`9,827-10,222 ops/s`** | Every ACKed write physically synced to NVMe; concurrent puts are coalesced into one transaction per round |
+| **1M Random GetInto (1 / 8 / 16 threads)** | **`3.99M` / `34.74M` / `70.62-72.36M ops/s`** | `250.6 ns` / `28.8 ns` / **`13.8-14.2 ns/op`** |
+| **1M Full Scan / Bounded Range64** | **`84.27M keys/s`** / **`1.14M scans/s`** | `11.87 ns/key` / `879 ns/scan` |
+| **Mixed 15 Readers + 1 `--sync` Writer** | **`60.9-67.3M read ops/s`** + `767-778 write ops/s` | Lock-free reads unblocked by disk flushes (0.65 s run: ±10% run to run) |
+
+| Default cache (`bench_cbtree --keys 1000000 --threads 16 --sync --wal-prealloc 64`) | Result |
+|---|---:|
+| **1M Random GetInto (1 / 4 / 8 / 16 threads)** | `2.97M` / `10.49M` / `17.70M` / `21.0-22.5M ops/s` |
+| **1M Full Scan / Bounded Range64** | `80.3-86.2M keys/s` / `896-910K scans/s` |
+| **Mixed 15 Readers + 1 `--sync` Writer** | `20.3-20.9M read ops/s` + `669-713 write ops/s` |
+
+Cache misses read through without caching (admission filter, lock-free optimistic misses), so throughput keeps scaling with threads when the working set exceeds the cache: before read-through the same default-cache run reached `3.7M` GetInto ops/s at 16 threads and `3.2M` mixed reads.
 
 ### 3. Embedded Read Comparison vs [`bbtree-store`](https://github.com/XiangpengHao/bbtree) (1M Keys, 20B Key + 32B Value)
 
