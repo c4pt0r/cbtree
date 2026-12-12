@@ -9433,8 +9433,9 @@ static void put_wake_waiters(CbtreeDB *db) {
     pthread_mutex_unlock(&db->put_mu);
 }
 
-/* Puts coalesced into one transaction by put_combine_locked (bounds its dirty set). */
+/* Bounds on one coalesced transaction (its dirty set, and the WAL write buffer it grows). */
 #define CBTREE_PUT_COALESCE_MAX 64
+#define CBTREE_PUT_COALESCE_BYTES (256U * 1024U)
 
 /* Caller holds write_mu: applies the requests from `fifo` (oldest first, up to
  * CBTREE_PUT_COALESCE_MAX) as ONE transaction: one WAL write and one publish for all of them, so
@@ -9448,19 +9449,33 @@ static PutReq *put_coalesce_locked(CbtreeDB *db, PutReq *fifo) {
     if (bt_tx_state_init(&ts, db->pager) != CBTREE_OK) return fifo;
     PutReq *end = fifo;
     CbtreeStatus st = CBTREE_OK;
+    size_t bytes = 0;
     int ebr_slot = bt_ebr_enter(&db->pager->ebr); /* see put_locked() */
-    for (int n = 0; end && n < CBTREE_PUT_COALESCE_MAX && st == CBTREE_OK; n++, end = end->next) {
+    for (int n = 0; end && n < CBTREE_PUT_COALESCE_MAX && st == CBTREE_OK; n++) {
+        if (n > 0 && bytes + end->key_len + end->val_len > CBTREE_PUT_COALESCE_BYTES) break;
+        bytes += end->key_len + end->val_len;
         st = tree_put(&ts, end->key, end->key_len, end->val, end->val_len);
+        end = end->next;
+        /* A transaction cannot reuse pages it freed (an overwritten value's overflow chain), so
+         * any later allocation in it would extend the file: end the round here. */
+        if (ts.freed_len > 0) break;
     }
     bt_ebr_exit(&db->pager->ebr, ebr_slot);
     uint64_t lsn = 0;
-    if (st == CBTREE_OK) st = bt_tx_state_commit(&ts, CBTREE_OP_BATCH, &lsn);
+    uint64_t lsn0 = db->pager->meta.last_lsn;
+    bool published = false;
+    if (st == CBTREE_OK) {
+        st = bt_tx_state_commit(&ts, CBTREE_OP_BATCH, &lsn);
+        /* The commit publishes before its auto-checkpoint: if only that failed, the puts are
+         * applied and must not run again; they report the error like a single put would. */
+        published = db->pager->meta.last_lsn != lsn0;
+    }
     bt_tx_state_destroy(&ts);
-    if (st != CBTREE_OK) return fifo;
+    if (st != CBTREE_OK && !published) return fifo; /* nothing applied: one by one */
     while (fifo != end) {
         PutReq *nx = fifo->next; /* read before `done`: its owner may return right after */
-        fifo->st = CBTREE_OK;
-        fifo->sync_lsn = lsn;
+        fifo->st = st;
+        fifo->sync_lsn = st == CBTREE_OK ? lsn : 0;
         fifo->route_batch = false;
         atomic_store_explicit(&fifo->done, 1, memory_order_release);
         fifo = nx;
@@ -9484,7 +9499,7 @@ static void put_combine_locked(CbtreeDB *db) {
         }
         while (fifo && fifo->next && !db->tx_active && db->pager->logical_dirty_count == 0) {
             PutReq *rest = put_coalesce_locked(db, fifo);
-            if (rest == fifo) break; /* failed: one by one below */
+            if (rest == fifo) break; /* failed, nothing applied: one by one below */
             fifo = rest;
         }
         while (fifo) {
