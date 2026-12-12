@@ -7780,6 +7780,7 @@ static CbtreeStatus tree_scan_impl(ReadCtx *ctx,
                     return scan_save_resume(rs, last_key, last_len, emitted, true);
                 }
                 if (st != CBTREE_OK) return st;
+                if (nx && nx->type != CBTREE_PAGE_LEAF) return CBTREE_ERR_CORRUPT_PAGE;
                 leaf = nx;
                 rleaf = nx ? NULL : rs->rbuf;
                 start_idx = 0;
