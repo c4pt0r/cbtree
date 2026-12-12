@@ -38,6 +38,8 @@ extern "C" {
 #define CBTREE_MAX_KEY_LIMIT                512U
 #define CBTREE_FORMAT_VERSION               1U
 #define CBTREE_HEADROOM_ZERO                0xFFFFFFFFU
+#define CBTREE_DEFAULT_WAL_PREALLOC         (4U * 1024U * 1024U)
+#define CBTREE_WAL_PREALLOC_NONE            0xFFFFFFFFU
 
 typedef uint64_t CbtreePageID;
 #define CBTREE_META_PAGE_ID ((CbtreePageID)0)
@@ -81,7 +83,7 @@ typedef struct {
     uint32_t leaf_slot_headroom;     /* 0 => 16; CBTREE_HEADROOM_ZERO => 0; valid 0..256 */
     uint32_t leaf_arena_headroom;    /* 0 => 1024; CBTREE_HEADROOM_ZERO => 0; valid 0..16384 */
     uint32_t ebr_reclaim_threshold;  /* 0 => 32 retired nodes before advancing EBR epoch (1..4096) */
-    uint32_t wal_prealloc_bytes;     /* 0 => dynamic WAL; >0 => preallocate WAL via fallocate for NVMe sync speed */
+    uint32_t wal_prealloc_bytes;     /* 0 => 4 MiB chunks; CBTREE_WAL_PREALLOC_NONE => grow by appending (see below) */
     bool disable_pointer_swizzling;  /* true => disable direct parent->child pointer swizzling */
     bool disable_fast_put;           /* true => disable RCU CoW fast-path put */
     bool disable_mmap;               /* true => use pread instead of mmap for DB page reads */
