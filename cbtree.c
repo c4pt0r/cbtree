@@ -5023,11 +5023,14 @@ static bool pager_admit_locked(BtPager *p, CbtreePageID id) {
 }
 
 typedef struct {
-    const uint8_t *page; /* verified leaf image (db mapping or `stack` / `heap`), NULL if none */
+    const uint8_t *page; /* verified leaf image (db mapping, tl_point_page or `heap`), NULL if none */
     uint8_t *heap;
     uint64_t seq0;       /* src_seq when the source was snapshotted */
-    alignas(64) uint8_t stack[4096];
 } PointRaw;
+
+/* Copy target for images that are not mapped (WAL frames, pread): kept off the stack so the hot
+ * point-read path does not carry a page-sized frame. A thread runs one point read at a time. */
+static _Thread_local alignas(64) uint8_t tl_point_page[4096];
 
 /* Releases `raw`; true iff no source was overwritten since its snapshot (the reads made from it,
  * which must all precede this call, saw the snapshotted version). */
@@ -5086,7 +5089,7 @@ static CbtreeStatus bt_pager_peek_child(BtPager *p, BtNode *parent, size_t cidx,
     if (!w && map && off + ps <= map->len) {
         page = map->base + off; /* no copy: point_raw_done() validates afterwards */
     } else {
-        uint8_t *buf = ps <= sizeof(raw->stack) ? raw->stack : (raw->heap = bt_alloc_aligned64(ps));
+        uint8_t *buf = ps <= sizeof(tl_point_page) ? tl_point_page : (raw->heap = bt_alloc_aligned64(ps));
         CbtreeStatus rst = buf ? pager_read_raw_unlocked(p, cid, w != NULL, wal_fd, packed, NULL, buf)
                                : CBTREE_ERR_NOMEM;
         if (rst == CBTREE_OK) page = buf;
@@ -5134,8 +5137,8 @@ static int raw_leaf_find(const uint8_t *page, uint32_t page_size, const uint8_t 
 
 /* descend_swizzled_leaf() for point reads: ends either at a cached leaf (*out_leaf) or, for an
  * unadmitted leaf miss, with its image in `raw` (*out_leaf = NULL). */
-static CbtreeStatus descend_point_read(BtPager *p, const uint8_t *key, size_t key_len, uint32_t kpfx,
-                                       BtNode **out_leaf, PointRaw *raw) {
+static CBTREE_ALWAYS_INLINE CbtreeStatus descend_point_read(BtPager *p, const uint8_t *key, size_t key_len,
+                                                            uint32_t kpfx, BtNode **out_leaf, PointRaw *raw) {
     raw->page = NULL;
     raw->heap = NULL;
     BtNode *n = NULL;
@@ -6893,18 +6896,21 @@ static CbtreeStatus tree_get_into(ReadCtx *ctx, const uint8_t *key, size_t key_l
             const uint8_t *v = NULL;
             uint16_t rvl = 0;
             int r = raw_leaf_find(raw.page, p->page_size, key, key_len, &v, &rvl);
-            CbtreeStatus res = CBTREE_ERR_NOT_FOUND;
-            if (r == RAW_FOUND && !bt_val_is_overflow(rvl)) {
-                if (out_len) *out_len = rvl;
-                if (buf && buf_cap > 0) {
-                    size_t copy_n = rvl < buf_cap ? rvl : buf_cap;
-                    if (copy_n > 0) memcpy(buf, v, copy_n);
-                    if (rvl < buf_cap) buf[rvl] = '\0';
-                }
-                res = CBTREE_UNLIKELY(rvl > buf_cap) ? CBTREE_ERR_BUFFER_TOO_SMALL : CBTREE_OK;
-            }
             bool done = (r == RAW_ABSENT || (r == RAW_FOUND && !bt_val_is_overflow(rvl)));
-            if (point_raw_done(p, &raw) && done) return res;
+            /* Stage the value: `buf` and *out_len are written only once the image is validated. */
+            uint8_t stage[512];
+            size_t copy_n = (r == RAW_FOUND && done && buf) ? (rvl < buf_cap ? rvl : buf_cap) : 0;
+            uint8_t *tmp = copy_n <= sizeof(stage) ? stage : malloc(copy_n);
+            if (tmp && copy_n > 0) memcpy(tmp, v, copy_n);
+            if (point_raw_done(p, &raw) && done && tmp) {
+                if (r == RAW_ABSENT) return CBTREE_ERR_NOT_FOUND;
+                if (out_len) *out_len = rvl;
+                if (copy_n > 0) memcpy(buf, tmp, copy_n);
+                if (buf && rvl < buf_cap) buf[rvl] = '\0';
+                if (tmp != stage) free(tmp);
+                return CBTREE_UNLIKELY(rvl > buf_cap) ? CBTREE_ERR_BUFFER_TOO_SMALL : CBTREE_OK;
+            }
+            if (tmp != stage) free(tmp);
             /* Source changed, overflow value or unparsable image: take the cached path. */
             st = descend_swizzled_leaf(p, key, key_len, kpfx, &mleaf, NULL, NULL);
             if (CBTREE_UNLIKELY(st != CBTREE_OK)) return st;
@@ -11458,6 +11464,8 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
     /* Nodes evicted earlier are stamped EVICTED and stay valid only until the next publish: count
      * this one BEFORE a lock-free overflow reader can load the new fd (it re-checks afterwards). */
     atomic_fetch_add_explicit(&p->publish_seq, 1, memory_order_release);
+    /* Likewise for point reads that snapshotted a db page and load the fd only to read it. */
+    atomic_fetch_add_explicit(&p->src_seq, 1, memory_order_seq_cst);
     int old_fd = atomic_load_explicit(&p->db_fd, memory_order_relaxed);
     atomic_store_explicit(&p->db_fd, new_fd, memory_order_release);
     pager_retire_res_locked(p, old_fd, NULL);

@@ -3399,9 +3399,12 @@ static void *rt_reader(void *arg) {
 }
 
 static void test_point_read_through_under_churn(void) {
+    /* Both read paths: the db mapping, and pread on the db fd (which compaction swaps). */
+    for (int no_mmap = 0; no_mmap < 2; no_mmap++) {
     char path[256];
     make_temp_db_path(path, sizeof(path), "readthrough");
-    CbtreeOptions opts = {.page_size = 512, .cache_size = 16, .auto_checkpoint_frames = 64, .disable_sync = true};
+    CbtreeOptions opts = {.page_size = 512, .cache_size = 16, .auto_checkpoint_frames = 64, .disable_sync = true,
+                          .disable_mmap = no_mmap};
     CbtreeDB *db = NULL;
     ASSERT_OK(cbtree_open(path, &opts, &db));
     for (int i = 0; i < 3000; i++) {
@@ -3447,6 +3450,7 @@ static void test_point_read_through_under_churn(void) {
     verify_db(db, "read-through churn");
     ASSERT_OK(cbtree_close(db));
     cleanup_db_files(path);
+    }
     tests_run++;
 }
 
