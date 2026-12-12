@@ -920,13 +920,17 @@ static CbtreeStatus bt_wal_reset(BtWAL *w, uint32_t page_size, uint64_t new_salt
  * Zero-copy WAL transaction assembly:
  * 1. Call bt_wal_prepare_txn(w, frame_count, &base, &frame_stride).
  * 2. Encode page `i` directly into `base + i * frame_stride + CBTREE_WAL_FRAME_HEADER_SIZE`.
- * 3. Call bt_wal_commit_prepared_txn(...) to fill headers, CRC32, pwrite, fsync & index.
+ * 3. Call bt_wal_write_txn(...) to fill headers and CRC32s and pwrite (and fsync) the frames,
+ *    WITHOUT cache_mu.
+ * 4. Under cache_mu, call bt_wal_index_txn(...) (cannot fail) and publish the pages.
  */
 static CbtreeStatus bt_wal_prepare_txn_bytes(BtWAL *w, size_t total_bytes, uint8_t **out_buf);
-static CbtreeStatus bt_wal_commit_prepared_txn_var(BtWAL *w, uint64_t lsn, CbtreeOpType op,
-                                                   const CbtreePageID *page_ids,
-                                                   const uint32_t *payload_lens,
-                                                   size_t frame_count, bool do_sync);
+static CbtreeStatus bt_wal_write_txn(BtWAL *w, uint64_t lsn, CbtreeOpType op,
+                                     const CbtreePageID *page_ids, const uint32_t *payload_lens,
+                                     size_t frame_count, bool do_sync, pthread_mutex_t *index_mu,
+                                     int64_t *out_start);
+static void bt_wal_index_txn(BtWAL *w, const CbtreePageID *page_ids, const uint32_t *payload_lens,
+                             size_t frame_count, int64_t start);
 
 /* Reads latest committed page image from WAL if present. */
 static CbtreeStatus bt_wal_read_page(const BtWAL *w, CbtreePageID id, uint8_t *out_buf, bool *out_found);
@@ -1085,6 +1089,12 @@ static CbtreeStatus wal_record_txn_summary(BtWAL *w, uint64_t lsn, CbtreeOpType 
         e->heap_pages = pcopy;
     }
     return CBTREE_OK;
+}
+
+/* Undoes the last wal_record_txn_summary() when its record could not be written. */
+static void wal_drop_last_txn_summary(BtWAL *w) {
+    w->txn_count--;
+    free(w->txns[w->txn_count].heap_pages);
 }
 
 static void encode_wal_header(uint8_t out[CBTREE_WAL_HEADER_SIZE], uint32_t page_size, uint64_t salt) {
@@ -1617,12 +1627,35 @@ static CbtreeStatus bt_wal_prepare_txn_bytes(BtWAL *w, size_t total_bytes, uint8
     return CBTREE_OK;
 }
 
-static CbtreeStatus bt_wal_commit_prepared_txn_var(BtWAL *w, uint64_t lsn, CbtreeOpType op,
-                                                   const CbtreePageID *page_ids,
-                                                   const uint32_t *payload_lens,
-                                                   size_t frame_count, bool do_sync) {
+/* Grows the index (under `index_mu`: readers probe it under cache_mu) so `extra` more pages fit
+ * without wal_index_set() growing it. */
+static CbtreeStatus wal_index_reserve(BtWAL *w, size_t extra, pthread_mutex_t *index_mu) {
+    size_t ncap = w->index_cap == 0 ? 64 : w->index_cap;
+    while ((w->index_count + extra) * 10 >= ncap * 6) ncap *= 2;
+    if (ncap == w->index_cap) return CBTREE_OK;
+    pthread_mutex_lock(index_mu);
+    CbtreeStatus st = wal_index_grow(w, ncap);
+    pthread_mutex_unlock(index_mu);
+    return st;
+}
+
+/* Writes a prepared transaction (caller holds write_mu, NOT cache_mu): frame headers, checksums,
+ * pwrite (RWF_DSYNC with `do_sync`). Readers keep resolving pages to the previous images until
+ * bt_wal_index_txn() runs, so the syscall stays out of cache_mu. Everything that could fail is done
+ * here, before or instead of the write: a frame on disk past an error could be replayed later. */
+static CbtreeStatus bt_wal_write_txn(BtWAL *w, uint64_t lsn, CbtreeOpType op,
+                                     const CbtreePageID *page_ids, const uint32_t *payload_lens,
+                                     size_t frame_count, bool do_sync, pthread_mutex_t *index_mu,
+                                     int64_t *out_start) {
     if (wal_poisoned(w)) return CBTREE_ERR_IO;
+    *out_start = w->valid_end;
     if (frame_count == 0) return CBTREE_OK;
+
+    CbtreeStatus st = wal_index_reserve(w, frame_count, index_mu);
+    if (st != CBTREE_OK) return st;
+    int64_t start_offset = w->valid_end;
+    st = wal_record_txn_summary(w, lsn, op, start_offset, page_ids, (uint32_t)frame_count);
+    if (st != CBTREE_OK) return st;
 
     uint8_t *buf = w->write_buf;
     size_t pos = 0;
@@ -1650,12 +1683,12 @@ static CbtreeStatus bt_wal_commit_prepared_txn_var(BtWAL *w, uint64_t lsn, Cbtre
         pos += (size_t)CBTREE_WAL_FRAME_HEADER_SIZE + (size_t)plen;
     }
 
-    int64_t start_offset = w->valid_end;
     wal_ensure_prealloc(w, start_offset + (int64_t)pos);
 
     int werr = do_sync ? bt_pwrite_dsync(w->fd, buf, pos, (off_t)start_offset)
                        : bt_pwrite_full(w->fd, buf, pos, (off_t)start_offset);
     if (werr != 0) {
+        wal_drop_last_txn_summary(w);
         if (do_sync) wal_poison(w);
         if (w->prealloc_chunk == 0) {
             if (ftruncate(w->fd, (off_t)start_offset) != 0) {
@@ -1664,18 +1697,6 @@ static CbtreeStatus bt_wal_commit_prepared_txn_var(BtWAL *w, uint64_t lsn, Cbtre
         }
         return CBTREE_ERR_IO;
     }
-
-    size_t cur_off = 0;
-    for (size_t i = 0; i < frame_count; i++) {
-        uint32_t plen = payload_lens[i];
-        int64_t pay_off = start_offset + (int64_t)cur_off + (int64_t)CBTREE_WAL_FRAME_HEADER_SIZE;
-        CbtreeStatus st = wal_index_set(w, page_ids[i], wal_pack_loc(pay_off, plen, w->page_size));
-        if (st != CBTREE_OK) return st;
-        cur_off += (size_t)CBTREE_WAL_FRAME_HEADER_SIZE + (size_t)plen;
-    }
-
-    CbtreeStatus st = wal_record_txn_summary(w, lsn, op, start_offset, page_ids, (uint32_t)frame_count);
-    if (st != CBTREE_OK) return st;
 
     w->valid_end = start_offset + (int64_t)pos;
     w->committed_frames += (uint32_t)frame_count;
@@ -1687,6 +1708,19 @@ static CbtreeStatus bt_wal_commit_prepared_txn_var(BtWAL *w, uint64_t lsn, Cbtre
         pthread_mutex_unlock(&w->sync_mu);
     }
     return CBTREE_OK;
+}
+
+/* Makes a transaction written by bt_wal_write_txn() at `start` visible to readers (caller holds
+ * cache_mu, in the same section that publishes the pages). Capacity was reserved: cannot fail. */
+static void bt_wal_index_txn(BtWAL *w, const CbtreePageID *page_ids, const uint32_t *payload_lens,
+                             size_t frame_count, int64_t start) {
+    int64_t off = start;
+    for (size_t i = 0; i < frame_count; i++) {
+        uint32_t plen = payload_lens[i];
+        int64_t pay_off = off + (int64_t)CBTREE_WAL_FRAME_HEADER_SIZE;
+        (void)wal_index_set(w, page_ids[i], wal_pack_loc(pay_off, plen, w->page_size));
+        off += (int64_t)CBTREE_WAL_FRAME_HEADER_SIZE + (int64_t)plen;
+    }
 }
 
 static CbtreeStatus bt_wal_append_logical_batch(BtWAL *w, uint64_t lsn,
@@ -1733,22 +1767,23 @@ static CbtreeStatus bt_wal_append_logical_batch(BtWAL *w, uint64_t lsn,
     c = bt_crc32_update(c, pay, payload_len);
     bt_put_u32(hdr + 28, bt_crc32_final(c));
 
+    /* Record the summary first: an OOM after the write would leave a replayable record behind. */
     int64_t start_offset = w->valid_end;
+    CbtreePageID dummy_pid = CBTREE_META_PAGE_ID;
+    st = wal_record_txn_summary(w, lsn, CBTREE_OP_BATCH, start_offset, &dummy_pid, 1);
+    if (st != CBTREE_OK) return st;
     wal_ensure_prealloc(w, start_offset + (int64_t)total_bytes);
 
     int werr = do_sync ? bt_pwrite_dsync(w->fd, buf, total_bytes, (off_t)start_offset)
                        : bt_pwrite_full(w->fd, buf, total_bytes, (off_t)start_offset);
     if (werr != 0) {
+        wal_drop_last_txn_summary(w);
         if (do_sync) wal_poison(w);
         if (w->prealloc_chunk == 0) {
             if (ftruncate(w->fd, (off_t)start_offset) != 0) {}
         }
         return CBTREE_ERR_IO;
     }
-
-    CbtreePageID dummy_pid = CBTREE_META_PAGE_ID;
-    st = wal_record_txn_summary(w, lsn, CBTREE_OP_BATCH, start_offset, &dummy_pid, 1);
-    if (st != CBTREE_OK) return st;
 
     w->valid_end = start_offset + (int64_t)total_bytes;
     w->committed_frames++;
@@ -2284,6 +2319,15 @@ typedef struct {
     size_t count;
 } BtSlabPool;
 
+/* Slabs taken from BtPager.slab_pool in one cache_mu round-trip, then popped without it. */
+#define CBTREE_LOCAL_SLAB_CAP 32
+
+typedef struct {
+    void *ptrs[CBTREE_LOCAL_SLAB_CAP];
+    size_t sizes[CBTREE_LOCAL_SLAB_CAP];
+    size_t count;
+} BtLocalSlabCache;
+
 typedef struct {
     const uint8_t *base;
     size_t len;
@@ -2309,6 +2353,7 @@ typedef struct {
     pthread_mutex_t cache_mu;     /* Protects cache hash/LRU, cold disk loads, slab pool & EBR */
     BtEbr ebr;                    /* 3-epoch reclamation for lock-free RCU readers */
     BtSlabPool slab_pool;         /* Reusable 64B-aligned flat slab pool (zero malloc/free churn) */
+    BtLocalSlabCache writer_slabs; /* Writer-owned slabs (under write_mu) for CoW leaf copies */
     BtMap *_Atomic db_map;        /* Read-only mmap of main DB file (zero pread syscall on reads); replaced
                                    * mappings are EBR-retired since cold loads read them without cache_mu */
     CbtreePageID *logical_dirty;  /* Open-addressed set of in-memory dirty pages from Logical WAL */
@@ -2388,8 +2433,8 @@ static void pager_publish_node_locked(BtPager *p, CbtreePageID id, BtNode *new_n
                                       BtNode *swizzle_parent, size_t swizzle_cidx,
                                       const BtMetaPage *new_meta);
 
-/* Fast CoW clone of a flat leaf node reusing pager slab pool when available. */
-static BtNode *bt_node_cow_flat_leaf(BtPager *p, const BtNode *src);
+/* Fast CoW clone of a flat leaf node reusing slabs from `lc` (refilled from the pager slab pool). */
+static BtNode *bt_node_cow_flat_leaf_ex(BtPager *p, const BtNode *src, BtLocalSlabCache *lc);
 
 /* Reads and CRC32-verifies one overflow page directly without polluting the index LRU cache. */
 static CbtreeStatus bt_pager_read_overflow_page(BtPager *p, CbtreePageID id, const BtNode *src,
@@ -2800,14 +2845,6 @@ static void bt_node_free(BtNode *n) {
     free(n);
 }
 
-#define CBTREE_LOCAL_SLAB_CAP 32
-
-typedef struct {
-    void *ptrs[CBTREE_LOCAL_SLAB_CAP];
-    size_t sizes[CBTREE_LOCAL_SLAB_CAP];
-    size_t count;
-} BtLocalSlabCache;
-
 static void local_slab_cache_flush(BtPager *p, BtLocalSlabCache *lc) {
     if (!lc || lc->count == 0) return;
     if (p) {
@@ -2915,10 +2952,6 @@ static BtNode *bt_node_cow_flat_leaf_ex(BtPager *p, const BtNode *src, BtLocalSl
         }
     }
     return dst;
-}
-
-static BtNode *bt_node_cow_flat_leaf(BtPager *p, const BtNode *src) {
-    return bt_node_cow_flat_leaf_ex(p, src, NULL);
 }
 
 static void bt_node_recompute_prefix(BtNode *n) {
@@ -4586,6 +4619,7 @@ static void bt_pager_close(BtPager *p) {
     free(p->commit_buf);
     cache_destroy(&p->cache);
     bt_ebr_destroy(&p->ebr);
+    local_slab_cache_flush(NULL, &p->writer_slabs);
     for (size_t i = 0; i < p->slab_pool.count; i++) {
         free(p->slab_pool.ptrs[i]);
     }
@@ -4987,7 +5021,7 @@ static inline uint64_t read_attempt_begin(BtPager *p) {
 }
 
 /* After an attempt returned CBTREE_INTERNAL_RETRY: retry iff some publish happened since `seq0`.
- * WAL append + publish + seq bump share one cache_mu section, so a freed page observed while
+ * WAL index update + publish + seq bump share one cache_mu section, so a freed page observed while
  * publish_seq is unchanged means the published tree itself references a FREE page (corruption). */
 static inline bool read_attempt_should_retry(BtPager *p, uint64_t seq0) {
     if (atomic_load_explicit(&p->publish_seq, memory_order_acquire) != seq0) {
@@ -6017,15 +6051,19 @@ static CbtreeStatus bt_tx_state_commit(BtTxState *ts, CbtreeOpType op, uint64_t 
         page_ids[dirty_count] = CBTREE_META_PAGE_ID;
         payload_lens[dirty_count] = CBTREE_META_ENCODED_SIZE;
 
-        /* WAL append and cache publish share ONE cache_mu critical section: lock-free readers
-         * must never observe freed pages (FREE images in the WAL index) while the old leaf
-         * that references them is still the published version. */
-        pthread_mutex_lock(&p->cache_mu);
+        /* The frames are written without cache_mu; the WAL index update and the cache publish
+         * share ONE cache_mu critical section: lock-free readers must never observe freed pages
+         * (FREE images in the WAL index) while the old leaf that references them is still the
+         * published version. */
         /* Defer fdatasync outside write_mu for group commit (unless out_sync_lsn is NULL). */
         bool sync_now = (!p->opts.disable_sync && out_sync_lsn == NULL);
-        st = bt_wal_commit_prepared_txn_var(p->wal, ts->meta.last_lsn, op,
-                                            page_ids, payload_lens, total_frames, sync_now);
-        if (st != CBTREE_OK) pthread_mutex_unlock(&p->cache_mu);
+        int64_t wal_start = 0;
+        st = bt_wal_write_txn(p->wal, ts->meta.last_lsn, op, page_ids, payload_lens, total_frames,
+                              sync_now, &p->cache_mu, &wal_start);
+        if (st == CBTREE_OK) {
+            pthread_mutex_lock(&p->cache_mu);
+            bt_wal_index_txn(p->wal, page_ids, payload_lens, total_frames, wal_start);
+        }
     }
 
     if (page_ids != stack_pids) free(page_ids);
@@ -8309,7 +8347,7 @@ static CbtreeStatus bt_put_fast(BtPager *p, const uint8_t *key, size_t key_len,
     }
 
     /* Copy-on-Write: build an immutable flat sibling leaf reusing pager slab pool. */
-    BtNode *nleaf = bt_node_cow_flat_leaf(p, leaf);
+    BtNode *nleaf = bt_node_cow_flat_leaf_ex(p, leaf, &p->writer_slabs);
     if (!nleaf) {
         bt_ebr_exit(&p->ebr, ebr_slot);
         return CBTREE_ERR_NOMEM;
@@ -8384,11 +8422,15 @@ static CbtreeStatus bt_put_fast(BtPager *p, const uint8_t *key, size_t key_len,
         bt_meta_encode_compact(&new_meta, wal_buf + meta_off);
         CbtreePageID pids[2] = {nleaf->id, CBTREE_META_PAGE_ID};
         uint32_t plens[2] = {leaf_used, CBTREE_META_ENCODED_SIZE};
-        pthread_mutex_lock(&p->cache_mu);
-        st = bt_wal_commit_prepared_txn_var(p->wal, new_meta.last_lsn, CBTREE_OP_PUT,
-                                            pids, plens, 2, false);
-        if (st == CBTREE_OK) pager_publish_node_locked(p, nleaf->id, nleaf, parent, parent_cidx, &new_meta);
-        pthread_mutex_unlock(&p->cache_mu);
+        int64_t wal_start = 0;
+        st = bt_wal_write_txn(p->wal, new_meta.last_lsn, CBTREE_OP_PUT, pids, plens, 2, false,
+                              &p->cache_mu, &wal_start);
+        if (st == CBTREE_OK) {
+            pthread_mutex_lock(&p->cache_mu);
+            bt_wal_index_txn(p->wal, pids, plens, 2, wal_start);
+            pager_publish_node_locked(p, nleaf->id, nleaf, parent, parent_cidx, &new_meta);
+            pthread_mutex_unlock(&p->cache_mu);
+        }
     }
     if (st != CBTREE_OK) {
         bt_ebr_exit(&p->ebr, ebr_slot);
@@ -8677,7 +8719,7 @@ CbtreeStatus cbtree_put_batch(CbtreeDB *db,
         CbtreeStatus dst = descend_swizzled_leaf(p, items[0].key, items[0].klen,
                                                  items[0].prefix, &leaf, &parent, &parent_cidx);
         if (dst == CBTREE_OK && leaf->is_flat && leaf->uses_arena && !leaf->has_heap_ptrs && leaf->arena) {
-            BtNode *nleaf = bt_node_cow_flat_leaf(p, leaf);
+            BtNode *nleaf = bt_node_cow_flat_leaf_ex(p, leaf, &p->writer_slabs);
             if (nleaf) {
                 BtTxState dummy_ts;
                 dummy_ts.pager = p;
@@ -8685,18 +8727,22 @@ CbtreeStatus cbtree_put_batch(CbtreeDB *db,
                 dummy_ts.meta.last_lsn = next_lsn;
                 if (try_flat_leaf_put(&dummy_ts, nleaf, items[0].key, items[0].klen,
                                       items[0].val, items[0].vlen, items[0].prefix)) {
-                    /* One cache_mu section: mark dirty (OOM fails before any WAL write), append
-                     * the WALL record, publish. A reader can never evict the new leaf as clean. */
+                    /* Reserve the dirty-set slot (OOM fails before any WAL write), append the
+                     * WALL record without cache_mu, then mark dirty and publish in ONE cache_mu
+                     * section: a reader can never evict the new leaf as clean. */
                     pthread_mutex_lock(&p->cache_mu);
-                    st = logical_dirty_add(p, nleaf->id);
+                    st = logical_dirty_reserve(p, 1);
+                    pthread_mutex_unlock(&p->cache_mu);
                     if (st == CBTREE_OK) {
                         st = bt_wal_append_logical_batch(p->wal, next_lsn, keys, key_lens, vals, val_lens,
                                                          count, false);
                     }
                     if (st == CBTREE_OK) {
+                        pthread_mutex_lock(&p->cache_mu);
+                        (void)logical_dirty_add(p, nleaf->id); /* capacity reserved: cannot fail */
                         pager_publish_node_locked(p, nleaf->id, nleaf, parent, parent_cidx, &dummy_ts.meta);
+                        pthread_mutex_unlock(&p->cache_mu);
                     }
-                    pthread_mutex_unlock(&p->cache_mu);
                     if (st != CBTREE_OK) {
                         bt_node_free(nleaf);
                         bt_ebr_exit(&p->ebr, ebr_slot);
@@ -8865,9 +8911,7 @@ CbtreeStatus cbtree_put_batch(CbtreeDB *db,
                 /* 3. Write compact Logical WAL Batch, then publish zero-copy into cache. */
                 st = bt_tx_state_prepare_logical(&ts);
                 if (st == CBTREE_OK) {
-                    pthread_mutex_lock(&p->cache_mu);
                     st = bt_wal_append_logical_batch(p->wal, next_lsn, keys, key_lens, vals, val_lens, count, false);
-                    pthread_mutex_unlock(&p->cache_mu);
                 }
                 if (st == CBTREE_OK) {
                     st = bt_tx_state_publish_logical(&ts, next_lsn);
@@ -10255,19 +10299,20 @@ static CbtreeStatus bt_wal_append_write_batch(BtWAL *w, uint64_t lsn, const Cbtr
     c = bt_crc32_update(c, pay, payload_len);
     bt_put_u32(hdr + 28, bt_crc32_final(c));
 
+    /* Record the summary first: an OOM after the write would leave a replayable record behind. */
     int64_t start_offset = w->valid_end;
+    CbtreePageID dummy_pid = CBTREE_META_PAGE_ID;
+    st = wal_record_txn_summary(w, lsn, CBTREE_OP_BATCH, start_offset, &dummy_pid, 1);
+    if (st != CBTREE_OK) return st;
     wal_ensure_prealloc(w, start_offset + (int64_t)total_bytes);
 
     if (bt_pwrite_full(w->fd, buf, total_bytes, (off_t)start_offset) != 0) {
+        wal_drop_last_txn_summary(w);
         if (w->prealloc_chunk == 0) {
             if (ftruncate(w->fd, (off_t)start_offset) != 0) {}
         }
         return CBTREE_ERR_IO;
     }
-
-    CbtreePageID dummy_pid = CBTREE_META_PAGE_ID;
-    st = wal_record_txn_summary(w, lsn, CBTREE_OP_BATCH, start_offset, &dummy_pid, 1);
-    if (st != CBTREE_OK) return st;
 
     w->valid_end = start_offset + (int64_t)total_bytes;
     w->committed_frames++;
@@ -10341,11 +10386,7 @@ static CbtreeStatus batch_commit_locked(CbtreeDB *db, const CbtreeWriteBatch *ba
     }
 
     st = bt_tx_state_prepare_logical(&ts);
-    if (st == CBTREE_OK) {
-        pthread_mutex_lock(&p->cache_mu);
-        st = bt_wal_append_write_batch(p->wal, next_lsn, batch);
-        pthread_mutex_unlock(&p->cache_mu);
-    }
+    if (st == CBTREE_OK) st = bt_wal_append_write_batch(p->wal, next_lsn, batch);
     if (st == CBTREE_OK) {
         st = bt_tx_state_publish_logical(&ts, next_lsn);
     }
