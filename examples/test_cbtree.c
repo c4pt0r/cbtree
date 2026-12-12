@@ -3638,6 +3638,58 @@ static void *get_batch_reader_fn(void *arg) {
     return NULL;
 }
 
+/* A batch larger than one internal chunk (256 keys): every result must match cbtree_get(). */
+static void test_get_batch_spans_chunks(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "gbatch_chunks");
+    CbtreeOptions opts = cbtree_options_default();
+    opts.cache_size = 16;
+    opts.disable_sync = true;
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    for (int i = 0; i < 4000; i += 2) {
+        char k[24], v[32];
+        snprintf(k, sizeof(k), "ck-%05d", i);
+        snprintf(v, sizeof(v), "val-%05d", i);
+        ASSERT_OK(cbtree_put(db, k, strlen(k), v, strlen(v)));
+    }
+    ASSERT_OK(cbtree_checkpoint(db));
+
+    enum { Q = 700 };
+    static char qks[Q][24];
+    const void *kp[Q];
+    size_t kl[Q];
+    uint8_t *ovals[Q];
+    size_t olens[Q];
+    CbtreeStatus ost[Q];
+    for (int i = 0; i < Q; i++) {
+        snprintf(qks[i], sizeof(qks[i]), "ck-%05d", (i * 37) % 4000); /* odd ids are absent */
+        kp[i] = qks[i];
+        kl[i] = (i % 97 == 5) ? 0 : strlen(qks[i]);
+    }
+    ASSERT_OK(cbtree_get_batch(db, kp, kl, Q, ovals, olens, ost));
+    for (int i = 0; i < Q; i++) {
+        if (kl[i] == 0) {
+            ASSERT_TRUE(ost[i] == CBTREE_ERR_KEY_EMPTY && ovals[i] == NULL);
+            continue;
+        }
+        uint8_t *want = NULL;
+        size_t wl = 0;
+        CbtreeStatus ws = cbtree_get(db, kp[i], kl[i], &want, &wl);
+        ASSERT_TRUE(ost[i] == ws);
+        if (ws == CBTREE_OK) {
+            ASSERT_TRUE(olens[i] == wl && memcmp(ovals[i], want, wl) == 0);
+        } else {
+            ASSERT_TRUE(ovals[i] == NULL);
+        }
+        free(want);
+        free(ovals[i]);
+    }
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
 static void test_get_batch_concurrent_writes_and_compact(void) {
     char path[256];
     make_temp_db_path(path, sizeof(path), "gbrace");
@@ -3787,6 +3839,7 @@ int main(void) {
     test_issue19_logical_paths_auto_checkpoint();
     test_slot_only_flat_leaf_64k_and_updates();
     test_get_batch_cold_uring_and_overflow();
+    test_get_batch_spans_chunks();
     test_get_batch_concurrent_writes_and_compact();
     test_large_batch_stays_on_logical_wal();
 

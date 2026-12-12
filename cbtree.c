@@ -396,30 +396,40 @@ static int bt_uring_submit_and_wait(BtIoUring *u, uint32_t count) {
 }
 
 /* Submits `count` queued IORING_OP_READ SQEs (whose user_data carries caller index 0..max_idx-1)
- * and records each CQE's byte result in `out_res[idx]`. Returns 0 on ring success, -1 on syscall err. */
-static int bt_uring_submit_reads(BtIoUring *u, uint32_t count, int *out_res, size_t max_idx) {
+ * and waits for them, recording each CQE's byte result in `out_res[idx]`. Returns 0 when every read
+ * completed. On -1 the ring is unusable (unsubmitted SQEs stay queued in it): the caller must
+ * destroy it, and when *out_in_flight > 0 some reads may still land in their buffers, which must
+ * then never be reused or freed. */
+static int bt_uring_submit_reads(BtIoUring *u, uint32_t count, int *out_res, size_t max_idx,
+                                 uint32_t *out_in_flight) {
+    *out_in_flight = 0;
     if (count == 0) return 0;
     uint32_t submitted = 0;
+    bool failed = false;
     while (submitted < count) {
         long r = syscall(__NR_io_uring_enter, u->ring_fd, count - submitted,
                          count - submitted, IORING_ENTER_GETEVENTS, NULL, 0);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) {
+            failed = true;
+            break;
         }
         submitted += (uint32_t)r;
     }
     uint32_t reaped = 0;
     uint32_t head = atomic_load_explicit((_Atomic uint32_t *)u->cq_head, memory_order_relaxed);
-    while (reaped < count) {
+    while (reaped < submitted) {
         uint32_t tail = atomic_load_explicit((_Atomic uint32_t *)u->cq_tail, memory_order_acquire);
         if (head == tail) {
-            long r = syscall(__NR_io_uring_enter, u->ring_fd, 0, count - reaped,
+            long r = syscall(__NR_io_uring_enter, u->ring_fd, 0, submitted - reaped,
                              IORING_ENTER_GETEVENTS, NULL, 0);
-            if (r < 0 && errno != EINTR) return -1;
+            if (r < 0 && errno != EINTR) {
+                failed = true;
+                break;
+            }
             continue;
         }
-        while (head != tail && reaped < count) {
+        while (head != tail && reaped < submitted) {
             struct io_uring_cqe *cqe = &u->cqes[head & *u->cq_mask];
             if (cqe->user_data < max_idx) {
                 out_res[cqe->user_data] = cqe->res;
@@ -429,7 +439,8 @@ static int bt_uring_submit_reads(BtIoUring *u, uint32_t count, int *out_res, siz
         }
         atomic_store_explicit((_Atomic uint32_t *)u->cq_head, head, memory_order_release);
     }
-    return 0;
+    *out_in_flight = submitted - reaped;
+    return failed ? -1 : 0;
 }
 #endif
 
@@ -5829,6 +5840,8 @@ static CbtreeStatus free_overflow_chain(BtTxState *ts, CbtreePageID first_id) {
             /* Read next_page via stack buffer without polluting the hot index LRU cache! */
             uint16_t dlen = 0;
             CbtreeStatus st = bt_pager_read_overflow_page(ts->pager, cur, NULL, NULL, 0, &dlen, &next);
+            /* A FREE page in a chain we own (write_mu held) is corruption, not a reader retry. */
+            if (st == (CbtreeStatus)CBTREE_INTERNAL_RETRY) return CBTREE_ERR_CORRUPT_PAGE;
             if (st != CBTREE_OK) return st;
         }
         CbtreeStatus st = bt_tx_state_free_page(ts, cur);
@@ -8447,18 +8460,16 @@ static BtGetBatchTls *gbatch_tls_get(void) {
     return t;
 }
 
-CbtreeStatus cbtree_get_batch(CbtreeDB *db,
-                              const void *const *keys, const size_t *key_lens,
-                              size_t count,
-                              uint8_t **out_vals, size_t *out_lens,
-                              CbtreeStatus *out_statuses) {
-    if (!db || !out_vals || !out_statuses) return CBTREE_ERR_INVALID_ARG;
-    if (count == 0) return CBTREE_OK;
-    if (!keys || !key_lens) return CBTREE_ERR_INVALID_ARG;
+/* Keys per get_batch_chunk(): every wave rescans all cursors of a chunk, and the chunk holds one
+ * EBR guard throughout, so large batches are split (a wave still issues up to 64 reads). */
+#define CBTREE_GET_BATCH_CHUNK 256
 
-    BtGetBatchCursor stack_cur[64];
-    BtGetBatchCursor *cur = (count <= 64) ? stack_cur : malloc(count * sizeof(BtGetBatchCursor));
-    if (!cur) return CBTREE_ERR_NOMEM;
+static CbtreeStatus get_batch_chunk(CbtreeDB *db,
+                                    const void *const *keys, const size_t *key_lens,
+                                    size_t count,
+                                    uint8_t **out_vals, size_t *out_lens,
+                                    CbtreeStatus *out_statuses) {
+    BtGetBatchCursor cur[CBTREE_GET_BATCH_CHUNK];
 
     BtPager *p = db->pager;
     size_t remaining = 0;
@@ -8482,10 +8493,7 @@ CbtreeStatus cbtree_get_batch(CbtreeDB *db,
             remaining++;
         }
     }
-    if (remaining == 0) {
-        if (cur != stack_cur) free(cur);
-        return CBTREE_OK;
-    }
+    if (remaining == 0) return CBTREE_OK;
 
     const size_t max_wave = 64;
     BtGetBatchMiss misses[64];
@@ -8778,6 +8786,7 @@ CbtreeStatus cbtree_get_batch(CbtreeDB *db,
                         uint32_t max_sub = tls->ring.entries > 1 ? tls->ring.entries - 1 : 1;
                         size_t m = 0;
                         bool ring_ok = true;
+                        uint32_t in_flight = 0;
                         while (m < miss_cnt && ring_ok) {
                             uint32_t sq_tail = atomic_load_explicit((_Atomic uint32_t *)tls->ring.sq_tail, memory_order_relaxed);
                             uint32_t sq_mask = *tls->ring.sq_mask;
@@ -8806,12 +8815,33 @@ CbtreeStatus cbtree_get_batch(CbtreeDB *db,
                             }
                             if (submitted > 0) {
                                 atomic_store_explicit((_Atomic uint32_t *)tls->ring.sq_tail, sq_tail, memory_order_release);
-                                if (bt_uring_submit_reads(&tls->ring, submitted, ures, miss_cnt) != 0) {
+                                if (bt_uring_submit_reads(&tls->ring, submitted, ures, miss_cnt, &in_flight) != 0) {
                                     ring_ok = false;
                                 }
                             }
                         }
-                        if (ring_ok) {
+                        if (!ring_ok) {
+                            /* Unusable ring (it may still hold unsubmitted SQEs): drop it for this
+                             * thread. Reads still in flight may land in the slab later, so abandon
+                             * (leak) it and read this wave into a fresh one. */
+                            bt_uring_destroy(&tls->ring);
+                            if (in_flight > 0) {
+                                if (raw_slab == tls->raw_slab) {
+                                    tls->raw_slab = NULL;
+                                    tls->raw_cap = 0;
+                                } else {
+                                    local_raw_slab = NULL;
+                                }
+                                raw_slab = local_raw_slab = bt_alloc_aligned64(need_slab);
+                                if (!raw_slab) {
+                                    top_st = CBTREE_ERR_NOMEM;
+                                    break;
+                                }
+                                for (size_t k = 0; k < miss_cnt; k++) {
+                                    misses[k].raw = raw_slab + k * (size_t)page_size;
+                                }
+                            }
+                        } else {
                             did_uring = true;
                             for (size_t k = 0; k < miss_cnt; k++) {
                                 if (!misses[k].use_uring) continue;
@@ -8980,8 +9010,37 @@ CbtreeStatus cbtree_get_batch(CbtreeDB *db,
 
     bt_ebr_exit(&p->ebr, ebr_slot);
     free(local_raw_slab);
-    if (cur != stack_cur) free(cur);
+    if (top_st != CBTREE_OK) {
+        for (size_t i = 0; i < count; i++) {
+            if (cur[i].state != 2) out_statuses[i] = top_st; /* never OK without a value */
+        }
+    }
     return top_st;
+}
+
+CbtreeStatus cbtree_get_batch(CbtreeDB *db,
+                              const void *const *keys, const size_t *key_lens,
+                              size_t count,
+                              uint8_t **out_vals, size_t *out_lens,
+                              CbtreeStatus *out_statuses) {
+    if (!db || !out_vals || !out_statuses) return CBTREE_ERR_INVALID_ARG;
+    if (count == 0) return CBTREE_OK;
+    if (!keys || !key_lens) return CBTREE_ERR_INVALID_ARG;
+    CbtreeStatus st = CBTREE_OK;
+    for (size_t off = 0; off < count; off += CBTREE_GET_BATCH_CHUNK) {
+        size_t n = count - off < CBTREE_GET_BATCH_CHUNK ? count - off : CBTREE_GET_BATCH_CHUNK;
+        if (st != CBTREE_OK) {
+            for (size_t i = off; i < off + n; i++) {
+                out_vals[i] = NULL;
+                if (out_lens) out_lens[i] = 0;
+                out_statuses[i] = st;
+            }
+            continue;
+        }
+        st = get_batch_chunk(db, keys + off, key_lens + off, n, out_vals + off,
+                             out_lens ? out_lens + off : NULL, out_statuses + off);
+    }
+    return st;
 }
 
 CbtreeStatus cbtree_delete(CbtreeDB *db, const void *key, size_t key_len, bool *out_deleted) {
