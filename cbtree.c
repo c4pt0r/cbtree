@@ -6764,6 +6764,8 @@ struct CbtreeDB {
     pthread_mutex_t write_mu;
     bool tx_active;
     _Atomic(PutReq *) put_q; /* durable puts queued for combining (LIFO stack) */
+    pthread_mutex_t put_mu;  /* parks waiters of queued puts (never held with write_mu waits) */
+    pthread_cond_t put_cv;   /* broadcast after each combining round and unlock */
 };
 
 /* Takes write_mu for an API call, first deferring to a background checkpointer that is waiting for
@@ -8820,6 +8822,8 @@ CbtreeStatus cbtree_open(const char *db_path, const CbtreeOptions *opts, CbtreeD
     }
     db->pager = pager;
     pthread_mutex_init(&db->write_mu, NULL);
+    pthread_mutex_init(&db->put_mu, NULL);
+    pthread_cond_init(&db->put_cv, NULL);
     if (!pager->opts.read_only && !pager->opts.disable_background_checkpoint && pager->wal_alt &&
         pager->wal_alt->fd >= 0) {
         pager->write_mu = &db->write_mu;
@@ -8851,6 +8855,8 @@ CbtreeStatus cbtree_close(CbtreeDB *db) {
     pthread_mutex_unlock(&db->write_mu);
     db_stop_checkpointer(db);
     pthread_mutex_destroy(&db->write_mu);
+    pthread_cond_destroy(&db->put_cv);
+    pthread_mutex_destroy(&db->put_mu);
     bt_pager_close(db->pager);
     free(db);
     return CBTREE_OK;
@@ -9052,10 +9058,18 @@ static CbtreeStatus put_locked(CbtreeDB *db, const void *key, size_t key_len, co
     return st;
 }
 
+/* Wakes every parked put waiter (some are done, the others may take write_mu now). */
+static void put_wake_waiters(CbtreeDB *db) {
+    pthread_mutex_lock(&db->put_mu);
+    pthread_cond_broadcast(&db->put_cv);
+    pthread_mutex_unlock(&db->put_mu);
+}
+
 /* Caller holds write_mu: runs the queued puts, oldest first (a few rounds of arrivals, so one
- * holder cannot keep write_mu indefinitely). */
+ * holder cannot keep write_mu indefinitely; none once the checkpointer is waiting for it). */
 static void put_combine_locked(CbtreeDB *db) {
     for (int round = 0; round < 4; round++) {
+        if (round > 0 && atomic_load_explicit(&db->pager->ckpt_lock_wait, memory_order_relaxed)) return;
         PutReq *list = atomic_exchange_explicit(&db->put_q, NULL, memory_order_acquire);
         if (!list) return;
         PutReq *fifo = NULL;
@@ -9072,6 +9086,7 @@ static void put_combine_locked(CbtreeDB *db) {
             atomic_store_explicit(&fifo->done, 1, memory_order_release);
             fifo = nx;
         }
+        put_wake_waiters(db); /* completed puts return without waiting for write_mu */
     }
 }
 
@@ -9105,17 +9120,34 @@ CbtreeStatus cbtree_put(CbtreeDB *db, const void *key, size_t key_len, const voi
             r.next = head;
         } while (!atomic_compare_exchange_weak_explicit(&db->put_q, &head, &r, memory_order_release,
                                                         memory_order_relaxed));
+        /* A waiter never sleeps on write_mu: its put may complete (and become visible) while a
+         * later holder keeps write_mu, and the call must then return at once. It parks on put_cv
+         * instead, which combiners broadcast; the timed wait covers write_mu being released by
+         * holders that do not combine (transactions, checkpoints). */
+        long park_ns = 50000;
         for (int spin = 0; !atomic_load_explicit(&r.done, memory_order_acquire); spin++) {
             if (!atomic_load_explicit(&db->pager->ckpt_lock_wait, memory_order_relaxed) &&
                 pthread_mutex_trylock(&db->write_mu) == 0) {
                 put_combine_locked(db);
                 pthread_mutex_unlock(&db->write_mu);
+                put_wake_waiters(db);
+                park_ns = 50000;
             } else if (spin < 256) {
                 CBTREE_CPU_RELAX();
             } else {
-                db_write_lock(db);
-                put_combine_locked(db);
-                pthread_mutex_unlock(&db->write_mu);
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += park_ns;
+                if (ts.tv_nsec >= 1000000000L) {
+                    ts.tv_sec++;
+                    ts.tv_nsec -= 1000000000L;
+                }
+                pthread_mutex_lock(&db->put_mu);
+                if (!atomic_load_explicit(&r.done, memory_order_acquire)) {
+                    (void)pthread_cond_timedwait(&db->put_cv, &db->put_mu, &ts);
+                }
+                pthread_mutex_unlock(&db->put_mu);
+                if (park_ns < 2000000) park_ns *= 2;
             }
         }
         st = r.st;
