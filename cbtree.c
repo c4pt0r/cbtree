@@ -911,7 +911,8 @@ typedef struct {
     size_t write_buf_cap;
     int64_t prealloc_end;   /* Preallocated extent boundary (fallocate) */
     uint32_t prealloc_chunk;/* >0 => fixed-i_size overwrite mode for NVMe RWF_DSYNC */
-    bool no_sync;           /* disable_sync: no fdatasync ever, so extents need not be zero-filled */
+    bool no_sync;           /* disable_sync: zero-filled chunks are not fsynced */
+    bool prealloc_failed;   /* fallocate unsupported or failing: stop retrying on every append */
 
     /* Group commit synchronization (allows concurrent writers to share one fdatasync) */
     _Atomic uint64_t written_lsn;
@@ -1573,28 +1574,40 @@ static void wal_ensure_prealloc(BtWAL *w, int64_t need_end) {
         int64_t chunk = (int64_t)w->prealloc_chunk;
         int64_t target = ((need_end + chunk - 1) / chunk) * chunk;
         int64_t old_end = w->prealloc_end;
+        if (w->prealloc_failed) return;
         if (fallocate(w->fd, 0, 0, (off_t)target) == 0) {
             /* Zero-filling turns the unwritten extents into written ones, so a later fdatasync over
-             * them commits no extent conversion. Without fdatasync (disable_sync) that is wasted
-             * I/O: unwritten extents read as zeros, which recovery treats like written zeros. */
-            if (!w->no_sync) {
-                /* Materialize written extents ONLY past max(old_end, valid_end): never overwrite live WAL! */
-                int64_t zoff = old_end > w->valid_end ? old_end : w->valid_end;
-                if (zoff < (int64_t)CBTREE_WAL_HEADER_SIZE) zoff = (int64_t)CBTREE_WAL_HEADER_SIZE;
-                size_t zcap = 1024U * 1024U;
-                uint8_t *zbuf = calloc(1, zcap);
-                const uint8_t *zsrc = zbuf ? zbuf : g_zero_page;
-                if (!zbuf) zcap = sizeof(g_zero_page);
-                while (zoff < target) {
-                    size_t len = (size_t)(target - zoff);
-                    if (len > zcap) len = zcap;
-                    if (bt_pwrite_full(w->fd, zsrc, len, (off_t)zoff) != 0) break;
-                    zoff += (int64_t)len;
+             * them commits no extent conversion. It is done even without durability (disable_sync):
+             * recovery never zero-fills, so extents left unwritten would slow every later durable
+             * session of these files. Only the fsync is skipped then. */
+            /* Materialize written extents ONLY past max(old_end, valid_end): never overwrite live WAL! */
+            int64_t zoff = old_end > w->valid_end ? old_end : w->valid_end;
+            if (zoff < (int64_t)CBTREE_WAL_HEADER_SIZE) zoff = (int64_t)CBTREE_WAL_HEADER_SIZE;
+            size_t zcap = 1024U * 1024U;
+            uint8_t *zbuf = calloc(1, zcap);
+            const uint8_t *zsrc = zbuf ? zbuf : g_zero_page;
+            if (!zbuf) zcap = sizeof(g_zero_page);
+            bool ok = true;
+            while (zoff < target) {
+                size_t len = (size_t)(target - zoff);
+                if (len > zcap) len = zcap;
+                if (bt_pwrite_full(w->fd, zsrc, len, (off_t)zoff) != 0) {
+                    ok = false;
+                    break;
                 }
-                free(zbuf);
-                (void)fsync(w->fd);
+                zoff += (int64_t)len;
+            }
+            free(zbuf);
+            /* This fsync also flushes earlier, not yet durable frames of the file: a failure may
+             * have consumed the error a later fdatasync of theirs would report (fsyncgate). */
+            if (ok && !w->no_sync && fsync(w->fd) != 0) ok = false;
+            if (!ok) {
+                wal_poison(w);
+                return;
             }
             w->prealloc_end = target;
+        } else {
+            w->prealloc_failed = true;
         }
     } else {
         int64_t chunk = 1024 * 1024;
@@ -4186,8 +4199,12 @@ static CbtreeStatus normalize_options(const CbtreeOptions *raw, CbtreeOptions *o
      * blocks within a fixed file size, so a durable commit's fdatasync flushes data only. A WAL grown
      * by appending changes the file size on every commit, and each fdatasync also commits that
      * metadata through the filesystem journal (about 4x the latency on ext4). */
+#if CBTREE_HAVE_LINUX_NVME
     if (o.wal_prealloc_bytes == 0) o.wal_prealloc_bytes = CBTREE_DEFAULT_WAL_PREALLOC;
     else if (o.wal_prealloc_bytes == CBTREE_WAL_PREALLOC_NONE) o.wal_prealloc_bytes = 0;
+#else
+    o.wal_prealloc_bytes = 0; /* no fallocate: preallocation would only keep the WAL from shrinking */
+#endif
 
     if (o.ebr_reclaim_threshold == 0) o.ebr_reclaim_threshold = CBTREE_DEFAULT_EBR_RECLAIM_THRESH;
     else if (o.ebr_reclaim_threshold > 4096) return CBTREE_ERR_INVALID_ARG;
@@ -4269,6 +4286,22 @@ static CbtreeStatus pager_recover_wal_pair(BtPager *p, const BtMetaPage *db_meta
     return CBTREE_OK;
 }
 
+/* bt_wal_reset() at open, after recovery decided the WAL is not live. A preallocated WAL keeps its
+ * body across a reset, which is only safe if no frame in it can carry `new_salt` or a later salt:
+ * true when its header's salt is below `new_salt` (a database's salts only grow), not when the
+ * header is unreadable or the file belongs to another timeline (a deleted database's WAL, a backup
+ * restored next to a newer WAL). Recovery would chain new frames into those, so the body goes. */
+static CbtreeStatus pager_reset_wal_on_open(BtPager *p, uint32_t page_size, uint64_t new_salt, bool had_header) {
+    BtWAL *w = p->wal;
+    if (w->prealloc_chunk > 0 && (!had_header || w->salt >= new_salt)) {
+        if (ftruncate(w->fd, 0) != 0) return CBTREE_ERR_IO;
+        w->prealloc_end = 0;
+        w->valid_end = 0;
+        w->stale_tail = false;
+    }
+    return bt_wal_reset(w, page_size, new_salt, !p->opts.disable_sync);
+}
+
 static CbtreeStatus pager_init_or_recover(BtPager *p, uint32_t explicit_page_size) {
     struct stat st;
     if (fstat(p->db_fd, &st) != 0) return CBTREE_ERR_IO;
@@ -4319,7 +4352,7 @@ static CbtreeStatus pager_init_or_recover(BtPager *p, uint32_t explicit_page_siz
         if (!p->opts.disable_sync) {
             if (fsync(p->db_fd) != 0) return CBTREE_ERR_IO;
         }
-        CbtreeStatus rst = bt_wal_reset(p->wal, ps, p->meta.checkpoint_epoch + 1, !p->opts.disable_sync);
+        CbtreeStatus rst = pager_reset_wal_on_open(p, ps, p->meta.checkpoint_epoch + 1, has_wal);
         if (rst == CBTREE_OK && !p->opts.disable_sync) {
             sync_parent_dir(p->db_path);
         }
@@ -4354,7 +4387,7 @@ static CbtreeStatus pager_init_or_recover(BtPager *p, uint32_t explicit_page_siz
             p->meta = db_meta;
             p->page_size = db_meta.page_size;
             if (!p->opts.read_only) {
-                CbtreeStatus rst = bt_wal_reset(p->wal, p->page_size, p->meta.checkpoint_epoch + 1, !p->opts.disable_sync);
+                CbtreeStatus rst = pager_reset_wal_on_open(p, p->page_size, p->meta.checkpoint_epoch + 1, has_wal);
                 if (rst != CBTREE_OK) return rst;
             } else {
                 wal_clear_mem(p->wal); /* superseded epoch: neither overlay nor replay it */
@@ -4394,7 +4427,7 @@ static CbtreeStatus pager_init_or_recover(BtPager *p, uint32_t explicit_page_siz
         p->page_size = db_meta.page_size;
         if (!has_wal || p->wal->salt != p->meta.checkpoint_epoch + (fz ? 2 : 1)) {
             if (!p->opts.read_only) {
-                CbtreeStatus rst = bt_wal_reset(p->wal, p->page_size, p->meta.checkpoint_epoch + 1, !p->opts.disable_sync);
+                CbtreeStatus rst = pager_reset_wal_on_open(p, p->page_size, p->meta.checkpoint_epoch + 1, has_wal);
                 if (rst != CBTREE_OK) return rst;
             } else {
                 wal_clear_mem(p->wal); /* e.g. stale logical batches of another epoch */
@@ -5924,7 +5957,13 @@ static void pager_ckpt_wait_idle(BtPager *p) {
  * stale, so recovery ignores it either way). A preallocated file keeps its extent. */
 static void pager_recycle_spare(BtPager *p) {
     BtWAL *b = p->wal_alt;
-    if (!b || b->fd < 0 || b->prealloc_chunk > 0) return;
+    if (!b || b->fd < 0) return;
+    if (b->prealloc_chunk > 0) {
+        /* Keep the extent but drop the header, so the file never again looks like a live WAL
+         * (e.g. next to a db file restored from an older backup). */
+        (void)bt_pwrite_full(b->fd, g_zero_page, CBTREE_WAL_HEADER_SIZE, 0);
+        return;
+    }
     if (ftruncate(b->fd, 0) == 0) {
         b->prealloc_end = 0;
         b->valid_end = 0;
