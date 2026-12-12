@@ -9941,6 +9941,21 @@ typedef struct {
  * EBR guard throughout, so large batches are split (a wave still issues up to 64 reads). */
 #define CBTREE_GET_BATCH_CHUNK 256
 
+/* Caller holds cache_mu: true iff missed page `id` should not be cached (see pager_admit_locked).
+ * Like the point-read fast path, a miss whose sketch estimate does not beat the last victim's
+ * (admit_floor) is rejected without searching for a victim under the lock; every 64th such miss
+ * of a thread takes the full decision so the floor stays fresh. */
+static bool get_batch_reject_locked(BtPager *p, CbtreePageID id) {
+    if (!p->freq) return false;
+    static _Thread_local uint32_t tl_resample_batch;
+    uint32_t f = freq_bump(p, id);
+    if (p->cache.count >= p->cache.cap && (++tl_resample_batch & 63U) &&
+        f <= atomic_load_explicit(&p->admit_floor, memory_order_relaxed) + CBTREE_ADMIT_MARGIN) {
+        return true;
+    }
+    return !pager_admit_locked(p, id, f);
+}
+
 /* Answers every key of the wave waiting on leaf image `m->raw` (a private copy, verified and
  * validated) without decoding or caching it, like a point read-through. Results are staged and
  * only published if every key resolves inline; otherwise the page takes the decode path. */
@@ -10323,7 +10338,7 @@ static CbtreeStatus get_batch_chunk(CbtreeDB *db,
                     .io_st = CBTREE_OK,
                     .use_uring = !in_mmap,
                     .uring_res = -1,
-                    .raw_ok = pid != CBTREE_META_PAGE_ID && !pager_admit_locked(p, pid, 0),
+                    .raw_ok = pid != CBTREE_META_PAGE_ID && get_batch_reject_locked(p, pid),
                     .src0 = atomic_load_explicit(&p->src_seq, memory_order_relaxed),
                 };
                 if (!in_mmap) uring_cnt++;
@@ -10474,6 +10489,17 @@ static CbtreeStatus get_batch_chunk(CbtreeDB *db,
                                                             p->opts.leaf_arena_headroom,
                                                             &misses[m].decoded);
                     }
+                }
+
+                /* All misses answered from their images: nothing to cache. Cursors still waiting
+                 * were beyond this wave's cap and keep their node for the next wave. */
+                bool all_raw = true;
+                for (size_t m = 0; m < miss_cnt && all_raw; m++) all_raw = misses[m].raw_done;
+                if (all_raw) {
+                    for (size_t i = 0; i < count; i++) {
+                        if (cur[i].state == 1) cur[i].state = 0;
+                    }
+                    continue;
                 }
 
                 /* Phase C: Batch-insert decoded nodes into cache under ONE cache_mu lock & advance cursors.
