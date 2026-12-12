@@ -17,7 +17,7 @@ cbtree/
 ├── examples/
 │   ├── redis_server.c       # Multi-threaded RESP2 server (cbtree-redis)
 │   ├── bench_cbtree.c       # Parameterized micro & durability benchmark
-│   ├── test_cbtree.c        # 55 unit, crash, concurrency & API tests
+│   ├── test_cbtree.c        # 56 unit, crash, concurrency & API tests
 │   └── chaos_cbtree.c       # 5 chaos fault-injection suites
 └── proofs/
     └── CbtreeProofs.lean    # Lean 4.33.1 machine-checked safety proofs
@@ -27,9 +27,10 @@ cbtree/
 
 ## 2. On-Disk Storage Formats
 
-A database at `<path>` consists of up to three files:
+A database at `<path>` consists of up to four files:
 - `<path>`: Main fixed-size page file (page size configurable from `256 B` to `65536 B`, default `4096 B`).
 - `<path>.wal`: Dual-mode Write-Ahead Log (`WALF` physical frames + `WALL` logical batches).
+- `<path>.wal-old`: Second WAL file for background checkpoints (§5.3): the frozen WAL while a checkpoint flushes it, otherwise a spare (truncated, or keeping its preallocated extent). Created on read-write opens unless `disable_background_checkpoint` is set.
 - `<path>.dw`: Transient Doublewrite file created during checkpoints and unlinked upon completion.
 
 ### 2.1 Common Page Header (32 Bytes)
@@ -79,7 +80,7 @@ Offset  Size  Field           Description
 +-----------------------------------------------------------------------+
 ```
 
-- **Salt-Epoch Binding:** Every WAL header and frame carries `salt = meta.checkpoint_epoch + 1`. Stale frames left over in a preallocated WAL file from earlier epochs fail the `salt` check and stop replay deterministically.
+- **Salt-Epoch Binding:** Every WAL header and frame carries `salt = meta.checkpoint_epoch + 1`. Stale frames left over in a preallocated WAL file from earlier epochs fail the `salt` check and stop replay deterministically. While a background checkpoint flushes the frozen WAL (salt `E+1`), writers append to the other file under salt `E+2`. Salts only grow, so the two files are told apart by salt alone (§5.3).
 - **Extent Preallocation (`wal_prealloc_bytes`):** On first allocation, `fallocate` + zero-write converts the WAL file into allocated written extents so `fdatasync` does not trigger ext4 `jbd2` `i_size` metadata journaling. Reopening does not rewrite the extent (see §5.3, stale tail).
 - **Index packing:** the in-memory WAL index stores `offset (47 bits) | compact length << 47`; bit 63 must stay clear because negative values mark empty slots (frames of 32 KiB or more were invisible with the former `<< 48` layout).
 
@@ -132,10 +133,13 @@ When a flat leaf is retired and later freed by EBR (`ebr_free_node_cb`), its sla
 To guarantee deadlock freedom, mutexes are strictly ordered:
 
 ```text
-db->write_mu  (serializes all mutating transactions & checkpoints)
+db->write_mu  (serializes all mutating transactions, synchronous checkpoints & WAL rotation)
    └──> pager->cache_mu  (short critical sections: LRU, swizzle install, WAL index, EBR retire)
            └──> wal->sync_mu  (Group Commit leader election & fdatasync coordination)
+pager->ckpt_mu  (leaf lock: background checkpointer requests, busy flag, write_mu hand-off)
 ```
+
+The background checkpointer thread takes `write_mu` only to rotate the WAL and marks itself busy before releasing it; it never takes `write_mu` again during that checkpoint. A `write_mu` holder that needs a full checkpoint can therefore wait for it to go idle without deadlocking. Since pthread mutexes are not fair, a tight writer loop could keep the checkpointer from ever getting `write_mu`. So while the checkpointer waits for it (`ckpt_lock_wait`), new writers defer in `db_write_lock()`.
 
 Readers (`cbtree_get`, `cbtree_get_into`, `cbtree_scan`, `cbtree_prefix_scan`) **never acquire `write_mu`** and only acquire `cache_mu` on cache/swizzle misses.
 
@@ -213,7 +217,7 @@ A lock-free reader may hold a node that is no longer the current version of its 
 ### 5.1 Single Write vs Batch Write
 
 - **`cbtree_put()`**: Uses a swizzled fast path when the target leaf is flat and does not split (`bt_node_cow_flat_leaf` + `try_flat_leaf_put`), appending a compact `WALF` frame and publishing directly. Falls back to `BtTxState` for splits/overflows.
-- **WAL ordering rule:** within one epoch, physical `WALF` frames must never follow logical `WALL` records, because recovery applies the WALF overlay first and then replays WALL. While logical dirty pages exist, `cbtree_put()` and `cbtree_delete()` therefore stay on the logical path (`cbtree_put_batch(…, 1)` / `logical_delete_locked`) instead of checkpointing. Only explicit transactions and overflow values (which need physical frames) checkpoint first.
+- **WAL ordering rule:** within one epoch, physical `WALF` frames must never follow logical `WALL` records, because recovery applies the WALF overlay first and then replays WALL. The same holds across a WAL rotation: frozen logical-dirty pages count as dirty until their background checkpoint publishes. While logical dirty pages exist, `cbtree_put()` and `cbtree_delete()` therefore stay on the logical path (`cbtree_put_batch(…, 1)` / `logical_delete_locked`) instead of checkpointing. Only explicit transactions and overflow values (which need physical frames) checkpoint first.
 - **`cbtree_put_batch()`**:
   1. If any value requires overflow pages, executes inside a single `cbtree_begin`/`cbtree_tx_commit` transaction.
   2. Otherwise, for `count > 512`, performs a stable 2-pass 16-bit radix sort on key prefixes (`items[0..511]` are stack-allocated for smaller batches).
@@ -224,7 +228,7 @@ A lock-free reader may hold a node that is no longer the current version of its 
      - `tx_unflatten_node` + `tree_put_ex` fallback only when a leaf splits.
   5. If the resulting dirty pages would exceed `cache.cap`, commits them as one physical `WALF` transaction instead (after a checkpoint if logical dirty pages exist). The integer parent hints stashed in `swizzle_parent` are cleared before nodes enter the cache.
   6. Otherwise does every allocation the publish needs first (`bt_tx_state_prepare_logical`: cache-ready copies of non-flat nodes, `logical_dirty` capacity, over-commit cache entries), so an OOM fails the batch with nothing logged; then appends a single `WALL` logical batch frame and publishes dirty flat leaves zero-copy into the LRU cache (`bt_tx_state_publish_logical`, which cannot fail), re-swizzling parents via integer `hint_parent_id` lookup, and records dirty IDs in `logical_dirty`. The single-key fast path marks the page dirty, appends the WALL record and publishes in **one** `cache_mu` section, so a reader can never evict the new page as clean in between.
-  7. Checkpoints when the dirty set reaches 3/4 of the cache **or** the WAL reached `auto_checkpoint_frames` (each WALL record counts as one frame), so rewriting a small hot set cannot grow the WAL without bound.
+  7. Requests a checkpoint when the WAL reached `auto_checkpoint_frames` (each WALL record counts as one frame), so rewriting a small hot set cannot grow the WAL without bound, or when the dirty set since the last rotation reaches 1/2 of the cache. The request goes to the background checkpointer (§5.3). The writer checkpoints synchronously itself only as backpressure: when the dirty set (frozen + current) reaches 3/4 of the cache, or when the WAL reaches 4x the limit (2x while a background checkpoint is already running).
   8. Releases `write_mu` and calls `bt_wal_wait_durable(wal, next_lsn)` if `!disable_sync`.
 
 ### 5.2 Adaptive WAL Group Commit (`bt_wal_wait_durable`)
@@ -236,13 +240,36 @@ When multiple threads wait for durability (`target_lsn > durable_lsn`):
 
 ### 5.3 Checkpoint & Crash Recovery State Machine
 
+Automatic checkpoints run on a background thread, one per read-write handle (`disable_background_checkpoint` turns it off). Writers keep committing while it flushes, because the WAL **rotates** between two files.
+
 ```text
-Checkpoint (under write_mu; cache_mu only in steps 1 and 5):
-  1. [cache_mu] Snapshot the dirty set: every page in wal->index U logical_dirty, with its image
-     source (the cached node of a logical-dirty page, else its WAL frame offset).
-  2. Write dirty pages sequentially to <db>.dw + fdatasync(<db>.dw).
-  3. Flush dirty pages to <db> in parallel via native io_uring (QD=64) + fdatasync(<db>).
-  4. Encode & write Meta Page (checkpoint_epoch += 1, checkpoint_lsn = last_lsn) + RWF_DSYNC.
+Background checkpoint (checkpointer thread; write_mu only for rotation):
+  1. [write_mu] Rotate (pager_rotate_wal_locked):
+     a. [cache_mu] Snapshot the dirty set: every page in wal->index U logical_dirty, with its image
+        source (the cached node of a logical-dirty page, else its WAL frame offset). An EBR guard,
+        entered before the snapshot, keeps the snapshotted nodes alive.
+     b. Write the spare file's header with salt = active salt + 1, fdatasync it.
+     c. Become the group-commit leader; fdatasync the active file if frames are not yet durable.
+     d. [cache_mu] Mark every logical-dirty page frozen, swap the two files' state (fd, salt, index,
+        frame bookkeeping) so p->wal stays the active handle, and set p->wal_frozen.
+     e. renameat2(RENAME_EXCHANGE) so <db>.wal names the active file (cosmetic: recovery goes by salt).
+  2. Encode every page image into <db>.dw (when logical pages exist) + fdatasync, then leave the EBR
+     guard. Writers may replace frozen nodes from here on.
+  3. Flush the pages to <db> (from the doublewrite image or the frozen WAL) via io_uring + fdatasync.
+  4. Write the Meta Page (rotation-time meta, checkpoint_epoch = frozen salt) + RWF_DSYNC.
+  5. [cache_mu] Publish: checkpoint epoch/LSN, remap db_mmap, drop logical-dirty pages still marked
+     frozen (pages dirtied again since stay dirty), clear the frozen WAL (p->wal_frozen = NULL).
+  6. unlink(<db>.dw); truncate the frozen file, which becomes the spare.
+  Readers resolve pages to the cache, then the active WAL, then the frozen WAL, then <db>. A frozen
+  page never resolves to <db> while it is overwritten. While frozen logical-dirty pages exist,
+  physical writes stay on the logical path, so WALF never follows WALL in a later epoch either.
+
+Synchronous checkpoint (cbtree_checkpoint, transactions, backup, compaction, cache pressure; under
+write_mu; cache_mu only in steps 1 and 5):
+  0. Wait for a running background checkpoint to finish.
+  1. [cache_mu] Snapshot the dirty set (active WAL, a frozen WAL left by a failed background run or
+     by recovery, and logical_dirty).
+  2-4. Doublewrite, flush, Meta Page (checkpoint_epoch = active salt) as above.
   5. [cache_mu] Publish meta, remap db_mmap, clear logical_dirty, shrink any No-Steal cache
      over-commit, clear the in-memory WAL index (wal_reset_mem: readers now resolve to <db>).
   6. Rewrite the WAL header with new salt = epoch + 1, truncate / keep prealloc, fsync (wal_reset_file).
@@ -255,19 +282,33 @@ Checkpoint (under write_mu; cache_mu only in steps 1 and 5):
 Fail-stop: any failed fsync / RWF_DSYNC write (WAL, DB, DW, meta) or DB page write poisons the handle
 (`wal->io_failed`). Every mutating API and checkpoint then returns CBTREE_ERR_IO before touching
 state, because a later fsync could falsely succeed after the kernel dropped dirty pages. Reads keep
-working; reopen to recover from the WAL.
+working; reopen to recover from the WAL. A rotation that fails after writing the spare header is
+fail-stop too: otherwise a later in-place reset could give both files the same salt.
 
 Recovery on cbtree_open():
   1. If <db>.dw exists and has valid magic/checksum -> replay <db>.dw into <db> + fdatasync, unlink <db>.dw.
-  2. Read Meta Page -> obtain checkpoint_epoch, checkpoint_lsn.
-  3. Scan <db>.wal with expected salt = checkpoint_epoch + 1:
-     - WALF frames: validate CRC32 & commit boundary; index latest physical page offsets.
-     - WALL frames: validate CRC32 & LSN > checkpoint_lsn; replay logical KV batches into B+Tree.
+  2. Read Meta Page -> obtain checkpoint_epoch E, checkpoint_lsn.
+  3. Classify the two WAL files by header salt, regardless of name: salt E+1 is the live WAL. A
+     crash during a background checkpoint also leaves salt E+2 (the active file) next to it; then
+     E+1 is the frozen WAL and both are replayed, E+1 first. An E+2 file without the E+1 file is
+     CBTREE_ERR_CORRUPT_WAL. Files with other salts are stale.
+  4. Scan each live WAL with its salt:
+     - WALF frames: validate CRC32 & commit boundary; index latest physical page offsets (lookups
+       try the E+2 index first).
+     - WALL frames: validate CRC32 & LSN > checkpoint_lsn; replay logical KV batches into B+Tree
+       (all E+1 batches, then E+2). The WAL ordering rule makes this exact: E+2 holds WALF frames
+       only if E+1 holds no logical batch that dirtied pages.
      - Stop at first torn/corrupt/stale-salt frame and truncate the tail. A preallocated tail is
        not zeroed (that cost O(prealloc) on every open): frames with the current salt may still
        follow the stop point, so cbtree_open() runs one checkpoint, which moves to a new salt and
        makes the whole old tail permanently invalid (wal->stale_tail).
+  5. With two live WALs, cbtree_open() runs one synchronous checkpoint (read-write) or keeps both
+     overlaid in memory (read_only).
+  WAL meta frames written while a background checkpoint ran carry an older checkpoint epoch, so the
+  db file's epoch is authoritative.
 ```
+
+Tests reach each crash point with a hidden hook (`cbtree_test_ckpt_hook`, stages: after rotation, before the meta write, after publish) that copies the files while writers keep running, then recover the copy.
 
 ---
 
@@ -289,14 +330,15 @@ Recovery on cbtree_open():
 - **Mixed Atomic WriteBatch:** `cbtree_batch_new`, `cbtree_batch_put`, `cbtree_batch_delete`, `cbtree_batch_count`, `cbtree_batch_clear`, `cbtree_batch_commit` (single compact `WALL` logical WAL frame supporting both `PUT` and `DELETE`), `cbtree_batch_free`.
 - **Bidirectional Pull Iterator & Callback Scans:** `cbtree_iter_new`, `cbtree_iter_seek_first`, `cbtree_iter_seek_last`, `cbtree_iter_seek`, `cbtree_iter_next`, `cbtree_iter_prev`, `cbtree_iter_valid`, `cbtree_iter_key`, `cbtree_iter_val`, `cbtree_iter_free`, plus `cbtree_scan` and `cbtree_prefix_scan`.
 - **Explicit Transactions:** `cbtree_begin` (blocks on `write_mu`), `cbtree_try_begin` (non-blocking), `cbtree_tx_put`, `cbtree_tx_get`, `cbtree_tx_delete`, `cbtree_tx_scan`, `cbtree_tx_prefix_scan`, `cbtree_tx_commit`, `cbtree_tx_rollback`.
-- **Maintenance & Operations:** `cbtree_checkpoint`, `cbtree_sync`, `cbtree_backup` (atomic crash-consistent standalone copy; a read-only handle also copies the WAL, since it cannot checkpoint, and stale `<dst>.wal`/`.dw` files are removed), `cbtree_compact` (online space reclamation & file shrinking), `cbtree_verify`, `cbtree_stats`, `cbtree_wal_info`, `cbtree_dump_tree`.
+- **Maintenance & Operations:** `cbtree_checkpoint` (synchronous: waits for a background checkpoint, then flushes everything), `cbtree_sync`, `cbtree_backup` (atomic crash-consistent standalone copy; a read-only handle also copies the WAL(s), since it cannot checkpoint, and stale `<dst>.wal`/`.wal-old`/`.dw` files are removed), `cbtree_compact` (online space reclamation & file shrinking), `cbtree_verify`, `cbtree_stats`, `cbtree_wal_info`, `cbtree_dump_tree`.
 
 Key tuning knobs in `CbtreeOptions`:
 - `page_size`: Page size in bytes (`256..65536`, power of 2, `0` => `4096` on create / auto-detect on reopen).
 - `cache_size`: LRU page cache capacity in pages (default `256`).
 - `auto_checkpoint_frames`: WAL frame threshold for automatic checkpointing (default `1000`).
+- `disable_background_checkpoint`: Runs automatic checkpoints inline on the committing writer instead of on the background checkpointer thread (default `false`).
 - `wal_prealloc_bytes`: Preallocated WAL extent size in bytes (e.g., `32 MiB`–`64 MiB` for optimal NVMe `--sync` latency).
-- `read_only`: Opens an existing DB read-only with a shared `flock(LOCK_SH | LOCK_NB)`; mutating APIs return `CBTREE_ERR_READ_ONLY` (default `false`). A WAL from a superseded epoch is ignored (neither overlaid nor replayed). If a valid `<db>.dw` newer than the meta exists (a checkpoint crashed mid-flush, so the file may hold torn pages), the open fails with `CBTREE_ERR_READ_ONLY`: open it read-write once to finish recovery.
+- `read_only`: Opens an existing DB read-only with a shared `flock(LOCK_SH | LOCK_NB)`; mutating APIs return `CBTREE_ERR_READ_ONLY` (default `false`). A WAL from a superseded epoch is ignored (neither overlaid nor replayed). If a valid `<db>.dw` newer than the meta exists (a checkpoint crashed mid-flush, so the file may hold torn pages), the open fails with `CBTREE_ERR_READ_ONLY`: open it read-write once to finish recovery. Two live WALs (a crash during a background checkpoint) are overlaid in memory.
 - `disable_sync`: Skips `fdatasync` on commit (survives process `SIGKILL` via OS page cache, does not survive power loss; call `cbtree_sync()` to flush on demand; default `false`).
 - `disable_pointer_swizzling`: Disables atomic pointer swizzling (diagnostic/testing flag; default `false`).
 
@@ -317,7 +359,7 @@ Application developers integrating `cbtree` should be aware of the following rem
 
 ### 8.3 Write & Concurrency Constraints
 - **Single-writer serialization & explicit transaction rules:** Mutating operations (`put`, `put_batch`, `batch_commit`, `delete`, `begin`, `compact`) serialize on `db->write_mu`. `cbtree_begin()` holds `write_mu` until `cbtree_tx_commit()` or `cbtree_tx_rollback()` (so concurrent writer threads block until the transaction finishes; use `cbtree_try_begin()` for non-blocking acquire). Do not call auto-commit write APIs on the same thread while holding an open `CbtreeTx` (would self-deadlock), and always commit/rollback on the same thread that called `cbtree_begin()`.
-- **Checkpoint lock scope:** Reads never wait for checkpoint I/O: a checkpoint holds `cache_mu` only to snapshot the dirty set and to publish its result (§5.3). It still runs synchronously on the writer that triggers it (no background checkpointer).
+- **Checkpoint lock scope:** Reads never wait for checkpoint I/O: a checkpoint holds `cache_mu` only to snapshot the dirty set and to publish its result (§5.3). Automatic checkpoints run on a background thread and hold `write_mu` only to rotate the WAL. A writer stalls only when it outruns the checkpointer (backpressure at 3/4 of the cache dirty, or 4x `auto_checkpoint_frames`). Explicit transactions, `cbtree_checkpoint`, backup and compaction still checkpoint synchronously. The checkpoint's work now overlaps the writer instead of pausing it. With 4 readers and a writer at a fixed 100K puts/s (no fsync), measured reads dropped 10–20%; mean write latency fell 18–35% and p999 fell 80–90%. `disable_background_checkpoint` restores inline checkpoints.
 - **Cache sizing vs. logical dirty set:** `cbtree_put_batch()` and `cbtree_batch_commit()` enforce the No-Steal invariant; batches whose size could exceed 75% of `cache_size` automatically route to the atomic `WALF` transactional path. As a last line of defence the cache never evicts an uncheckpointed logical dirty page: if every resident page is dirty (for example when replaying a WAL written with a larger `cache_size`), it temporarily over-commits beyond `cache_size` and shrinks back once pages become clean.
 - **Durability failures are fail-stop:** after any fsync/dsync failure the handle rejects all writes with `CBTREE_ERR_IO` (see §5.3); close and reopen to recover.
 
