@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static void test_put_u32(uint8_t *p, uint32_t v) {
@@ -76,12 +77,16 @@ static void make_temp_db_path(char *out, size_t out_len, const char *name) {
     char wal[600];
     snprintf(wal, sizeof(wal), "%s.wal", out);
     unlink(wal);
+    snprintf(wal, sizeof(wal), "%s.wal-old", out);
+    unlink(wal);
 }
 
 static void cleanup_db_files(const char *path) {
     unlink(path);
     char wal[600];
     snprintf(wal, sizeof(wal), "%s.wal", path);
+    unlink(wal);
+    snprintf(wal, sizeof(wal), "%s.wal-old", path);
     unlink(wal);
 }
 
@@ -652,22 +657,35 @@ static void test_auto_checkpoint(void) {
     char path[512];
     make_temp_db_path(path, sizeof(path), "autockpt");
 
-    CbtreeDB *db = NULL;
-    CbtreeOptions opts = {.page_size = 512, .auto_checkpoint_frames = 20, .disable_sync = true};
-    ASSERT_OK(cbtree_open(path, &opts, &db));
+    for (int bg = 0; bg < 2; bg++) {
+        CbtreeDB *db = NULL;
+        CbtreeOptions opts = {.page_size = 512, .auto_checkpoint_frames = 20, .disable_sync = true,
+                              .disable_background_checkpoint = !bg};
+        ASSERT_OK(cbtree_open(path, &opts, &db));
 
-    for (int i = 0; i < 40; i++) {
-        char k[32];
-        snprintf(k, sizeof(k), "k%03d", i);
-        ASSERT_OK(cbtree_put(db, k, strlen(k), "val", 3));
+        for (int i = 0; i < 40; i++) {
+            char k[32];
+            snprintf(k, sizeof(k), "k%03d", i);
+            ASSERT_OK(cbtree_put(db, k, strlen(k), "val", 3));
+        }
+        CbtreeStats st;
+        ASSERT_OK(cbtree_stats(db, &st));
+        if (bg) {
+            /* Asynchronous: wait for the checkpointer; the WAL stays bounded meanwhile. */
+            ASSERT_TRUE(st.wal_frames < 4 * 20 + 2);
+            for (int spin = 0; spin < 5000 && st.checkpoint_epoch <= 2; spin++) {
+                nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+                ASSERT_OK(cbtree_stats(db, &st));
+            }
+            ASSERT_TRUE(st.checkpoint_epoch > 2);
+        } else {
+            ASSERT_TRUE(st.checkpoint_epoch >= 1);
+            ASSERT_TRUE(st.wal_frames < 20);
+        }
+        verify_db(db, "auto checkpoint");
+
+        ASSERT_OK(cbtree_close(db));
     }
-    CbtreeStats st;
-    ASSERT_OK(cbtree_stats(db, &st));
-    ASSERT_TRUE(st.checkpoint_epoch >= 1);
-    ASSERT_TRUE(st.wal_frames < 20);
-    verify_db(db, "auto checkpoint");
-
-    ASSERT_OK(cbtree_close(db));
     cleanup_db_files(path);
     tests_run++;
 }
@@ -3422,7 +3440,10 @@ static void test_issue19_logical_paths_auto_checkpoint(void) {
     cbtree_batch_free(b);
     CbtreeStats st1;
     ASSERT_OK(cbtree_stats(db, &st1));
-    ASSERT_TRUE(st1.checkpoint_epoch >= st0.checkpoint_epoch + 4);
+    /* 3000 frames at 500 per checkpoint; background checkpoints may each cover more frames
+     * (up to the 4x backpressure bound) when the checkpointer lags. */
+    ASSERT_TRUE(st1.checkpoint_epoch >= st0.checkpoint_epoch + 2);
+    ASSERT_TRUE(st1.wal_frames <= 4 * 500 + 1);
     ASSERT_TRUE(st1.wal_file_bytes < 1024 * 1024);
     ASSERT_OK(cbtree_close(db));
     ASSERT_OK(cbtree_open(path, &opts, &db));
@@ -3786,6 +3807,116 @@ static void test_large_batch_stays_on_logical_wal(void) {
     tests_run++;
 }
 
+/* Issue #24: background checkpoints. A crash can hit while the frozen WAL is being flushed, leaving
+ * two live WAL files (frozen + active) or a half-written db file. The hidden checkpoint hook copies
+ * the files at each crash point while writers keep going; every write acknowledged before the copy
+ * must survive recovery of the copy, read-only (both WALs overlaid) and read-write (folded). */
+extern void (*_Atomic cbtree_test_ckpt_hook)(int stage);
+
+static char g_snap_src[256], g_snap_dst[256];
+static _Atomic int g_snap_stage = 0;
+static _Atomic int g_snap_done = 0;
+static _Atomic uint64_t g_snap_acked = 0;
+static uint64_t g_snap_acked_at_copy = 0;
+
+static void snap_copy(const char *src_db, const char *dst_db, const char *suffix) {
+    char src[300], dst[300];
+    snprintf(src, sizeof(src), "%s%s", src_db, suffix);
+    snprintf(dst, sizeof(dst), "%s%s", dst_db, suffix);
+    unlink(dst);
+    int in = open(src, O_RDONLY);
+    if (in < 0) return;
+    int out = open(dst, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    ASSERT_TRUE(out >= 0);
+    char buf[65536];
+    ssize_t n;
+    while ((n = read(in, buf, sizeof(buf))) > 0) ASSERT_TRUE(write(out, buf, (size_t)n) == n);
+    close(in);
+    close(out);
+}
+
+static void snap_hook(int stage) {
+    if (stage != atomic_load(&g_snap_stage) || atomic_load(&g_snap_done)) return;
+    g_snap_acked_at_copy = atomic_load(&g_snap_acked);
+    /* The active WAL keeps growing: copy it last (a torn tail is what a crash leaves too). */
+    snap_copy(g_snap_src, g_snap_dst, ".dw");
+    snap_copy(g_snap_src, g_snap_dst, "");
+    snap_copy(g_snap_src, g_snap_dst, ".wal-old");
+    snap_copy(g_snap_src, g_snap_dst, ".wal");
+    atomic_store(&g_snap_done, 1);
+}
+
+static void snap_check_keys(const char *path, bool read_only, uint64_t acked, int round) {
+    CbtreeOptions o = {.page_size = 512, .cache_size = 64, .disable_sync = true, .read_only = read_only};
+    CbtreeDB *db = NULL;
+    CbtreeStatus ost = cbtree_open(path, &o, &db);
+    char dw[300];
+    snprintf(dw, sizeof(dw), "%s.dw", path);
+    if (read_only && ost == CBTREE_ERR_READ_ONLY && access(dw, F_OK) == 0) return; /* see issue #16 */
+    ASSERT_OK(ost);
+    for (uint64_t i = 0; i < acked; i++) {
+        char k[32], want[32], got[32];
+        snprintf(k, sizeof(k), "k%06llu", (unsigned long long)i);
+        int wl = snprintf(want, sizeof(want), "v%06llu-%d", (unsigned long long)i, round);
+        size_t gl = 0;
+        CbtreeStatus st = cbtree_get_into(db, k, strlen(k), got, sizeof(got), &gl);
+        if (st != CBTREE_OK || gl != (size_t)wl || memcmp(got, want, gl) != 0) {
+            fprintf(stderr, "bg ckpt round %d (%s): key %s -> %s\n", round, read_only ? "ro" : "rw", k,
+                    cbtree_status_str(st));
+            exit(1);
+        }
+    }
+    verify_db(db, "bg checkpoint crash snapshot");
+    ASSERT_OK(cbtree_close(db));
+}
+
+static void test_issue24_background_checkpoint_crash_points(void) {
+    for (int round = 0; round < 6; round++) {
+        int stage = 1 + round % 3;
+        bool logical = round >= 3;
+        make_temp_db_path(g_snap_src, sizeof(g_snap_src), "bgckpt_src");
+        make_temp_db_path(g_snap_dst, sizeof(g_snap_dst), "bgckpt_dst");
+        char dw[300];
+        snprintf(dw, sizeof(dw), "%s.dw", g_snap_dst);
+        unlink(dw);
+        atomic_store(&g_snap_stage, stage);
+        atomic_store(&g_snap_done, 0);
+        atomic_store(&g_snap_acked, 0);
+        atomic_store(&cbtree_test_ckpt_hook, snap_hook);
+
+        CbtreeOptions o = {.page_size = 512, .cache_size = 64, .auto_checkpoint_frames = 64, .disable_sync = true,
+                           .wal_prealloc_bytes = (round % 2) ? 128 * 1024 : 0};
+        CbtreeDB *db = NULL;
+        ASSERT_OK(cbtree_open(g_snap_src, &o, &db));
+        uint64_t i = 0;
+        for (; i < 200000 && (i < 600 || !atomic_load(&g_snap_done)); i++) {
+            char k[32], v[32];
+            snprintf(k, sizeof(k), "k%06llu", (unsigned long long)i);
+            snprintf(v, sizeof(v), "v%06llu-%d", (unsigned long long)i, round);
+            if (logical) {
+                const void *kp[1] = {k}, *vp[1] = {v};
+                size_t kl[1] = {strlen(k)}, vl[1] = {strlen(v)};
+                ASSERT_OK(cbtree_put_batch(db, kp, kl, vp, vl, 1));
+            } else {
+                ASSERT_OK(cbtree_put(db, k, strlen(k), v, strlen(v)));
+            }
+            atomic_store(&g_snap_acked, i + 1);
+        }
+        ASSERT_TRUE(atomic_load(&g_snap_done));
+        ASSERT_OK(cbtree_close(db));
+        atomic_store(&cbtree_test_ckpt_hook, NULL);
+
+        snap_check_keys(g_snap_dst, true, g_snap_acked_at_copy, round);
+        snap_check_keys(g_snap_dst, false, g_snap_acked_at_copy, round);
+        snap_check_keys(g_snap_dst, false, g_snap_acked_at_copy, round);
+        snap_check_keys(g_snap_src, false, i, round);
+        cleanup_db_files(g_snap_src);
+        cleanup_db_files(g_snap_dst);
+        unlink(dw);
+    }
+    tests_run++;
+}
+
 int main(void) {
     test_crc32_pclmul_matches_reference();
     test_basic_crud_and_validation();
@@ -3842,6 +3973,7 @@ int main(void) {
     test_get_batch_spans_chunks();
     test_get_batch_concurrent_writes_and_compact();
     test_large_batch_stays_on_logical_wal();
+    test_issue24_background_checkpoint_crash_points();
 
     printf("ALL %d CBTREE LIBRARY TESTS PASSED!\n", tests_run);
     return 0;

@@ -86,6 +86,7 @@ typedef struct {
     bool disable_fast_put;           /* true => disable RCU CoW fast-path put */
     bool disable_mmap;               /* true => use pread instead of mmap for DB page reads */
     bool read_only;                  /* true => open existing DB read-only with shared flock() */
+    bool disable_background_checkpoint; /* true => auto-checkpoints run inline on the committing writer */
 } CbtreeOptions;
 
 typedef struct {
@@ -222,7 +223,9 @@ CbtreeStatus cbtree_scan(CbtreeDB *db, const void *start, size_t start_len,
 CbtreeStatus cbtree_prefix_scan(CbtreeDB *db, const void *prefix, size_t prefix_len,
                                 size_t limit, CbtreeScanCallback cb, void *user_data);
 
-/* Maintenance, WAL inspection, backup, compaction, and full structural verification */
+/* Maintenance, WAL inspection, backup, compaction, and full structural verification.
+ * cbtree_checkpoint() is synchronous: it waits for a running background checkpoint, then flushes
+ * everything, so the WAL is empty when it returns. */
 CbtreeStatus cbtree_checkpoint(CbtreeDB *db);
 CbtreeStatus cbtree_sync(CbtreeDB *db);
 CbtreeStatus cbtree_backup(CbtreeDB *db, const char *dst_path);
