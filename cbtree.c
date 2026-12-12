@@ -2460,7 +2460,7 @@ typedef struct {
     alignas(64) _Atomic uint64_t cache_seq;
     _Atomic uint32_t admit_floor; /* sketch estimate of the last CLOCK victim (admission hint) */
     /* Admission filter for point-read leaf misses (see pager_admit_locked): count-min sketch of
-     * miss frequencies, 4-bit counters halved every 10 * (freq_mask + 1) increments. */
+     * miss frequencies, 4-bit counters halved every 10 * (freq_mask + 1) misses. */
     _Atomic uint8_t *freq;
     uint32_t freq_mask;
     _Atomic uint32_t freq_adds;
@@ -5102,7 +5102,9 @@ static uint32_t freq_estimate(const BtPager *p, CbtreePageID id) {
 }
 
 /* Counts a miss of `id` (racy increments may be lost: the sketch is approximate) and returns its
- * new estimate. Every 10 * width misses all counters are halved, so old popularity fades. */
+ * new estimate. Every 10 * width misses all counters are halved, so old popularity fades. (A
+ * shorter period, e.g. TinyLFU's 10 * cache size, keeps estimates low and noisy: hot pages then
+ * clear the admission margin on noise and churn the cache again.) */
 static uint32_t freq_bump(BtPager *p, CbtreePageID id) {
     uint32_t sl[4];
     freq_slots(p, id, sl);
@@ -5113,6 +5115,7 @@ static uint32_t freq_bump(BtPager *p, CbtreePageID id) {
         if (v + (v < 15) < m) m = v + (v < 15);
     }
     uint32_t width = p->freq_mask + 1;
+    uint32_t sample = 10U * width;
     /* The shared counter is bumped once per 64 misses of a thread: a per-miss atomic on one
      * cacheline would serialize every core taking misses. */
     static _Thread_local const BtPager *tl_pager;
@@ -5123,7 +5126,7 @@ static uint32_t freq_bump(BtPager *p, CbtreePageID id) {
     }
     if (CBTREE_LIKELY(++tl_adds & 63U)) return m;
     uint32_t before = atomic_fetch_add_explicit(&p->freq_adds, 64, memory_order_relaxed);
-    if (before < 10U * width && before + 64 >= 10U * width) {
+    if (before < sample && before + 64 >= sample) {
         for (uint32_t i = 0; i < width; i++) {
             uint8_t v = atomic_load_explicit(&p->freq[i], memory_order_relaxed);
             atomic_store_explicit(&p->freq[i], (uint8_t)(v >> 1), memory_order_relaxed);
@@ -6581,9 +6584,10 @@ static CbtreeStatus bt_tx_state_prepare_logical(BtTxState *ts) {
     /* If every resident page could end up dirty, pre-allocate the over-commit entries too. */
     BtPageCache *c = &p->cache;
     size_t dirty_after = p->logical_dirty_count + n;
-    size_t extra = dirty_after > c->cap ? dirty_after - c->cap : 0;
-    /* Free entries can be reused (over-commit entries go back to the free list): add only the
-     * shortfall, so a long over-committed stretch does not grow the list on every batch. */
+    /* The publish needs dirty_after - count free entries (the first cap - count of them just fill
+     * the cache). Over-commit entries go back to the free list, so add only the shortfall: a long
+     * over-committed stretch must not grow the list on every batch. */
+    size_t extra = dirty_after > c->cap ? dirty_after - c->count : 0;
     for (BtCacheNode *fe = c->free_head; fe && extra > 0; fe = fe->hash_next) extra--;
     for (; st == CBTREE_OK && extra > 0; extra--) {
         BtCacheNode *cn = bt_calloc_aligned64(sizeof(BtCacheNode));
