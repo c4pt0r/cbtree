@@ -3376,6 +3376,11 @@ typedef struct {
 static void *rt_reader(void *arg) {
     RtArgs *a = (RtArgs *)arg;
     unsigned s = a->seed;
+    int *seen = calloc(3000, sizeof(int)); /* highest version seen per stable key */
+    if (!seen) {
+        atomic_store(a->bad, 1);
+        return NULL;
+    }
     while (!atomic_load(a->stop)) {
         s = s * 1103515245u + 12345u;
         char k[24], buf[96];
@@ -3383,9 +3388,19 @@ static void *rt_reader(void *arg) {
         snprintf(k, sizeof(k), "stable-%05d", id);
         size_t gl = 0;
         CbtreeStatus st = cbtree_get_into(a->db, k, strlen(k), buf, sizeof(buf), &gl);
-        if (st != CBTREE_OK || gl < strlen(k) || memcmp(buf, k, strlen(k)) != 0) {
+        if (st != CBTREE_OK || gl < strlen(k) || gl >= sizeof(buf) || memcmp(buf, k, strlen(k)) != 0) {
             fprintf(stderr, "read-through: get_into %s -> %s (len %zu)\n", k, cbtree_status_str(st), gl);
             atomic_store(a->bad, 1);
+        } else {
+            buf[gl] = '\0';
+            const char *eq = strstr(buf, "=v");
+            int ver = eq ? atoi(eq + 2) : -1;
+            if (ver < seen[id]) { /* an outdated image would return an older version */
+                fprintf(stderr, "read-through: get_into %s -> v%d after v%d\n", k, ver, seen[id]);
+                atomic_store(a->bad, 1);
+            } else {
+                seen[id] = ver;
+            }
         }
         bool ex = false;
         if (cbtree_exists(a->db, k, strlen(k), &ex) != CBTREE_OK || !ex) {
@@ -3401,6 +3416,7 @@ static void *rt_reader(void *arg) {
         }
         free(v);
     }
+    free(seen);
     return NULL;
 }
 
@@ -3480,6 +3496,7 @@ static void *rt_batch_reader(void *arg) {
     size_t vl[N];
     CbtreeStatus sts[N];
     int ids[N];
+    int vers[N];
     int *seen = calloc(3000, sizeof(int)); /* highest version seen per stable key */
     if (!seen) {
         atomic_store(a->bad, 1);
@@ -3490,6 +3507,7 @@ static void *rt_batch_reader(void *arg) {
             s = s * 1103515245u + 12345u;
             int id = (int)((s >> 8) % 3000);
             ids[i] = id;
+            vers[i] = -1;
             if (i % 8 == 7) {
                 snprintf(kb[i], sizeof(kb[i]), "stable-%05d-x", id); /* never written */
             } else {
@@ -3514,7 +3532,7 @@ static void *rt_batch_reader(void *arg) {
                 if (!eq || sscanf(eq + 2, "%d", &ver) != 1 || ver < seen[ids[i]]) {
                     ok = false;
                 } else {
-                    seen[ids[i]] = ver;
+                    vers[i] = ver;
                 }
             }
             if (!ok) {
@@ -3523,6 +3541,11 @@ static void *rt_batch_reader(void *arg) {
                 atomic_store(a->bad, 1);
             }
             free(vals[i]);
+        }
+        /* Raise the floor only after the whole batch: a key listed twice may be answered at two
+         * moments (in different waves), in either index order. */
+        for (int i = 0; i < N; i++) {
+            if (vers[i] > seen[ids[i]]) seen[ids[i]] = vers[i];
         }
     }
     free(seen);
