@@ -5444,7 +5444,7 @@ static bool point_raw_done(BtPager *p, PointRaw *raw) {
  * validated), -1 if the image is unusable here (internal page, changed, unreadable, corrupt: raw is
  * released and the caller falls back to the cached path). */
 static int peek_read_page(BtPager *p, CbtreePageID id, bool in_wal, int wal_fd, int64_t packed,
-                          const BtMap *map, PointRaw *raw) {
+                          const BtMap *map, bool want_internal, PointRaw *raw) {
     raw->id = id;
     raw->in_wal = in_wal;
     raw->wal_fd = wal_fd;
@@ -5461,7 +5461,7 @@ static int peek_read_page(BtPager *p, CbtreePageID id, bool in_wal, int wal_fd, 
         if (rst == CBTREE_OK) page = buf;
     }
     if (page && page_verify(page, (uint32_t)ps)) {
-        if ((BtPageType)page[0] == CBTREE_PAGE_LEAF) {
+        if ((BtPageType)page[0] == CBTREE_PAGE_LEAF || (want_internal && (BtPageType)page[0] == CBTREE_PAGE_INTERNAL)) {
             raw->page = page;
             return 1;
         }
@@ -5474,7 +5474,7 @@ static int peek_read_page(BtPager *p, CbtreePageID id, bool in_wal, int wal_fd, 
 /* bt_pager_pin_child_mut() for point reads: on a miss the admission filter rejects, returns the
  * child's verified leaf image in `raw` (and *out_child = NULL) instead of caching it. */
 static CbtreeStatus bt_pager_peek_child(BtPager *p, BtNode *parent, size_t cidx, BtNode **out_child,
-                                        PointRaw *raw) {
+                                        PointRaw *raw, bool want_internal) {
     raw->page = NULL;
     raw->heap = NULL;
     *out_child = NULL;
@@ -5554,7 +5554,7 @@ static CbtreeStatus bt_pager_peek_child(BtPager *p, BtNode *parent, size_t cidx,
     cache_unlock(p);
 
 read_page:;
-    int r = peek_read_page(p, cid, in_wal, wal_fd, packed, map, raw);
+    int r = peek_read_page(p, cid, in_wal, wal_fd, packed, map, want_internal, raw);
     if (r > 0) return CBTREE_OK;
     if (r == 0) return (CbtreeStatus)CBTREE_INTERNAL_RETRY; /* FREE: see bt_pager_pin_child_mut() */
     /* Internal page, changed under us, unreadable or corrupt: the cached path decides. */
@@ -5571,7 +5571,7 @@ static CbtreeStatus pin_next_leaf_locked(BtPager *p, const BtNode *leaf, const B
  * (*out_next = NULL) instead of being cached; `cached` forces the cached load (the image was
  * unusable). CBTREE_INTERNAL_RETRY: the link is stale (a publish happened since). */
 static CbtreeStatus bt_pager_peek_next(BtPager *p, const BtNode *leaf, CbtreePageID next_id, uint64_t src_pub,
-                                       bool cached, const BtNode **out_next, PointRaw *raw) {
+                                       bool cached, const BtNode **out_next, PointRaw *raw, bool want_internal) {
     raw->page = NULL;
     raw->heap = NULL;
     *out_next = NULL;
@@ -5661,10 +5661,10 @@ static CbtreeStatus bt_pager_peek_next(BtPager *p, const BtNode *leaf, CbtreePag
     cache_unlock(p);
 
 read_page:;
-    int r = peek_read_page(p, next_id, in_wal, wal_fd, packed, map, raw);
+    int r = peek_read_page(p, next_id, in_wal, wal_fd, packed, map, want_internal, raw);
     if (r > 0) return CBTREE_OK;
     if (r == 0) return (CbtreeStatus)CBTREE_INTERNAL_RETRY; /* FREE: the neighbour was merged away */
-    return bt_pager_peek_next(p, leaf, next_id, src_pub, true, out_next, raw);
+    return bt_pager_peek_next(p, leaf, next_id, src_pub, true, out_next, raw, want_internal);
 }
 
 enum { RAW_ABSENT = 0, RAW_FOUND = 1, RAW_BAD = 2 };
@@ -5696,6 +5696,36 @@ static int raw_leaf_find(const uint8_t *page, uint32_t page_size, const uint8_t 
 
 /* descend_swizzled_leaf() for point reads: ends either at a cached leaf (*out_leaf) or, for an
  * unadmitted leaf miss, with its image in `raw` (*out_leaf = NULL). */
+static inline CbtreeStatus descend_swizzled_leaf(BtPager *p, const uint8_t *key, size_t key_len,
+                                             uint32_t kpfx, BtNode **out_leaf,
+                                             BtNode **out_parent, size_t *out_parent_cidx);
+
+/* Child page of a verified internal image for `key` (the number of separator keys <= key selects
+ * it, as bt_node_find_child does). Bounds-checked: false if the image does not parse. */
+static bool raw_internal_find_child(const uint8_t *page, uint32_t page_size, const uint8_t *key, size_t key_len,
+                                    CbtreePageID *out_child) {
+    uint32_t n = bt_get_u16(page + 2);
+    CbtreePageID child = bt_get_u64(page + 8);
+    size_t off = CBTREE_PAGE_HEADER_SIZE;
+    for (uint32_t i = 0; i < n; i++) {
+        if (off + 10 > page_size) return false;
+        uint16_t kl = bt_get_u16(page + off);
+        CbtreePageID c = bt_get_u64(page + off + 2);
+        off += 10;
+        if (off + kl > page_size) return false;
+        if (bt_bytes_cmp(key, key_len, page + off, kl) < 0) break;
+        child = c;
+        off += kl;
+    }
+    *out_child = child;
+    return child != 0;
+}
+
+/* descend_swizzled_leaf() for point reads: ends either at a cached leaf (*out_leaf) or, for an
+ * unadmitted leaf miss, with its image in `raw` (*out_leaf = NULL). Internal pages the cache does
+ * not admit are read through too: the child is found in the verified image, and the next level
+ * is peeked by page ID while publish_seq still equals the image's (bt_pager_peek_next), so a
+ * working set whose internal nodes exceed the cache does not queue every descent on cache_mu. */
 static CBTREE_ALWAYS_INLINE CbtreeStatus descend_point_read(BtPager *p, const uint8_t *key, size_t key_len,
                                                             uint32_t kpfx, BtNode **out_leaf, PointRaw *raw) {
     raw->page = NULL;
@@ -5703,18 +5733,39 @@ static CBTREE_ALWAYS_INLINE CbtreeStatus descend_point_read(BtPager *p, const ui
     BtNode *n = NULL;
     CbtreeStatus st = bt_pager_pin_root(p, &n);
     if (CBTREE_UNLIKELY(st != CBTREE_OK)) return st;
-    while (n->type == CBTREE_PAGE_INTERNAL) {
-        size_t cidx = bt_node_find_child(n, key, key_len, kpfx);
-        BtNode *sw = n->swizzled ? atomic_load_explicit(&n->swizzled[cidx], memory_order_acquire) : NULL;
-        if (CBTREE_LIKELY(sw != NULL)) {
-            node_touch(sw);
-            n = sw;
-            continue;
+    for (;;) {
+        while (n->type == CBTREE_PAGE_INTERNAL) {
+            size_t cidx = bt_node_find_child(n, key, key_len, kpfx);
+            BtNode *sw = n->swizzled ? atomic_load_explicit(&n->swizzled[cidx], memory_order_acquire) : NULL;
+            if (CBTREE_LIKELY(sw != NULL)) {
+                node_touch(sw);
+                n = sw;
+                continue;
+            }
+            st = bt_pager_peek_child(p, n, cidx, &n, raw, true);
+            if (CBTREE_UNLIKELY(st != CBTREE_OK)) return st;
+            if (!n) break;
         }
-        st = bt_pager_peek_child(p, n, cidx, &n, raw);
-        if (CBTREE_UNLIKELY(st != CBTREE_OK)) return st;
+        if (n) break;
+        /* A raw image: a leaf ends the descent, an internal page continues it by page ID. */
+        while ((BtPageType)raw->page[0] == CBTREE_PAGE_INTERNAL) {
+            CbtreePageID child = 0;
+            bool ok = raw_internal_find_child(raw->page, p->page_size, key, key_len, &child);
+            uint64_t pub = raw->pub0;
+            if (!point_raw_done(p, raw) || !ok) {
+                /* Changed under us or unparsable: the cached path decides. */
+                return descend_swizzled_leaf(p, key, key_len, kpfx, out_leaf, NULL, NULL);
+            }
+            const BtNode *nx = NULL;
+            st = bt_pager_peek_next(p, NULL, child, pub, false, &nx, raw, true);
+            if (CBTREE_UNLIKELY(st != CBTREE_OK)) return st;
+            if (nx) {
+                n = (BtNode *)nx;
+                break;
+            }
+        }
         if (!n) {
-            *out_leaf = NULL;
+            *out_leaf = NULL; /* raw leaf in `raw` */
             return CBTREE_OK;
         }
     }
@@ -7838,7 +7889,7 @@ static CbtreeStatus tree_scan_impl(ReadCtx *ctx,
             } else if (use_raw) {
                 PointRaw pr;
                 BtNode *parent = n;
-                st = bt_pager_peek_child(ctx->pager, parent, cidx, &n, &pr);
+                st = bt_pager_peek_child(ctx->pager, parent, cidx, &n, &pr, false);
                 if (st != CBTREE_OK) return st;
                 if (!n) {
                     rpub = pr.pub0;
@@ -8012,13 +8063,13 @@ static CbtreeStatus tree_scan_impl(ReadCtx *ctx,
                 PointRaw pr;
                 const BtNode *nx = NULL;
                 const BtNode *cur = rleaf ? NULL : leaf;
-                st = bt_pager_peek_next(ctx->pager, cur, next_id, rpub, false, &nx, &pr);
+                st = bt_pager_peek_next(ctx->pager, cur, next_id, rpub, false, &nx, &pr, false);
                 if (st == CBTREE_OK && !nx) {
                     uint64_t pub = pr.pub0;
                     if (scan_take_raw(ctx->pager, &pr, rs)) {
                         rpub = pub;
                     } else { /* source overwritten under the copy: load it through the cache */
-                        st = bt_pager_peek_next(ctx->pager, cur, next_id, rpub, true, &nx, &pr);
+                        st = bt_pager_peek_next(ctx->pager, cur, next_id, rpub, true, &nx, &pr, false);
                     }
                 }
                 if (st == (CbtreeStatus)CBTREE_INTERNAL_RETRY) {
@@ -9379,7 +9430,7 @@ static CbtreeStatus descend_put_leaf(BtPager *p, const uint8_t *key, size_t key_
         }
         PointRaw pr;
         BtNode *child = NULL;
-        st = bt_pager_peek_child(p, n, cidx, &child, &pr);
+        st = bt_pager_peek_child(p, n, cidx, &child, &pr, false);
         if (CBTREE_UNLIKELY(st != CBTREE_OK)) return st;
         if (child) {
             n = child;
@@ -12091,7 +12142,7 @@ static CbtreeStatus iter_forward_from(CbtreeIter *it, BtPager *p, const BtNode *
         }
         PointRaw pr;
         const BtNode *nx = NULL;
-        CbtreeStatus st = bt_pager_peek_next(p, leaf, next_id, pub, false, &nx, &pr);
+        CbtreeStatus st = bt_pager_peek_next(p, leaf, next_id, pub, false, &nx, &pr, false);
         if (st == CBTREE_OK && !nx) {
             uint64_t npub = pr.pub0;
             if (iter_take_raw(it, p, &pr)) {
@@ -12101,7 +12152,7 @@ static CbtreeStatus iter_forward_from(CbtreeIter *it, BtPager *p, const BtNode *
                 pub = npub;
                 continue;
             }
-            st = bt_pager_peek_next(p, leaf, next_id, pub, true, &nx, &pr); /* through the cache */
+            st = bt_pager_peek_next(p, leaf, next_id, pub, true, &nx, &pr, false); /* through the cache */
         }
         if (st != CBTREE_OK) {
             it->valid = false;
@@ -12154,7 +12205,7 @@ static CbtreeStatus iter_backward_from(CbtreeIter *it, BtPager *p, CbtreePageID 
         }
         PointRaw pr;
         const BtNode *nx = NULL;
-        CbtreeStatus st = bt_pager_peek_next(p, NULL, prev_id, pub, false, &nx, &pr);
+        CbtreeStatus st = bt_pager_peek_next(p, NULL, prev_id, pub, false, &nx, &pr, false);
         if (st == CBTREE_OK && !nx) {
             uint64_t npub = pr.pub0;
             if (iter_take_raw(it, p, &pr)) {
@@ -12169,7 +12220,7 @@ static CbtreeStatus iter_backward_from(CbtreeIter *it, BtPager *p, CbtreePageID 
                 pub = npub;
                 continue;
             }
-            st = bt_pager_peek_next(p, NULL, prev_id, pub, true, &nx, &pr); /* through the cache */
+            st = bt_pager_peek_next(p, NULL, prev_id, pub, true, &nx, &pr, false); /* through the cache */
         }
         while (st == CBTREE_OK) {
             if (nx->type != CBTREE_PAGE_LEAF || nx->next_page != from_id) {
