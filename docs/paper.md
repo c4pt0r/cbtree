@@ -206,7 +206,7 @@ Eight abstract-model safety theorems are formally verified in Lean 4.33.1 with *
 | `swizzle_retire_preserves_safety` | Clearing parent swizzle links on node retirement preserves global swizzle safety |
 
 ### 7.2 Dynamic Sanitizer & Chaos Verification
-- **63 unit/crash/concurrency tests:** 63/63 PASS under ASan+UBSan and ThreadSanitizer (0 leaks, 0 UB, 0 data races), including regression tests for mixed WALL/WALF recovery, small-cache batch No-Steal, concurrent 40KB overflow ABA reads, nested EBR callbacks, 300-thread TLS slot recycling, slot-only 64 KiB flat leaves, and concurrent `cbtree_get_batch()` `io_uring` reads under writes and compaction.
+- **66 unit/crash/concurrency tests:** 66/66 PASS under ASan+UBSan and ThreadSanitizer (0 leaks, 0 UB, 0 data races), including regression tests for mixed WALL/WALF recovery, small-cache batch No-Steal, concurrent 40KB overflow ABA reads, nested EBR callbacks, 300-thread TLS slot recycling, slot-only 64 KiB flat leaves, concurrent `cbtree_get_batch()` `io_uring` reads under writes and compaction, Phase C evicted-swizzle prevention, and concurrent `cbtree_stats()` TSan safety.
 - **5 chaos fault-injection suites (ASan+UBSan & TSan):** (1) 16-round real `SIGKILL` storm (0 lost ACKed writes); (2) 30-round WAL torn-write & bit-flip storm (100% recovery); (3) Doublewrite mid-checkpoint torn-DB & torn-DW recovery; (4) 13-thread concurrent storm under a tiny 24-page cache (>339K ops, 0 corruption); (5) 5,000-step differential fuzzing against an in-memory oracle (inline + overflow + rollback + restart).
 
 ---

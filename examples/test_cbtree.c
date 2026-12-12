@@ -4780,6 +4780,206 @@ static void test_overflow_chain_free_and_runs(void) {
     tests_run++;
 }
 
+/* Regression: cbtree_get_batch() Phase C must not swizzle leaves evicted earlier in the same wave
+ * into a live parent (on a fresh open where publish_seq == 0, evict_seq == 0 aliased swizzle_parent
+ * == NULL, creating dangling swizzle pointers that silently lost keys or caused UAF). */
+static void test_get_batch_phase_c_no_evicted_swizzle(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "gbswiz");
+    CbtreeOptions opts = cbtree_options_default();
+    opts.page_size = 4096;
+    opts.cache_size = 512;
+    opts.disable_sync = true;
+
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+
+    uint8_t val[2500];
+    memset(val, 'A', sizeof(val));
+    for (int i = 0; i < 8000; i++) {
+        char k[24];
+        snprintf(k, sizeof(k), "k-%08d", i);
+        ASSERT_OK(cbtree_put(db, k, strlen(k), val, sizeof(val)));
+    }
+    ASSERT_OK(cbtree_checkpoint(db));
+    ASSERT_OK(cbtree_close(db));
+
+    /* Reopen with cache_size = 40 (< 64 wave) and disable_mmap: publish_seq == 0. */
+    CbtreeOptions ropts = cbtree_options_default();
+    ropts.cache_size = 40;
+    ropts.disable_mmap = true;
+    ropts.disable_sync = true;
+    ropts.ebr_reclaim_threshold = 1;
+    ASSERT_OK(cbtree_open(path, &ropts, &db));
+
+    char ks[64][24];
+    const void *kp[64];
+    size_t kl[64];
+    uint8_t *ov[64];
+    size_t ol[64];
+    CbtreeStatus os[64];
+    for (int i = 0; i < 64; i++) {
+        snprintf(ks[i], sizeof(ks[i]), "k-%08d", i * 124);
+        kp[i] = ks[i];
+        kl[i] = strlen(ks[i]);
+    }
+    /* Pin root with CLOCK ref=1 so it survives Phase C evictions while early misses get evicted. */
+    {
+        uint8_t b[2500];
+        size_t l = 0;
+        ASSERT_OK(cbtree_get_into(db, kp[0], kl[0], b, sizeof(b), &l));
+        ASSERT_OK(cbtree_get_into(db, kp[0], kl[0], b, sizeof(b), &l));
+    }
+
+    ASSERT_OK(cbtree_get_batch(db, kp, kl, 64, ov, ol, os));
+    for (int i = 0; i < 64; i++) {
+        ASSERT_OK(os[i]);
+        ASSERT_TRUE(ol[i] == sizeof(val));
+        free(ov[i]);
+    }
+
+    /* Advance EBR & recycle slabs on one unrelated key; every original key must remain intact. */
+    for (int r = 0; r < 600; r++) {
+        char v[16];
+        snprintf(v, sizeof(v), "v%d", r);
+        ASSERT_OK(cbtree_put(db, "000-hot-inline", 14, v, strlen(v)));
+    }
+    for (int i = 0; i < 64; i++) {
+        uint8_t buf[2500];
+        size_t len = 0;
+        ASSERT_OK(cbtree_get_into(db, kp[i], kl[i], buf, sizeof(buf), &len));
+        ASSERT_TRUE(len == sizeof(val) && buf[0] == 'A' && buf[sizeof(val) - 1] == 'A');
+    }
+
+    verify_db(db, "get_batch phase C swizzle");
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
+typedef struct {
+    CbtreeDB *db;
+    _Atomic int *stop;
+} StatsRaceReader;
+
+static void *stats_race_reader_fn(void *arg) {
+    StatsRaceReader *a = (StatsRaceReader *)arg;
+    char k[24], v[64];
+    size_t vl = 0;
+    for (int i = 0; i < 2000 && !atomic_load_explicit(a->stop, memory_order_acquire); i++) {
+        snprintf(k, sizeof(k), "sr-%05d", i);
+        (void)cbtree_get_into(a->db, k, strlen(k), v, sizeof(v), &vl);
+    }
+    return NULL;
+}
+
+/* Regression: cbtree_stats() must read cache.count under cache_mu (TSan caught a data race
+ * against concurrent readers warming the cache). */
+static void test_stats_concurrent_cache_fill_no_race(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "statrace");
+    CbtreeOptions opts = cbtree_options_default();
+    opts.cache_size = 512;
+    opts.disable_sync = true;
+
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    for (int i = 0; i < 2000; i++) {
+        char k[24], v[32];
+        snprintf(k, sizeof(k), "sr-%05d", i);
+        snprintf(v, sizeof(v), "val-%05d", i);
+        ASSERT_OK(cbtree_put(db, k, strlen(k), v, strlen(v)));
+    }
+    ASSERT_OK(cbtree_checkpoint(db));
+    ASSERT_OK(cbtree_close(db));
+
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    _Atomic int stop = 0;
+    StatsRaceReader ra = {.db = db, .stop = &stop};
+    pthread_t th;
+    ASSERT_TRUE(pthread_create(&th, NULL, stats_race_reader_fn, &ra) == 0);
+    for (int i = 0; i < 1500; i++) {
+        CbtreeStats st;
+        ASSERT_OK(cbtree_stats(db, &st));
+        ASSERT_TRUE(st.entry_count == 2000);
+    }
+    atomic_store_explicit(&stop, 1, memory_order_release);
+    pthread_join(th, NULL);
+
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
+typedef struct {
+    CbtreeDB *db;
+    int tid;
+    int ops;
+} LogicalCombineArg;
+
+static void *logical_combine_writer_fn(void *arg) {
+    LogicalCombineArg *a = (LogicalCombineArg *)arg;
+    for (int i = 0; i < a->ops; i++) {
+        char k[32], v[32];
+        snprintf(k, sizeof(k), "lc-%02d-%04d", a->tid, i);
+        snprintf(v, sizeof(v), "v-%02d-%04d", a->tid, i);
+        ASSERT_OK(cbtree_put(a->db, k, strlen(k), v, strlen(v)));
+    }
+    return NULL;
+}
+
+/* Tests flat-combined logical puts when logical_dirty_count > 0, plus cbtree_sync() and
+ * cbtree_wal_info() consistency across background checkpoints. */
+static void test_combined_logical_puts_and_sync(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "logcomb");
+    CbtreeOptions opts = cbtree_options_default();
+    opts.cache_size = 512;
+    opts.auto_checkpoint_frames = 200;
+    opts.disable_sync = true;
+
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+
+    /* Seed logical_dirty_count > 0 via cbtree_put_batch(). */
+    const void *sk[1] = {"seed"}, *sv[1] = {"val"};
+    size_t skl[1] = {4}, svl[1] = {3};
+    ASSERT_OK(cbtree_put_batch(db, sk, skl, sv, svl, 1));
+
+    enum { NW = 6, NOPS = 150 };
+    pthread_t th[NW];
+    LogicalCombineArg args[NW];
+    for (int t = 0; t < NW; t++) {
+        args[t] = (LogicalCombineArg){.db = db, .tid = t, .ops = NOPS};
+        ASSERT_TRUE(pthread_create(&th[t], NULL, logical_combine_writer_fn, &args[t]) == 0);
+    }
+    for (int t = 0; t < NW; t++) pthread_join(th[t], NULL);
+
+    /* cbtree_sync() must wait for any background checkpoint and sync cleanly; wal_info must succeed. */
+    ASSERT_OK(cbtree_sync(db));
+    CbtreeWALInfo wi;
+    ASSERT_OK(cbtree_wal_info(db, &wi));
+    cbtree_wal_info_free(&wi);
+
+    /* Reopen without explicit checkpoint and verify every single combined logical put survived. */
+    ASSERT_OK(cbtree_close(db));
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    verify_db(db, "combined logical puts");
+    for (int t = 0; t < NW; t++) {
+        for (int i = 0; i < NOPS; i++) {
+            char k[32], want[32], got[64];
+            snprintf(k, sizeof(k), "lc-%02d-%04d", t, i);
+            snprintf(want, sizeof(want), "v-%02d-%04d", t, i);
+            size_t gl = 0;
+            ASSERT_OK(cbtree_get_into(db, k, strlen(k), got, sizeof(got), &gl));
+            ASSERT_TRUE(gl == strlen(want) && memcmp(got, want, gl) == 0);
+        }
+    }
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
 int main(void) {
     test_crc32_pclmul_matches_reference();
     test_basic_crud_and_validation();
@@ -4844,6 +5044,9 @@ int main(void) {
     test_combined_put_returns_while_write_mu_held();
     test_overflow_chain_free_and_runs();
     test_stale_cold_load_under_compaction();
+    test_get_batch_phase_c_no_evicted_swizzle();
+    test_stats_concurrent_cache_fill_no_race();
+    test_combined_logical_puts_and_sync();
 
     printf("ALL %d CBTREE LIBRARY TESTS PASSED!\n", tests_run);
     return 0;

@@ -20,20 +20,20 @@ Redis 7.0.15 (`jemalloc-5.3.0`) was configured with `--io-threads 8 --io-threads
 
 | Workload (`redis-benchmark`) | Redis 7.0.15 (`appendfsync always`) | **`cbtree-redis` (`--sync -t 4`)** | Speedup |
 |---|---:|---:|---:|
-| **`P=1 SET`** (`-c 16 -n 5000 -r 10000`) | `1,882 req/s` (`p50=9.95 ms`) | **`3,679 req/s` (`p50=5.14 ms`)** | **1.95x** |
-| **`P=32 SET`** (`-c 32 -n 50000 -r 10000`) | `93,488 req/s` (`p50=10.80 ms`) | **`230,488 req/s` (`p50=5.21 ms`)** | **2.47x** |
-| **`P=32 GET`** (`-c 32 -n 50000 -r 10000`) | `3,334,400 req/s` (`p50=0.231 ms`) | **`8,336,000 req/s` (`p50=0.071 ms`)** | **2.50x** |
+| **`P=1 SET`** (`-c 16 -n 5000 -r 10000`) | `1,797 req/s` (`p50=9.96 ms`) | **`4,088 req/s` (`p50=3.72 ms`)** | **2.27x** |
+| **`P=32 SET`** (`-c 32 -n 50000 -r 10000`) | `73,553 req/s` (`p50=10.48 ms`) | **`204,984 req/s` (`p50=5.27 ms`)** | **2.79x** |
+| **`P=32 GET`** (`-c 32 -n 50000 -r 10000`) | `3,334,400 req/s` (`p50=0.255 ms`) | **`8,336,000 req/s` (`p50=0.071 ms`)** | **2.50x** |
 
 #### (B) Peak Throughput (`--no-sync` with Disk WAL vs Pure In-Memory Redis)
 
 | Workload (`redis-benchmark`) | Redis 7.0.15 (In-Memory, No Disk I/O) | **`cbtree-redis` (`--no-sync`, Disk WAL)** | Comparison |
 |---|---:|---:|---:|
-| **`P=1 SET`** (`-c 50 -n 200k -r 100k`) | `350,263 req/s` (`p50=0.079 ms`) | **`355,240 req/s`** (`-t 1`) / `347,222` (`-t 2`) | **Beats Redis** |
-| **`P=1 GET`** (`-c 50 -n 200k -r 100k`) | `355,240 req/s` (`p50=0.071 ms`) | **`359,712 req/s`** (`-t 1`) / `349,650` (`-t 2`) | **Beats Redis** |
-| **`P=32 GET`** (`-c 50 -n 500k -r 100k`) | `2,890,174 req/s` (`p50=0.455 ms`) | **`8,064,516 req/s`** (`-t 2`, `p50=0.103 ms`) | **2.79x Faster** |
-| **4KB `GET`** (`-d 4096 -c 32 -P 16`) | `769,231 req/s` (`p50=0.551 ms`) | **`1,923,077 req/s`** (`-t 4`, `p50=0.207 ms`) | **2.50x Faster** |
-| **`P=32 SET`** (`-c 50 -n 500k -r 100k`) | `2,808,989 req/s` (`p50=0.487 ms`) | `2,100,840 req/s` (`-t 2`, `p50=0.687 ms`) | 75% of in-memory Redis |
-| **4KB `SET`** (`-d 4096 -c 32 -P 16`) | `641,026 req/s` (`p50=0.287 ms`) | `138,889 req/s` (`-t 4`) | Disk overflow pages |
+| **`P=1 SET`** (`-c 50 -n 200k -r 100k`) | `339,559 req/s` (`p50=0.079 ms`) | **`357,143 req/s`** (`-t 1`) / `341,880` (`-t 2`) | **Beats Redis** |
+| **`P=1 GET`** (`-c 50 -n 200k -r 100k`) | `345,423 req/s` (`p50=0.079 ms`) | **`359,712 req/s`** (`-t 1`, `p50=0.071 ms`) / `344,828` (`-t 2`) | **Beats Redis** |
+| **`P=32 GET`** (`-c 50 -n 500k -r 100k`, 3 runs) | `3,105,590-3,676,471 req/s` (`p50=0.335-0.431 ms`) | **`8,196,721 req/s`** (`-t 2`, `p50=0.103 ms`) | **2.23-2.64x Faster** |
+| **4KB `GET`** (`-d 4096 -c 32 -P 16`) | `781,250 req/s` (`p50=0.407 ms`) | **`1,785,714 req/s`** (`-t 4`, `p50=0.167 ms`) | **2.29x Faster** |
+| **`P=32 SET`** (`-c 50 -n 500k -r 100k`, 3 runs) | `3,246,753-3,378,378 req/s` (`p50=0.359-0.383 ms`) | **`2,732,241-2,906,977 req/s`** (`-t 2`, `p50=0.543-0.583 ms`) | 83-86% of in-memory Redis |
+| **4KB `SET`** (`-d 4096 -c 32 -P 16`) | `666,667 req/s` (`p50=0.263 ms`) | `156,740 req/s` (`-t 1`) / `154,321` (`-t 2`) | Disk overflow pages |
 
 ---
 
@@ -88,7 +88,7 @@ Comparison against [`XiangpengHao/bbtree`](https://github.com/XiangpengHao/bbtre
 - **Zero-Data-Loss NVMe Persistence:** Physical (`WALF`) + compact 59B/entry Logical (`WALL`) WAL, Doublewrite (`<db>.dw`) torn-page guard, `fallocate` extent preallocation, adaptive Group Commit, `pwritev2(RWF_DSYNC)`, PCLMULQDQ + GF(2) zero-extension CRC32, and native Linux `io_uring` (QD=64) reads & checkpointing.
 - **Preallocated WAL by default:** the WAL grows in zero-filled 4 MiB chunks, so a durable commit's `fdatasync` flushes data only, with no filesystem-journal commit of a new file size: about 4× the durable write throughput of an appending WAL. `CBTREE_WAL_PREALLOC_NONE` opts out.
 - **Background Checkpointer:** Automatic checkpoints run on a per-handle thread. The WAL rotates between `<db>.wal` and `<db>.wal-old`, so writers keep committing while the frozen WAL is flushed; the checkpointer holds the writer lock only for the rotation itself. Crash recovery tells the two files apart by salt. `cbtree_checkpoint()` stays synchronous, and `disable_background_checkpoint` restores inline auto-checkpoints.
-- **Verified Correctness:** 56 unit/crash/concurrency tests (ASan+UBSan & TSan), 5 chaos fault-injection suites (real `SIGKILL` storm, WAL bit-flip/truncation, Doublewrite crash, 13-thread eviction storm, 5,000-step differential fuzz), and 8 Lean 4 machine-checked abstract-model theorems (0 `sorry`).
+- **Verified Correctness:** 66 unit/crash/concurrency tests (ASan+UBSan & TSan), 5 chaos fault-injection suites (real `SIGKILL` storm, WAL bit-flip/truncation, Doublewrite crash, 13-thread eviction storm, 5,000-step differential fuzz), and 8 Lean 4 machine-checked abstract-model theorems (0 `sorry`).
 
 ---
 
@@ -97,8 +97,8 @@ Comparison against [`XiangpengHao/bbtree`](https://github.com/XiangpengHao/bbtre
 ```bash
 make             # builds libcbtree.a and libcbtree.so
 make server      # builds cbtree-redis (RESP2 server example)
-make test        # 63 unit/crash/concurrency tests under ASan + UBSan
-make test-tsan   # 63 tests under ThreadSanitizer (0 data races)
+make test        # 66 unit/crash/concurrency tests under ASan + UBSan
+make test-tsan   # 66 tests under ThreadSanitizer (0 data races)
 make chaos       # 5 chaos fault-injection suites under ASan + UBSan
 make chaos-tsan  # 5 chaos suites under ThreadSanitizer (0 data races)
 make bench       # builds and runs bench_cbtree

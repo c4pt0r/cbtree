@@ -17,7 +17,7 @@ cbtree/
 ├── examples/
 │   ├── redis_server.c       # Multi-threaded RESP2 server (cbtree-redis)
 │   ├── bench_cbtree.c       # Parameterized micro & durability benchmark
-│   ├── test_cbtree.c        # 56 unit, crash, concurrency & API tests
+│   ├── test_cbtree.c        # 66 unit, crash, concurrency & API tests
 │   └── chaos_cbtree.c       # 5 chaos fault-injection suites
 └── proofs/
     └── CbtreeProofs.lean    # Lean 4.33.1 machine-checked safety proofs
