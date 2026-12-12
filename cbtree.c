@@ -3844,10 +3844,21 @@ static CbtreeStatus bt_node_encode_state(const BtNode *n, uint32_t page_size, ui
  * Decodes a page directly into a single-allocation flat BtNode (`is_flat == 1`)
  * with precomputed per-node prefix_len and 64B-aligned hot arrays.
  */
+static CbtreeStatus bt_node_decode_impl(CbtreePageID id, const uint8_t *buf, uint32_t page_size,
+                                        uint32_t slot_headroom, uint32_t arena_headroom, bool verify,
+                                        BtNode **out_node);
+
 static CbtreeStatus bt_node_decode_ex(CbtreePageID id, const uint8_t *buf, uint32_t page_size,
                            uint32_t slot_headroom, uint32_t arena_headroom, BtNode **out_node) {
+    return bt_node_decode_impl(id, buf, page_size, slot_headroom, arena_headroom, true, out_node);
+}
+
+/* `verify` false: the caller already verified the image's checksum (bt_pager_peek_child). */
+static CbtreeStatus bt_node_decode_impl(CbtreePageID id, const uint8_t *buf, uint32_t page_size,
+                                        uint32_t slot_headroom, uint32_t arena_headroom, bool verify,
+                                        BtNode **out_node) {
     if (page_size < CBTREE_PAGE_HEADER_SIZE) return CBTREE_ERR_CORRUPT_PAGE;
-    if (!page_verify(buf, page_size)) return CBTREE_ERR_CORRUPT_PAGE;
+    if (verify && !page_verify(buf, page_size)) return CBTREE_ERR_CORRUPT_PAGE;
 
     BtPageType type = (BtPageType)buf[0];
     uint16_t num_keys = bt_get_u16(buf + 2);
@@ -9342,6 +9353,61 @@ CbtreeStatus cbtree_close(CbtreeDB *db) {
  * so concurrent lock-free readers never see partial writes (100% TSan clean),
  * encodes directly into WAL buffer, and atomically publishes via EBR.
  */
+/* descend_swizzled_leaf() for the put fast path (caller holds write_mu and an EBR guard): a
+ * leaf the admission filter rejects is decoded from its verified image into a node the caller
+ * owns (*out_owned), which the put then modifies and publishes as the new version. That skips
+ * caching the old version (an insert and an eviction) and copying it. */
+static CbtreeStatus descend_put_leaf(BtPager *p, const uint8_t *key, size_t key_len, uint32_t kpfx,
+                                     BtNode **out_leaf, BtNode **out_parent, size_t *out_parent_cidx,
+                                     bool *out_owned) {
+    *out_owned = false;
+    BtNode *n = NULL;
+    CbtreeStatus st = bt_pager_pin_root(p, &n);
+    if (CBTREE_UNLIKELY(st != CBTREE_OK)) return st;
+    BtNode *parent = NULL;
+    size_t parent_cidx = 0;
+    while (n->type == CBTREE_PAGE_INTERNAL) {
+        size_t cidx = bt_node_find_child(n, key, key_len, kpfx);
+        BtNode *sw = n->swizzled ? atomic_load_explicit(&n->swizzled[cidx], memory_order_acquire) : NULL;
+        parent = n;
+        parent_cidx = cidx;
+        if (CBTREE_LIKELY(sw != NULL)) {
+            node_touch(sw);
+            n = sw;
+            continue;
+        }
+        PointRaw pr;
+        BtNode *child = NULL;
+        st = bt_pager_peek_child(p, n, cidx, &child, &pr);
+        if (CBTREE_UNLIKELY(st != CBTREE_OK)) return st;
+        if (child) {
+            n = child;
+            continue;
+        }
+        BtNode *own = NULL;
+        CbtreeStatus dst = bt_node_decode_impl(pr.id, pr.page, p->page_size, p->opts.leaf_slot_headroom,
+                                               p->opts.leaf_arena_headroom, false, &own);
+        /* The image must still be the current version (see point_raw_done). */
+        if (point_raw_done(p, &pr) && dst == CBTREE_OK) {
+            n = own;
+            *out_owned = true;
+            break;
+        }
+        bt_node_free(own);
+        st = bt_pager_pin_child_mut(p, parent, cidx, &n);
+        if (CBTREE_UNLIKELY(st != CBTREE_OK)) return st;
+    }
+    if (CBTREE_UNLIKELY(n->type != CBTREE_PAGE_LEAF)) {
+        if (*out_owned) bt_node_free(n);
+        *out_owned = false;
+        return CBTREE_ERR_CORRUPT_PAGE;
+    }
+    *out_leaf = n;
+    *out_parent = parent;
+    *out_parent_cidx = parent_cidx;
+    return CBTREE_OK;
+}
+
 static CbtreeStatus bt_put_fast(BtPager *p, const uint8_t *key, size_t key_len,
                             const uint8_t *val, size_t val_len, bool *handled,
                             uint64_t *out_sync_lsn) {
@@ -9359,13 +9425,15 @@ static CbtreeStatus bt_put_fast(BtPager *p, const uint8_t *key, size_t key_len,
     BtNode *leaf = NULL;
     BtNode *parent = NULL;
     size_t parent_cidx = 0;
-    CbtreeStatus dst = descend_swizzled_leaf(p, key, key_len, kpfx0, &leaf, &parent, &parent_cidx);
+    bool owned = false; /* leaf decoded privately (descend_put_leaf): it becomes the new version */
+    CbtreeStatus dst = descend_put_leaf(p, key, key_len, kpfx0, &leaf, &parent, &parent_cidx, &owned);
     if (dst != CBTREE_OK) {
         bt_ebr_exit(&p->ebr, ebr_slot);
         return dst;
     }
 
     if (!leaf->is_flat || !leaf->uses_arena || leaf->has_heap_ptrs != 0 || !leaf->arena || !leaf->slots) {
+        if (owned) bt_node_free(leaf);
         bt_ebr_exit(&p->ebr, ebr_slot);
         return CBTREE_OK;
     }
@@ -9373,6 +9441,7 @@ static CbtreeStatus bt_put_fast(BtPager *p, const uint8_t *key, size_t key_len,
     bool found = false;
     size_t idx = bt_node_find_leaf(leaf, key, key_len, kpfx0, &found);
     if (found && bt_val_is_overflow(leaf->slots[idx].raw_vlen)) {
+        if (owned) bt_node_free(leaf);
         bt_ebr_exit(&p->ebr, ebr_slot);
         return CBTREE_OK;
     }
@@ -9383,6 +9452,7 @@ static CbtreeStatus bt_put_fast(BtPager *p, const uint8_t *key, size_t key_len,
         uint32_t new_payload = cur_payload - old_vl + (uint32_t)val_len;
         if (new_payload > max_payload ||
             (val_len > old_vl && leaf->arena_size + val_len > leaf->arena_cap)) {
+            if (owned) bt_node_free(leaf);
             bt_ebr_exit(&p->ebr, ebr_slot);
             return CBTREE_OK;
         }
@@ -9391,13 +9461,14 @@ static CbtreeStatus bt_put_fast(BtPager *p, const uint8_t *key, size_t key_len,
         if (leaf->count + 1 > leaf->cap ||
             cur_payload + add_sz > max_payload ||
             leaf->arena_size + key_len + val_len > leaf->arena_cap) {
+            if (owned) bt_node_free(leaf);
             bt_ebr_exit(&p->ebr, ebr_slot);
             return CBTREE_OK;
         }
     }
 
     /* Copy-on-Write: build an immutable flat sibling leaf reusing pager slab pool. */
-    BtNode *nleaf = bt_node_cow_flat_leaf_ex(p, leaf, &p->writer_slabs);
+    BtNode *nleaf = owned ? leaf : bt_node_cow_flat_leaf_ex(p, leaf, &p->writer_slabs);
     if (!nleaf) {
         bt_ebr_exit(&p->ebr, ebr_slot);
         return CBTREE_ERR_NOMEM;
