@@ -4267,6 +4267,166 @@ static void test_combined_put_returns_while_write_mu_held(void) {
     tests_run++;
 }
 
+/* Cold loads drop cache_mu while they read: a page whose image was replaced meanwhile (compaction
+ * renumbering the file, or a checkpoint flushing a newer version and resetting the WAL) must not
+ * be cached from the old image. Iterators re-pin pages by ID with no source node to re-check, so
+ * they would then skip or reorder keys; cbtree_stats must not touch nodes freed under it. */
+#define CL_N 600
+typedef struct {
+    CbtreeDB *db;
+    _Atomic int *stop;
+    _Atomic int *bad;
+    unsigned seed;
+} ClArgs;
+
+static size_t cl_val(char *b, int i) {
+    size_t n = (i % 37 == 0) ? 1500 : (size_t)(8 + i % 20);
+    for (size_t j = 0; j < n; j++) b[j] = (char)('A' + (i + (int)j) % 26);
+    return n;
+}
+
+static int cl_stable(const uint8_t *k, size_t kl) {
+    if (kl != 8 || k[0] != 'k' || k[6] != '_' || k[7] != 'a') return -1;
+    return atoi((const char *)k + 1);
+}
+
+static void cl_fail(ClArgs *a, const char *what, int i, int st) {
+    fprintf(stderr, "stale cold load: %s i=%d st=%d\n", what, i, st);
+    atomic_store(a->bad, 1);
+}
+
+static void *cl_iter(void *arg) {
+    ClArgs *a = (ClArgs *)arg;
+    unsigned s = a->seed;
+    CbtreeIter *it = cbtree_iter_new(a->db);
+    char kb[32], want[2048];
+    uint8_t prev[64];
+    while (!atomic_load(a->stop) && !atomic_load(a->bad)) {
+        s = s * 1103515245u + 12345u;
+        int start = (int)((s >> 8) % CL_N);
+        bool fwd = (s >> 20) & 1;
+        snprintf(kb, sizeof(kb), "k%05d_a", start);
+        CbtreeStatus st = cbtree_iter_seek(it, kb, strlen(kb));
+        size_t kl = 0;
+        const uint8_t *k = st == CBTREE_OK && cbtree_iter_valid(it) ? cbtree_iter_key(it, &kl) : NULL;
+        if (!k || cl_stable(k, kl) != start) {
+            cl_fail(a, "seek", start, st);
+            break;
+        }
+        int expect = start;
+        memcpy(prev, k, kl);
+        size_t pl = kl;
+        for (int step = 0; step < 150; step++) {
+            st = fwd ? cbtree_iter_next(it) : cbtree_iter_prev(it);
+            if (st != CBTREE_OK) {
+                cl_fail(a, fwd ? "next" : "prev", expect, st);
+                break;
+            }
+            if (!cbtree_iter_valid(it)) {
+                if (expect != (fwd ? CL_N - 1 : 0)) cl_fail(a, "ended early", expect, 0);
+                break;
+            }
+            k = cbtree_iter_key(it, &kl);
+            int c = memcmp(k, prev, kl < pl ? kl : pl);
+            if (c == 0) c = kl < pl ? -1 : kl > pl;
+            if (fwd ? c <= 0 : c >= 0) {
+                cl_fail(a, "order", expect, c);
+                break;
+            }
+            memcpy(prev, k, kl);
+            pl = kl;
+            int si = cl_stable(k, kl);
+            if (si < 0) continue;
+            if (si != (fwd ? expect + 1 : expect - 1)) {
+                cl_fail(a, "skipped stable key", expect, si);
+                break;
+            }
+            expect = si;
+            size_t vl = 0;
+            const uint8_t *v = cbtree_iter_val(it, &vl);
+            size_t wl = cl_val(want, si);
+            if (vl != wl || memcmp(v, want, wl) != 0) cl_fail(a, "value", si, 0);
+        }
+    }
+    cbtree_iter_free(it);
+    return NULL;
+}
+
+static void *cl_get(void *arg) {
+    ClArgs *a = (ClArgs *)arg;
+    unsigned s = a->seed;
+    char kb[32], want[2048];
+    while (!atomic_load(a->stop) && !atomic_load(a->bad)) {
+        s = s * 1103515245u + 12345u;
+        int i = (int)((s >> 8) % CL_N);
+        snprintf(kb, sizeof(kb), "k%05d_a", i);
+        uint8_t *v = NULL;
+        size_t vl = 0;
+        CbtreeStatus st = cbtree_get(a->db, kb, strlen(kb), &v, &vl);
+        size_t wl = cl_val(want, i);
+        if (st != CBTREE_OK || vl != wl || memcmp(v, want, wl) != 0) cl_fail(a, "get", i, st);
+        free(v);
+    }
+    return NULL;
+}
+
+static void test_stale_cold_load_under_compaction(void) {
+    for (int swz = 0; swz < 2; swz++) {
+        char path[256];
+        make_temp_db_path(path, sizeof(path), "coldload");
+        CbtreeOptions opts = {.page_size = 512, .cache_size = 8, .disable_sync = true,
+                              .disable_pointer_swizzling = (swz == 0)};
+        CbtreeDB *db = NULL;
+        ASSERT_OK(cbtree_open(path, &opts, &db));
+        char kb[32], vb[2048];
+        for (int i = 0; i < CL_N; i++) {
+            snprintf(kb, sizeof(kb), "k%05d_a", i);
+            size_t vl = cl_val(vb, i);
+            ASSERT_OK(cbtree_put(db, kb, strlen(kb), vb, vl));
+        }
+        _Atomic int stop = 0, bad = 0;
+        pthread_t th[6];
+        ClArgs args[6];
+        for (int t = 0; t < 6; t++) {
+            args[t] = (ClArgs){.db = db, .stop = &stop, .bad = &bad, .seed = 31u * (unsigned)t + 5u};
+            ASSERT_TRUE(pthread_create(&th[t], NULL, t < 4 ? cl_iter : cl_get, &args[t]) == 0);
+        }
+        memset(vb, 'z', sizeof(vb));
+        unsigned s = 777;
+        struct timespec t0;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (;;) {
+            struct timespec t1;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            if ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 > 2500 || atomic_load(&bad)) break;
+            s = s * 1103515245u + 12345u;
+            unsigned r = (s >> 8) % 1000;
+            int i = (int)((s >> 4) % CL_N);
+            snprintf(kb, sizeof(kb), "k%05d_b%02d", i, (int)((s >> 18) % 16));
+            if (r < 4) {
+                ASSERT_OK(cbtree_checkpoint(db));
+            } else if (r < 6) {
+                ASSERT_OK(cbtree_compact(db));
+            } else if (r < 20) {
+                CbtreeStats st;
+                ASSERT_OK(cbtree_stats(db, &st));
+            } else if (r < 600) {
+                ASSERT_OK(cbtree_put(db, kb, strlen(kb), vb, 1 + (s >> 20) % 300));
+            } else {
+                bool del = false;
+                ASSERT_OK(cbtree_delete(db, kb, strlen(kb), &del));
+            }
+        }
+        atomic_store(&stop, 1);
+        for (int t = 0; t < 6; t++) pthread_join(th[t], NULL);
+        ASSERT_TRUE(!atomic_load(&bad));
+        verify_db(db, "stale cold load");
+        ASSERT_OK(cbtree_close(db));
+        cleanup_db_files(path);
+    }
+    tests_run++;
+}
+
 int main(void) {
     test_crc32_pclmul_matches_reference();
     test_basic_crud_and_validation();
@@ -4328,6 +4488,7 @@ int main(void) {
     test_prealloc_wal_from_other_timeline();
     test_combined_durable_puts();
     test_combined_put_returns_while_write_mu_held();
+    test_stale_cold_load_under_compaction();
 
     printf("ALL %d CBTREE LIBRARY TESTS PASSED!\n", tests_run);
     return 0;

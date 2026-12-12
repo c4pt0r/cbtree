@@ -4939,8 +4939,11 @@ static inline void pager_note_root_locked(BtPager *p, CbtreePageID id, BtNode *n
 /* Caller must hold p->cache_mu. On a miss under reader contention (see pager_lock_cache) the lock
  * is DROPPED while the page is read, verified and decoded, so cold loads run in parallel, and
  * re-acquired before returning. The load is kept only
- * if the page's source is unchanged after re-locking (same WAL index entry, no WAL reset) and no
- * other thread cached it meanwhile; otherwise it is redone under the lock. `src` is the node `id`
+ * if the page's source is unchanged after re-locking (same WAL index entry, no WAL reset, and no
+ * stored image overwritten: src_seq, which checkpoint flushes, WAL resets and compaction bump) and
+ * no other thread cached it meanwhile; otherwise it is redone under the lock. Without the src_seq
+ * check, a page living only in the db file across a compaction (or a checkpoint that flushed a
+ * newer version, reset the WAL and let it be evicted) was cached from the old image as current. `src` is the node `id`
  * was read from (NULL: meta / writer under write_mu), re-checked with node_ids_stale() after
  * re-locking since it may have been superseded or the file renumbered in between. */
 static CbtreeStatus pager_pin_node_locked(BtPager *p, CbtreePageID id, const BtNode *src, BtNode **out_node) {
@@ -4972,6 +4975,7 @@ static CbtreeStatus pager_pin_node_locked(BtPager *p, CbtreePageID id, const BtN
     uint64_t reset0 = in_wal ? src_wal->reset_seq : 0;
     int wal_fd = in_wal ? src_wal->fd : -1;
     const BtMap *map = atomic_load_explicit(&p->db_map, memory_order_relaxed);
+    uint64_t src0 = atomic_load_explicit(&p->src_seq, memory_order_acquire);
     cache_unlock(p);
 
     alignas(64) uint8_t stack_raw[4096];
@@ -4998,6 +5002,7 @@ static CbtreeStatus pager_pin_node_locked(BtPager *p, CbtreePageID id, const BtN
     int64_t packed2 = 0;
     const BtWAL *src_wal2 = pager_wal_lookup(p, id, &packed2);
     if (CBTREE_UNLIKELY(st != CBTREE_OK || src_wal2 != src_wal ||
+                        atomic_load_explicit(&p->src_seq, memory_order_acquire) != src0 ||
                         (in_wal && (src_wal2->reset_seq != reset0 || src_wal2->fd != wal_fd ||
                                     packed2 != packed)))) {
         /* Source changed meanwhile (or the unlocked read failed): reload under cache_mu. */
@@ -9914,6 +9919,7 @@ static CbtreeStatus get_batch_chunk(CbtreeDB *db,
             const BtMap *cur_map = atomic_load_explicit(&p->db_map, memory_order_relaxed);
             int cur_fd = atomic_load_explicit(&p->db_fd, memory_order_acquire);
             uint32_t gen0 = atomic_load_explicit(&p->file_gen, memory_order_acquire);
+            uint64_t src0 = atomic_load_explicit(&p->src_seq, memory_order_acquire); /* see phase C */
 
             for (size_t i = 0; i < count; i++) {
                 if (cur[i].state != 1) continue;
@@ -10156,7 +10162,10 @@ static CbtreeStatus get_batch_chunk(CbtreeDB *db,
                         }
                         int64_t packed2 = 0;
                         const BtWAL *wal2 = pager_wal_lookup(p, misses[m].pid, &packed2);
+                        /* src_seq: a stored image was overwritten meanwhile (e.g. a checkpoint
+                         * flushed a newer version and reset the WAL): the copy may be outdated. */
                         if (CBTREE_UNLIKELY(misses[m].io_st != CBTREE_OK || wal2 != misses[m].wal ||
+                                            atomic_load_explicit(&p->src_seq, memory_order_acquire) != src0 ||
                                             (wal2 && (wal2->reset_seq != misses[m].reset0 ||
                                                       wal2->fd != misses[m].wal_fd ||
                                                       packed2 != misses[m].packed)))) {
@@ -10409,7 +10418,9 @@ CbtreeStatus cbtree_stats(CbtreeDB *db, CbtreeStats *out_stats) {
     }
 
     int h = 0;
+    int hslot = bt_ebr_enter(&db->pager->ebr); /* tree_height borrows cached nodes */
     CbtreeStatus st = tree_height(db->pager, &h);
+    bt_ebr_exit(&db->pager->ebr, hslot);
     if (st != CBTREE_OK) {
         pthread_mutex_unlock(&db->write_mu);
         return st;
