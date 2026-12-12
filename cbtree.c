@@ -7789,7 +7789,12 @@ static CbtreeStatus scan_save_resume(ScanResume *rs, const uint8_t *key, size_t 
  * and the mapping may change) and validates the copy. */
 static bool scan_take_raw(BtPager *p, PointRaw *pr, ScanResume *rs) {
     if (!rs->rbuf) rs->rbuf = bt_alloc_aligned64(p->page_size + CBTREE_MAX_KEY_LIMIT);
-    if (rs->rbuf) memcpy(rs->rbuf, pr->page, p->page_size);
+    if (rs->rbuf) {
+        /* Only the used bytes are ever parsed (bounds-checked; a garbled length on an image
+         * overwritten meanwhile is caught by the validation below). */
+        uint32_t used = page_used_len(pr->page, p->page_size);
+        memcpy(rs->rbuf, pr->page, used ? used : p->page_size);
+    }
     return point_raw_done(p, pr) && rs->rbuf;
 }
 
@@ -12049,7 +12054,8 @@ static bool iter_take_raw(CbtreeIter *it, BtPager *p, PointRaw *pr) {
         (void)point_raw_done(p, pr);
         return false;
     }
-    memcpy(it->rbuf, pr->page, ps);
+    uint32_t used = page_used_len(pr->page, (uint32_t)ps); /* only these bytes are parsed */
+    memcpy(it->rbuf, pr->page, used ? used : ps);
     bool in_wal = pr->in_wal;
     int wal_fd = pr->wal_fd;
     int64_t packed = pr->packed;
