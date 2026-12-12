@@ -7138,6 +7138,7 @@ static CbtreeStatus free_overflow_chain(BtTxState *ts, const uint8_t *stub) {
     CbtreePageID cur = bt_get_u64(stub + 4);
     size_t chunk = CBTREE_OVERFLOW_PAYLOAD(p);
     size_t pages_left = ((size_t)total_len + chunk - 1) / chunk;
+    const size_t pages_max = pages_left; /* alloc_overflow_chain writes exactly this many pages */
     CbtreePageID inline_ids[16];
     CbtreePageID *ids = inline_ids;
     size_t n = 0, cap = 16;
@@ -7155,6 +7156,15 @@ static CbtreeStatus free_overflow_chain(BtTxState *ts, const uint8_t *stub) {
         } else {
             size_t run_bytes = 0;
             got = bt_pager_read_overflow_run(p, cur, NULL, pages_left, NULL, 0, &run_bytes, &next);
+            /* The run read db-file bytes: stop before any page this tx already staged (e.g. freed
+             * it), whose db image is outdated; the walk then checks that page itself. */
+            for (size_t k = 1; k < got; k++) {
+                if (tx_slot_find(ts, cur + k)) {
+                    got = k;
+                    next = cur + k;
+                    break;
+                }
+            }
             if (got == 0) {
                 /* Read next_page via stack buffer without polluting the hot index LRU cache! */
                 uint16_t dlen = 0;
@@ -7165,6 +7175,10 @@ static CbtreeStatus free_overflow_chain(BtTxState *ts, const uint8_t *stub) {
             }
         }
         size_t take = got > 0 ? got : 1;
+        if (n + take > pages_max) { /* longer than the stub says: a cycle or pages shared by values */
+            st = CBTREE_ERR_CORRUPT_PAGE;
+            break;
+        }
         if (n + take > cap) {
             size_t ncap = cap * 2 > n + take ? cap * 2 : n + take;
             CbtreePageID *ni = malloc(ncap * sizeof(CbtreePageID));
