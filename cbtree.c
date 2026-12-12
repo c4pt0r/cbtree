@@ -1606,8 +1606,8 @@ static void wal_ensure_prealloc(BtWAL *w, int64_t need_end) {
                 return;
             }
             w->prealloc_end = target;
-        } else {
-            w->prealloc_failed = true;
+        } else if (errno == EOPNOTSUPP || errno == ENOSYS) {
+            w->prealloc_failed = true; /* transient errors (ENOSPC, EINTR) retry on the next append */
         }
     } else {
         int64_t chunk = 1024 * 1024;
@@ -1638,13 +1638,16 @@ static CbtreeStatus wal_reset_file(BtWAL *w, uint32_t page_size, uint64_t new_sa
     uint8_t hdr[CBTREE_WAL_HEADER_SIZE];
     encode_wal_header(hdr, page_size, new_salt);
     if (bt_pwrite_full(w->fd, hdr, CBTREE_WAL_HEADER_SIZE, 0) != 0) return CBTREE_ERR_IO;
-    if (w->prealloc_chunk > 0) {
+    if (w->prealloc_chunk > 0 && !w->prealloc_failed) {
         wal_ensure_prealloc(w, (int64_t)w->prealloc_chunk);
+        if (wal_poisoned(w)) return CBTREE_ERR_IO;
         if (do_sync && fdatasync(w->fd) != 0) {
             wal_poison(w);
             return CBTREE_ERR_IO;
         }
     } else {
+        /* Appending WAL, or one whose filesystem cannot preallocate: truncate, so it cannot grow
+         * without bound. */
         if (ftruncate(w->fd, (off_t)CBTREE_WAL_HEADER_SIZE) != 0) return CBTREE_ERR_IO;
         w->prealloc_end = 0;
         if (do_sync && fsync(w->fd) != 0) {
@@ -1775,6 +1778,10 @@ static CbtreeStatus bt_wal_write_txn(BtWAL *w, uint64_t lsn, CbtreeOpType op,
     }
 
     wal_ensure_prealloc(w, start_offset + (int64_t)pos);
+    if (CBTREE_UNLIKELY(wal_poisoned(w))) {
+        wal_drop_last_txn_summary(w);
+        return CBTREE_ERR_IO;
+    }
 
     int werr = do_sync ? bt_pwrite_dsync(w->fd, buf, pos, (off_t)start_offset)
                        : bt_pwrite_full(w->fd, buf, pos, (off_t)start_offset);
@@ -1864,6 +1871,10 @@ static CbtreeStatus bt_wal_append_logical_batch(BtWAL *w, uint64_t lsn,
     st = wal_record_txn_summary(w, lsn, CBTREE_OP_BATCH, start_offset, &dummy_pid, 1);
     if (st != CBTREE_OK) return st;
     wal_ensure_prealloc(w, start_offset + (int64_t)total_bytes);
+    if (CBTREE_UNLIKELY(wal_poisoned(w))) {
+        wal_drop_last_txn_summary(w);
+        return CBTREE_ERR_IO;
+    }
 
     int werr = do_sync ? bt_pwrite_dsync(w->fd, buf, total_bytes, (off_t)start_offset)
                        : bt_pwrite_full(w->fd, buf, total_bytes, (off_t)start_offset);
@@ -4251,6 +4262,17 @@ static CbtreeStatus pager_wal_read_page(const BtPager *p, CbtreePageID id, uint8
  * rename is not synced, so the files are told apart by salt, not by name. Afterwards p->wal is the
  * newest live WAL and p->wal_frozen the older one when both are live (the older is replayed
  * first: WALF never follows WALL in an epoch or in a later one while the earlier is unflushed). */
+/* Recovery read the second WAL file but does not use it: in preallocation mode its body would
+ * outlive the next rotation's header (which may pick a salt the body already holds), so drop it. */
+static void pager_drop_unadopted_wal(BtPager *p, BtWAL *b) {
+    wal_clear_mem(b);
+    if (!p->opts.read_only && b->prealloc_chunk > 0 && ftruncate(b->fd, 0) == 0) {
+        b->prealloc_end = 0;
+        b->valid_end = 0;
+        b->stale_tail = false;
+    }
+}
+
 static CbtreeStatus pager_recover_wal_pair(BtPager *p, const BtMetaPage *db_meta, uint32_t expected_ps,
                                            bool *has_wal) {
     BtWAL *b = p->wal_alt;
@@ -4271,7 +4293,7 @@ static CbtreeStatus pager_recover_wal_pair(BtPager *p, const BtMetaPage *db_meta
     if (alt_ok && b->salt == e + 1 && !a1) {
         if (!a2) {
             wal_swap_files(p->wal, b); /* the only live WAL */
-            wal_clear_mem(b);
+            pager_drop_unadopted_wal(p, b);
             *has_wal = true;
         }
         p->wal_frozen = a2 ? b : NULL;
@@ -4282,7 +4304,7 @@ static CbtreeStatus pager_recover_wal_pair(BtPager *p, const BtMetaPage *db_meta
         __atomic_store_n(&p->wal_frozen, b, __ATOMIC_RELEASE);
         return CBTREE_OK;
     }
-    wal_clear_mem(b);
+    pager_drop_unadopted_wal(p, b);
     return CBTREE_OK;
 }
 
@@ -10851,6 +10873,10 @@ static CbtreeStatus bt_wal_append_write_batch(BtWAL *w, uint64_t lsn, const Cbtr
     st = wal_record_txn_summary(w, lsn, CBTREE_OP_BATCH, start_offset, &dummy_pid, 1);
     if (st != CBTREE_OK) return st;
     wal_ensure_prealloc(w, start_offset + (int64_t)total_bytes);
+    if (CBTREE_UNLIKELY(wal_poisoned(w))) {
+        wal_drop_last_txn_summary(w);
+        return CBTREE_ERR_IO;
+    }
 
     if (bt_pwrite_full(w->fd, buf, total_bytes, (off_t)start_offset) != 0) {
         wal_drop_last_txn_summary(w);
