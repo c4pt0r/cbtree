@@ -911,6 +911,7 @@ typedef struct {
     size_t write_buf_cap;
     int64_t prealloc_end;   /* Preallocated extent boundary (fallocate) */
     uint32_t prealloc_chunk;/* >0 => fixed-i_size overwrite mode for NVMe RWF_DSYNC */
+    bool no_sync;           /* disable_sync: no fdatasync ever, so extents need not be zero-filled */
 
     /* Group commit synchronization (allows concurrent writers to share one fdatasync) */
     _Atomic uint64_t written_lsn;
@@ -1573,16 +1574,26 @@ static void wal_ensure_prealloc(BtWAL *w, int64_t need_end) {
         int64_t target = ((need_end + chunk - 1) / chunk) * chunk;
         int64_t old_end = w->prealloc_end;
         if (fallocate(w->fd, 0, 0, (off_t)target) == 0) {
-            /* Materialize written extents ONLY past max(old_end, valid_end) — never overwrite live WAL! */
-            int64_t zoff = old_end > w->valid_end ? old_end : w->valid_end;
-            if (zoff < (int64_t)CBTREE_WAL_HEADER_SIZE) zoff = (int64_t)CBTREE_WAL_HEADER_SIZE;
-            while (zoff < target) {
-                size_t len = (size_t)(target - zoff);
-                if (len > sizeof(g_zero_page)) len = sizeof(g_zero_page);
-                if (bt_pwrite_full(w->fd, g_zero_page, len, (off_t)zoff) != 0) break;
-                zoff += (int64_t)len;
+            /* Zero-filling turns the unwritten extents into written ones, so a later fdatasync over
+             * them commits no extent conversion. Without fdatasync (disable_sync) that is wasted
+             * I/O: unwritten extents read as zeros, which recovery treats like written zeros. */
+            if (!w->no_sync) {
+                /* Materialize written extents ONLY past max(old_end, valid_end): never overwrite live WAL! */
+                int64_t zoff = old_end > w->valid_end ? old_end : w->valid_end;
+                if (zoff < (int64_t)CBTREE_WAL_HEADER_SIZE) zoff = (int64_t)CBTREE_WAL_HEADER_SIZE;
+                size_t zcap = 1024U * 1024U;
+                uint8_t *zbuf = calloc(1, zcap);
+                const uint8_t *zsrc = zbuf ? zbuf : g_zero_page;
+                if (!zbuf) zcap = sizeof(g_zero_page);
+                while (zoff < target) {
+                    size_t len = (size_t)(target - zoff);
+                    if (len > zcap) len = zcap;
+                    if (bt_pwrite_full(w->fd, zsrc, len, (off_t)zoff) != 0) break;
+                    zoff += (int64_t)len;
+                }
+                free(zbuf);
+                (void)fsync(w->fd);
             }
-            (void)fsync(w->fd);
             w->prealloc_end = target;
         }
     } else {
@@ -4171,6 +4182,13 @@ static CbtreeStatus normalize_options(const CbtreeOptions *raw, CbtreeOptions *o
     else if (o.leaf_arena_headroom == 0xFFFFFFFFU) o.leaf_arena_headroom = 0;
     else if (o.leaf_arena_headroom > 16384) return CBTREE_ERR_INVALID_ARG;
 
+    /* The WAL grows in preallocated, zero-filled chunks by default: appends then overwrite allocated
+     * blocks within a fixed file size, so a durable commit's fdatasync flushes data only. A WAL grown
+     * by appending changes the file size on every commit, and each fdatasync also commits that
+     * metadata through the filesystem journal (about 4x the latency on ext4). */
+    if (o.wal_prealloc_bytes == 0) o.wal_prealloc_bytes = CBTREE_DEFAULT_WAL_PREALLOC;
+    else if (o.wal_prealloc_bytes == CBTREE_WAL_PREALLOC_NONE) o.wal_prealloc_bytes = 0;
+
     if (o.ebr_reclaim_threshold == 0) o.ebr_reclaim_threshold = CBTREE_DEFAULT_EBR_RECLAIM_THRESH;
     else if (o.ebr_reclaim_threshold > 4096) return CBTREE_ERR_INVALID_ARG;
 
@@ -4660,6 +4678,7 @@ static CbtreeStatus bt_pager_open(const char *db_path, const CbtreeOptions *raw_
         return st;
     }
     p->wal->prealloc_chunk = p->opts.wal_prealloc_bytes;
+    p->wal->no_sync = p->opts.disable_sync;
     /* The second WAL file: needed for rotation, and for recovery when it exists. */
     bool want_alt = !norm.read_only && !norm.disable_background_checkpoint;
     if (want_alt || access(p->wal_alt_path, F_OK) == 0) {
@@ -4669,6 +4688,7 @@ static CbtreeStatus bt_pager_open(const char *db_path, const CbtreeOptions *raw_
             return st;
         }
         p->wal_alt->prealloc_chunk = p->opts.wal_prealloc_bytes;
+        p->wal_alt->no_sync = p->opts.disable_sync;
     }
 
     st = cache_init(&p->cache, p->opts.cache_size);
@@ -11567,7 +11587,7 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
 
     CbtreeOptions copts = p->opts;
     copts.page_size = p->page_size;
-    copts.wal_prealloc_bytes = 0;
+    copts.wal_prealloc_bytes = CBTREE_WAL_PREALLOC_NONE;
     copts.disable_sync = true; /* we will explicitly checkpoint + fdatasync before rename */
     copts.read_only = false;
     copts.disable_background_checkpoint = true;

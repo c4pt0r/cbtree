@@ -81,7 +81,7 @@ Offset  Size  Field           Description
 ```
 
 - **Salt-Epoch Binding:** Every WAL header and frame carries `salt = meta.checkpoint_epoch + 1`. Stale frames left over in a preallocated WAL file from earlier epochs fail the `salt` check and stop replay deterministically. While a background checkpoint flushes the frozen WAL (salt `E+1`), writers append to the other file under salt `E+2`. Salts only grow, so the two files are told apart by salt alone (§5.3).
-- **Extent Preallocation (`wal_prealloc_bytes`):** On first allocation, `fallocate` + zero-write converts the WAL file into allocated written extents so `fdatasync` does not trigger ext4 `jbd2` `i_size` metadata journaling. Reopening does not rewrite the extent (see §5.3, stale tail).
+- **Extent Preallocation (`wal_prealloc_bytes`, default 4 MiB chunks):** the WAL grows in chunks that are `fallocate`d and zero-written, so appends overwrite allocated, written extents within a fixed file size. A durable commit's `fdatasync` then flushes only data: no ext4 `jbd2` `i_size` or extent-conversion commit, about 4× lower latency than a WAL grown by appending (`CBTREE_WAL_PREALLOC_NONE`). With `disable_sync` the chunks are only `fallocate`d (no zero-fill, no fsync), since no `fdatasync` follows. Reopening does not rewrite the extent (see §5.3, stale tail), so an open that can write runs one checkpoint (a few ms).
 - **Index packing:** the in-memory WAL index stores `offset (47 bits) | compact length << 47`; bit 63 must stay clear because negative values mark empty slots (frames of 32 KiB or more were invisible with the former `<< 48` layout).
 
 ---
@@ -348,7 +348,7 @@ Key tuning knobs in `CbtreeOptions`:
 - `cache_size`: LRU page cache capacity in pages (default `256`).
 - `auto_checkpoint_frames`: WAL frame threshold for automatic checkpointing (default `1000`).
 - `disable_background_checkpoint`: Runs automatic checkpoints inline on the committing writer instead of on the background checkpointer thread (default `false`).
-- `wal_prealloc_bytes`: Preallocated WAL extent size in bytes (e.g., `32 MiB`–`64 MiB` for optimal NVMe `--sync` latency).
+- `wal_prealloc_bytes`: WAL preallocation chunk in bytes (default `4 MiB`; each WAL file keeps at least one chunk on disk). `CBTREE_WAL_PREALLOC_NONE` grows the WAL by appending instead: smaller files, but every durable commit also journals the new file size (about 4× the `fdatasync` latency on ext4).
 - `read_only`: Opens an existing DB read-only with a shared `flock(LOCK_SH | LOCK_NB)`; mutating APIs return `CBTREE_ERR_READ_ONLY` (default `false`). A WAL from a superseded epoch is ignored (neither overlaid nor replayed). If a valid `<db>.dw` newer than the meta exists (a checkpoint crashed mid-flush, so the file may hold torn pages), the open fails with `CBTREE_ERR_READ_ONLY`: open it read-write once to finish recovery. Two live WALs (a crash during a background checkpoint) are overlaid in memory.
 - `disable_sync`: Skips `fdatasync` on commit (survives process `SIGKILL` via OS page cache, does not survive power loss; call `cbtree_sync()` to flush on demand; default `false`).
 - `disable_pointer_swizzling`: Disables atomic pointer swizzling (diagnostic/testing flag; default `false`).

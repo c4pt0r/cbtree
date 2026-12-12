@@ -151,7 +151,7 @@ static void chaos_sigkill_storm(void) {
                 .page_size = 512,
                 .cache_size = 32,
                 .auto_checkpoint_frames = 80,
-                .wal_prealloc_bytes = (round % 2 == 0) ? 256 * 1024 : 0,
+                .wal_prealloc_bytes = (round % 2 == 0) ? 256 * 1024 : CBTREE_WAL_PREALLOC_NONE,
                 .disable_sync = false,
             };
             if (cbtree_open(path, &opts, &db) != CBTREE_OK) _exit(2);
@@ -207,7 +207,7 @@ static void chaos_sigkill_storm(void) {
         /* Reopen database, verify structural integrity, and assert ZERO lost ACKed writes! */
         CbtreeDB *db = NULL;
         CbtreeOptions ropts = {
-            .wal_prealloc_bytes = (round % 2 == 0) ? 256 * 1024 : 0,
+            .wal_prealloc_bytes = (round % 2 == 0) ? 256 * 1024 : CBTREE_WAL_PREALLOC_NONE,
             .disable_sync = false,
         };
         CHAOS_OK(cbtree_open(path, &ropts, &db));
@@ -262,7 +262,7 @@ static void chaos_wal_torn_and_bitflip(void) {
             .page_size = 512,
             .cache_size = 32,
             .auto_checkpoint_frames = -1,
-            .wal_prealloc_bytes = use_prealloc ? 128 * 1024 : 0,
+            .wal_prealloc_bytes = use_prealloc ? 128 * 1024 : CBTREE_WAL_PREALLOC_NONE,
             .disable_sync = true,
         };
         CHAOS_OK(cbtree_open(path, &opts, &db));

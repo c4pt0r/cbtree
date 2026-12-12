@@ -344,8 +344,10 @@ static void test_persistence_wal_recovery_and_checkpoint(void) {
     char path[512];
     make_temp_db_path(path, sizeof(path), "persist");
 
+    /* Checks the truncation of an appending WAL (a preallocated one keeps its extent). */
     CbtreeDB *db = NULL;
-    CbtreeOptions opts = {.page_size = 512, .auto_checkpoint_frames = -1};
+    CbtreeOptions opts = {.page_size = 512, .auto_checkpoint_frames = -1,
+                          .wal_prealloc_bytes = CBTREE_WAL_PREALLOC_NONE};
     ASSERT_OK(cbtree_open(path, &opts, &db));
 
     for (int i = 0; i < 60; i++) {
@@ -362,7 +364,7 @@ static void test_persistence_wal_recovery_and_checkpoint(void) {
     ASSERT_OK(cbtree_close(db));
 
     /* Reopen without checkpoint: everything must recover from WAL */
-    CbtreeOptions reopen_opts = {.auto_checkpoint_frames = -1};
+    CbtreeOptions reopen_opts = {.auto_checkpoint_frames = -1, .wal_prealloc_bytes = CBTREE_WAL_PREALLOC_NONE};
     ASSERT_OK(cbtree_open(path, &reopen_opts, &db));
     verify_db(db, "wal reopen");
     for (int i = 0; i < 60; i++) {
@@ -410,8 +412,10 @@ static void test_wal_crash_torn_write_and_uncommitted(void) {
     char path[512];
     make_temp_db_path(path, sizeof(path), "torn");
 
+    /* Checks the truncation of an appending WAL (a preallocated one keeps its extent). */
     CbtreeDB *db = NULL;
-    CbtreeOptions opts = {.page_size = 512, .auto_checkpoint_frames = -1};
+    CbtreeOptions opts = {.page_size = 512, .auto_checkpoint_frames = -1,
+                          .wal_prealloc_bytes = CBTREE_WAL_PREALLOC_NONE};
     ASSERT_OK(cbtree_open(path, &opts, &db));
 
     for (int i = 0; i < 20; i++) {
@@ -457,7 +461,7 @@ static void test_wal_crash_torn_write_and_uncommitted(void) {
     free(frame);
 
     /* Reopen: uncommitted frame & torn tail must be discarded and truncated */
-    CbtreeOptions reopen_opts = {.auto_checkpoint_frames = -1};
+    CbtreeOptions reopen_opts = {.auto_checkpoint_frames = -1, .wal_prealloc_bytes = CBTREE_WAL_PREALLOC_NONE};
     ASSERT_OK(cbtree_open(path, &reopen_opts, &db));
     verify_db(db, "after torn crash recovery");
     ASSERT_OK(cbtree_wal_info(db, &wi));
@@ -3509,6 +3513,7 @@ static void test_issue19_logical_paths_auto_checkpoint(void) {
     CbtreeOptions opts = cbtree_options_default();
     opts.disable_sync = true;
     opts.cache_size = 4096;
+    opts.wal_prealloc_bytes = CBTREE_WAL_PREALLOC_NONE; /* the file size below bounds the WAL */
     opts.auto_checkpoint_frames = 500;
     CbtreeDB *db = NULL;
     ASSERT_OK(cbtree_open(path, &opts, &db));
@@ -3982,7 +3987,7 @@ static void test_issue24_background_checkpoint_crash_points(void) {
         atomic_store(&cbtree_test_ckpt_hook, snap_hook);
 
         CbtreeOptions o = {.page_size = 512, .cache_size = 64, .auto_checkpoint_frames = 64, .disable_sync = true,
-                           .wal_prealloc_bytes = (round % 2) ? 128 * 1024 : 0};
+                           .wal_prealloc_bytes = (round % 2) ? 128 * 1024 : CBTREE_WAL_PREALLOC_NONE};
         CbtreeDB *db = NULL;
         ASSERT_OK(cbtree_open(g_snap_src, &o, &db));
         uint64_t i = 0;
