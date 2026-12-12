@@ -3583,6 +3583,10 @@ static void crc32_gf2_mat_sq(uint32_t sq[32], const uint32_t mat[32]) {
 }
 
 static uint32_t g_crc32_zero_pow[20][32];
+/* g_crc32_zero_tab[k][j][b] = g_crc32_zero_pow[k] applied to byte b at byte position j of the
+ * state: one matrix-vector product becomes 4 lookups (it was a 32-step loop with a
+ * data-dependent branch per bit, about 3,000 cycles per page checksum in total). */
+static uint32_t g_crc32_zero_tab[20][4][256];
 static pthread_once_t g_crc32_zero_once = PTHREAD_ONCE_INIT;
 
 static void crc32_zero_tables_init(void) {
@@ -3596,6 +3600,13 @@ static void crc32_zero_tables_init(void) {
     for (int k = 1; k < 20; k++) {
         crc32_gf2_mat_sq(g_crc32_zero_pow[k], g_crc32_zero_pow[k - 1]);
     }
+    for (int k = 0; k < 20; k++) {
+        for (int j = 0; j < 4; j++) {
+            for (uint32_t b = 0; b < 256; b++) {
+                g_crc32_zero_tab[k][j][b] = crc32_gf2_mat_vec(g_crc32_zero_pow[k], b << (8 * j));
+            }
+        }
+    }
 }
 
 static inline uint32_t crc32_append_zeros(uint32_t crc_state, uint32_t zero_len) {
@@ -3605,7 +3616,10 @@ static inline uint32_t crc32_append_zeros(uint32_t crc_state, uint32_t zero_len)
     uint32_t v = crc_state;
     int bit = 0;
     while (zero_len > 0 && bit < 20) {
-        if (zero_len & 1U) v = crc32_gf2_mat_vec(g_crc32_zero_pow[bit], v);
+        if (zero_len & 1U) {
+            const uint32_t (*t)[256] = g_crc32_zero_tab[bit];
+            v = t[0][v & 0xFFU] ^ t[1][(v >> 8) & 0xFFU] ^ t[2][(v >> 16) & 0xFFU] ^ t[3][v >> 24];
+        }
         zero_len >>= 1;
         bit++;
     }
