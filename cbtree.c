@@ -11858,7 +11858,10 @@ static bool node_link_pub(BtPager *p, const BtNode *n, uint64_t *pub) {
 /* Moves to the last entry of the first non-empty leaf before the raw leaf, whose prev link is
  * `prev_id`, valid while publish_seq is `pub` (bt_pager_peek_next works for either link of a raw
  * copy). Cached predecessors continue on the cached path (bt_pager_pin_node_from). */
-static CbtreeStatus iter_backward_from(CbtreeIter *it, BtPager *p, CbtreePageID prev_id, uint64_t pub) {
+static CbtreeStatus iter_backward_from(CbtreeIter *it, BtPager *p, CbtreePageID from_id, CbtreePageID prev_id,
+                                       uint64_t pub) {
+    /* With the link validated, the predecessor's next link must lead back to `from_id`: anything
+     * else is a corrupt prev link (which could otherwise loop or reorder keys). */
     for (;;) {
         if (prev_id == 0) {
             it->valid = false;
@@ -11871,7 +11874,13 @@ static CbtreeStatus iter_backward_from(CbtreeIter *it, BtPager *p, CbtreePageID 
         if (st == CBTREE_OK && !nx) {
             uint64_t npub = pr.pub0;
             if (iter_take_raw(it, p, &pr)) {
+                if (bt_get_u64(it->rbuf + 16) != from_id) {
+                    it->valid = false;
+                    it->raw = false;
+                    return CBTREE_ERR_CORRUPT_PAGE;
+                }
                 if (it->rcount > 0) return iter_raw_load(it, it->rcount - 1, false);
+                from_id = prev_id;
                 prev_id = bt_get_u64(it->rbuf + 8);
                 pub = npub;
                 continue;
@@ -11879,7 +11888,7 @@ static CbtreeStatus iter_backward_from(CbtreeIter *it, BtPager *p, CbtreePageID 
             st = bt_pager_peek_next(p, NULL, prev_id, pub, true, &nx, &pr); /* through the cache */
         }
         while (st == CBTREE_OK) {
-            if (nx->type != CBTREE_PAGE_LEAF) {
+            if (nx->type != CBTREE_PAGE_LEAF || nx->next_page != from_id) {
                 st = CBTREE_ERR_CORRUPT_PAGE;
                 break;
             }
@@ -11889,6 +11898,7 @@ static CbtreeStatus iter_backward_from(CbtreeIter *it, BtPager *p, CbtreePageID 
                 it->raw = false;
                 return CBTREE_OK;
             }
+            from_id = nx->id;
             st = bt_pager_pin_node_from(p, nx->prev_page, nx, &nx);
         }
         it->valid = false;
@@ -12161,7 +12171,7 @@ static CbtreeStatus iter_prev_once(CbtreeIter *it) {
         uint64_t pub = 0;
         if (iter_raw_current(p, it, &pub)) {
             CbtreeStatus rst = it->leaf_idx > 0 ? iter_raw_load(it, (uint32_t)it->leaf_idx - 1, false)
-                                                : iter_backward_from(it, p, bt_get_u64(it->rbuf + 8), pub);
+                                                : iter_backward_from(it, p, it->leaf_id, bt_get_u64(it->rbuf + 8), pub);
             bt_ebr_exit(&p->ebr, slot);
             return rst;
         }
@@ -12179,7 +12189,7 @@ static CbtreeStatus iter_prev_once(CbtreeIter *it) {
             /* Leaves have no swizzled prev pointer: follow the link like from a raw copy, with the
              * publish_seq that validates it (read while `leaf` was not stale). */
             uint64_t pub = 0;
-            st = node_link_pub(p, leaf, &pub) ? iter_backward_from(it, p, leaf->prev_page, pub)
+            st = node_link_pub(p, leaf, &pub) ? iter_backward_from(it, p, leaf->id, leaf->prev_page, pub)
                                               : (CbtreeStatus)CBTREE_INTERNAL_RETRY;
         }
         bt_ebr_exit(&p->ebr, slot);
@@ -12210,6 +12220,10 @@ static CbtreeStatus iter_prev_once(CbtreeIter *it) {
             const BtNode *prv = NULL;
             st = bt_pager_pin_node_from(p, cur_l->prev_page, cur_l, &prv);
             if (st != CBTREE_OK) break;
+            if (prv->type != CBTREE_PAGE_LEAF || prv->next_page != cur_l->id) { /* see iter_backward_from */
+                st = CBTREE_ERR_CORRUPT_PAGE;
+                break;
+            }
             cur_l = prv;
             if (cur_l->count > 0) {
                 st = iter_load_entry(it, cur_l, cur_l->count - 1);
@@ -12257,8 +12271,13 @@ static CbtreeStatus iter_reseek_once(CbtreeIter *it, bool forward) {
             } else {
                 const BtNode *cur = leaf;
                 while (cur->prev_page != 0) {
+                    CbtreePageID from = cur->id;
                     st = bt_pager_pin_node_from(p, cur->prev_page, cur, &cur);
                     if (st != CBTREE_OK) break;
+                    if (cur->type != CBTREE_PAGE_LEAF || cur->next_page != from) { /* see iter_backward_from */
+                        st = CBTREE_ERR_CORRUPT_PAGE;
+                        break;
+                    }
                     if (cur->count > 0) {
                         st = iter_load_entry(it, cur, cur->count - 1);
                         break;
