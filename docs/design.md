@@ -8,7 +8,7 @@ This document describes the internal data structures, on-disk file formats, conc
 
 ```text
 cbtree/
-├── cbtree.h                 # Single public C/C++ header (52 exported cbtree_* symbols)
+├── cbtree.h                 # Single public C/C++ header (53 exported cbtree_* symbols)
 ├── cbtree.c                 # Amalgamated C11 implementation (zero third-party deps)
 ├── Makefile                 # Targets: lib, server, test, test-tsan, chaos, chaos-tsan, bench, proof
 ├── docs/
@@ -230,6 +230,18 @@ A lock-free reader may hold a node that is no longer the current version of its 
 - **Cross-process lock:** the compacted file is opened and `flock`ed **before** `rename()`, so another process cannot lock the new inode in between.
 - **Iterators** treat `leaf_id` as a hint: the pinned page must still hold the current key at `leaf_idx`, and any failure (including an ID renumbered by compaction) falls through to a re-seek by key.
 
+### 4.6 Interleaved Batch Point Lookup (`cbtree_get_batch_visit`)
+
+A single `cbtree_get` on a hot tree is a chain of dependent loads (node header → `key_prefixes` → `slots[lo]` → arena), so its latency is the sum of those misses. `cbtree_get_batch_visit()` overlaps the misses of independent keys (AMAC-style):
+
+- Keys are processed in chunks of `CBTREE_GV_CHUNK = 256` under **one** `bt_ebr_enter()`/`bt_ebr_exit()` pair. Inside a chunk a window of `CBTREE_GV_WINDOW = 16` cursors is stepped round-robin; a finished cursor is refilled with the next key.
+- Each cursor is a small state machine — `NODE` (touch + classify the node), `INTERNAL` (`bt_node_find_child` + `acquire` load of `swizzled[cidx]`), `LEAF` (prefix check + `bt_prefix_lower_bound`), `SLOT` (load the 8-byte `BtLeafSlot`), `FINAL` (suffix compare). Every step ends by issuing `__builtin_prefetch` for what the next step will touch (child node's two cachelines, `slots[lo]`, arena key/value lines) and yielding to the next cursor.
+- The fast path only follows `root_cache_node` and swizzled child pointers, i.e. nodes already resident and protected by EBR, exactly like the lock-free part of `cbtree_get`. Leaves whose 4-byte prefix occurs more than once are resolved inline with `bt_node_find_leaf_slot()` (hash-tag filtered). Anything else — no cached root, an unswizzled child, a free or non-flat node, `arena_cap > 65535`, an overflow value, an empty key — marks the key `FALLBACK`, and it is answered by a nested `cbtree_get()` (which handles cold loads, overflow chains and errors).
+- Results are emitted to the callback strictly in index order; a completed prefix of the chunk is emitted eagerly so values are consumed while still in L1. `FOUND` values are passed as pointers into the cached leaf arena (valid only during the callback, since the EBR section is still open).
+- Short key comparisons (`<= 16` bytes) use overlapping 8/4-byte loads instead of a libc `memcmp` call.
+
+Prefetching the whole `key_prefixes[]` range of the next node was tried and removed: it helps when the tree is far larger than L2 (~10% at 1M keys) but costs ~9% end-to-end in `cbtree-redis` on a cache-resident 100K-key working set.
+
 ---
 
 ## 5. Write Paths, Group Commit & Crash Recovery
@@ -335,16 +347,16 @@ Tests reach each crash point with a hidden hook (`cbtree_test_ckpt_hook`, stages
 `examples/redis_server.c` spawns `N` independent worker threads (`--threads N`), each binding a `SO_REUSEPORT` TCP listener on the same port and running its own Linux `epoll` instance:
 
 - **Phase 1 (Drain):** Accept pending connections (`TCP_NODELAY`, `O_NONBLOCK`); read from all `EPOLLIN` sockets, stopping immediately on short reads (`nr < avail`) to avoid redundant `EAGAIN` syscalls.
-- **Phase 2 (Parse & Coalesce):** Stream-parse RESP2 multibulk and inline commands across all ready connections. `GET`/`MGET`/`RANGE`/`KEYS`/`EXISTS`/`PING` execute immediately without locks. Consecutive `SET key val` commands across all ready connections accumulate in a stack-allocated `WorkerBatch` (`WB_CAP = 512`) and commit together in one `cbtree_put_batch()` call. Any non-`SET` command flushes `WorkerBatch` first to preserve strict per-connection reply ordering.
+- **Phase 2 (Parse & Coalesce):** Stream-parse RESP2 multibulk and inline commands across all ready connections. `MGET`/`RANGE`/`KEYS`/`EXISTS`/`PING` execute immediately without locks. Consecutive `SET key val` commands across all ready connections accumulate in a stack-allocated `WorkerBatch` (`WB_CAP = 512`) and commit together in one `cbtree_put_batch()` call. Consecutive `GET key` commands accumulate the same way in a separate GET queue and are answered by one `cbtree_get_batch_visit()` call, whose callback appends each reply straight into the owning connection's `wbuf` (no value copy). A `SET` flushes pending GETs first, a `GET` flushes pending SETs first, and any other command flushes both, so per-connection read-your-writes and reply ordering are unchanged. An exact-match parser for the common `*2\r\n$3\r\nGET\r\n$<n>\r\n<key>\r\n` frame skips the general RESP parser, and replies for values under 100 bytes are written with a single buffer reservation.
 - **Phase 3 (Flush):** Compact each connection's `rbuf`, format bulk replies without `snprintf`, flush `wbuf`, and invoke `epoll_ctl(EPOLL_CTL_MOD)` only when `EPOLLOUT` interest changes. Adaptive brief polling (`timeout_ms = 0` for 64 idle ticks, then `50 ms`) minimizes `P=1` wakeup latency.
 
 ---
 
 ## 7. Public API & Configuration (`CbtreeOptions`)
 
-`cbtree.h` exports 52 `cbtree_*` symbols covering:
+`cbtree.h` exports 53 `cbtree_*` symbols covering:
 - **Lifecycle & Defaults:** `cbtree_options_default`, `cbtree_open` (with cross-process `flock()` exclusive/shared locking), `cbtree_close`.
-- **Point & Batch Operations:** `cbtree_put`, `cbtree_put_batch`, `cbtree_get`, `cbtree_get_into` (returns `CBTREE_ERR_BUFFER_TOO_SMALL` on truncation), `cbtree_get_batch` (high-QD Linux `io_uring` `IORING_OP_READ` level-synchronous wave lookup), `cbtree_exists`, `cbtree_delete`.
+- **Point & Batch Operations:** `cbtree_put`, `cbtree_put_batch`, `cbtree_get`, `cbtree_get_into` (returns `CBTREE_ERR_BUFFER_TOO_SMALL` on truncation), `cbtree_get_batch` (high-QD Linux `io_uring` `IORING_OP_READ` level-synchronous wave lookup), `cbtree_get_batch_visit` (zero-copy interleaved, prefetching lookup of cached keys with an in-order callback; see §4.6), `cbtree_exists`, `cbtree_delete`.
 - **Mixed Atomic WriteBatch:** `cbtree_batch_new`, `cbtree_batch_put`, `cbtree_batch_delete`, `cbtree_batch_count`, `cbtree_batch_clear`, `cbtree_batch_commit` (single compact `WALL` logical WAL frame supporting both `PUT` and `DELETE`), `cbtree_batch_free`.
 - **Bidirectional Pull Iterator & Callback Scans:** `cbtree_iter_new`, `cbtree_iter_seek_first`, `cbtree_iter_seek_last`, `cbtree_iter_seek`, `cbtree_iter_next`, `cbtree_iter_prev`, `cbtree_iter_valid`, `cbtree_iter_key`, `cbtree_iter_val`, `cbtree_iter_free`, plus `cbtree_scan` and `cbtree_prefix_scan`.
 - **Explicit Transactions:** `cbtree_begin` (blocks on `write_mu`), `cbtree_try_begin` (non-blocking), `cbtree_tx_put`, `cbtree_tx_get`, `cbtree_tx_delete`, `cbtree_tx_scan`, `cbtree_tx_prefix_scan`, `cbtree_tx_commit`, `cbtree_tx_rollback`.
@@ -372,7 +384,7 @@ Application developers integrating `cbtree` should be aware of the following rem
 - **Values up to 1 GiB:** Empty values (`val_len == 0`) are valid. Maximum value size is `0x3FFFFFFF` (1 GiB - 1 B); larger values return `CBTREE_ERR_VALUE_TOO_LARGE`. Values exceeding half-page inline capacity (`4 + key_len + val_len > (page_size - 32) / 2`, ~2,032 B on 4 KiB pages) are stored in overflow page chains outside the hot leaf cache and incur extra `pread()` + CRC32 work on reads (one `pread` per contiguous run of up to 64 pages).
 
 ### 8.2 Read, Scan & Iterator Semantics
-- **No multi-page MVCC snapshot isolation:** Point lookups (`cbtree_get` / `cbtree_get_into` / `cbtree_exists`) are linearizable. `cbtree_get_batch()` resolves each key independently at its own point in time (no cross-key snapshot); with the default `mmap`, cache misses use optimistic read-through point reads, while `io_uring` cold-read waves run when `disable_mmap = true`. Multi-page traversals (`cbtree_scan`, `cbtree_prefix_scan`, and `CbtreeIter`) provide Read-Committed semantics rather than a frozen point-in-time MVCC snapshot across concurrent writes.
+- **No multi-page MVCC snapshot isolation:** Point lookups (`cbtree_get` / `cbtree_get_into` / `cbtree_exists`) are linearizable. `cbtree_get_batch()` and `cbtree_get_batch_visit()` resolve each key independently at its own point in time (no cross-key snapshot); a `cbtree_get_batch_visit()` value pointer is valid only inside its callback, and the callback must not call mutating APIs on the same handle; with the default `mmap`, cache misses use optimistic read-through point reads, while `io_uring` cold-read waves run when `disable_mmap = true`. Multi-page traversals (`cbtree_scan`, `cbtree_prefix_scan`, and `CbtreeIter`) provide Read-Committed semantics rather than a frozen point-in-time MVCC snapshot across concurrent writes.
 - **Iterator & callback lifetimes:** `CbtreeIter` is **not thread-safe** — create a separate iterator per thread. Pointers returned by `cbtree_iter_key()` / `cbtree_iter_val()` are invalidated by the next seek/next/prev call or `cbtree_iter_free()`, and all iterators must be freed before `cbtree_close()`. Likewise, `key` and `val` slices passed to `CbtreeScanCallback` are valid only for the duration of the callback invocation (copy them if retained). `cbtree_scan()` / `cbtree_prefix_scan()` release internal locks before invoking the callback (so nested reads or auto-commit writes inside the callback are safe), whereas `cbtree_tx_scan()` / `cbtree_tx_prefix_scan()` execute under `write_mu` and must not invoke auto-commit write APIs.
 - **Pure byte-slice KV model:** No built-in TTL/expiration, secondary indexes, compression, encryption, partial value updates, or atomic read-modify-write primitives (`CAS`/`INCR`); those must be layered on top via transactions or application locks (as in `cbtree-redis`).
 

@@ -195,7 +195,7 @@ CbtreeStatus cbtree_get_batch(CbtreeDB *db,
 /*
  * Zero-copy, latency-hiding batch point lookup for hot (cached) data:
  *   - Interleaves up to 16 lookups at a time, issuing software prefetches for each lookup's next
- *     node / key-prefix array / slot / arena line before switching to another one, so the cache
+ *     node header / slot / arena line before switching to another one, so the cache
  *     misses of independent keys overlap instead of serializing.
  *   - Calls `fn` exactly once per key, in index order 0..count-1, with that key's status
  *     (CBTREE_OK / CBTREE_ERR_NOT_FOUND / error). On CBTREE_OK `val` / `val_len` is the value;
