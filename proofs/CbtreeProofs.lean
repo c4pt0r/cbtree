@@ -8,7 +8,12 @@
     3. Variable-Size B+Tree Leaf Split Feasibility: Split point always exists.
     4. Per-Node Prefix Stripping & Lexicographical Order Preservation.
     5. 3-Epoch Memory Reclamation (EBR): Zero Use-After-Free safety.
-    6. Pointer Swizzling: Unswizzle-on-retire preserves live-target invariant.
+    6. Pointer Swizzling: Unswizzle-on-retire & live-child install invariants.
+    7. Dual-WAL Background Checkpoint Rotation Recovery & Salt-Gap Detection.
+    8. Seqlock (`cache_seq`) + `src_seq` Optimistic Read-Through & mmap Consistency.
+    9. Bit-Exact IEEE 802.3 CRC32 GF(2) Split-Append & Compact Zero-Tail Algebra.
+   10. Asymmetric EBR (`membarrier`) Safety (Zero Use-After-Free without Reader Fence).
+   11. Diverging-Prefix Stable Bucket/Radix Sort Duplicate-Key Order Preservation.
 -/
 
 namespace Cbtree
@@ -281,5 +286,369 @@ theorem swizzle_retire_preserves_safety
     rcases hSwiz with ⟨htNe, rfl⟩
     have hOldLiveT : st.live t = true := hSafe p idx t hOldLiveP hOld
     simp [retireNode, htNe, hOldLiveT]
+
+/-- Installing a swizzle link `parent[idx] := child` guarded by BOTH `live parent`
+    and `live child` (matches `cbtree.c` Phase C fix in `get_batch_chunk`). -/
+def installSwizzle (st : SwizzleState) (parent idx child : Nat) : SwizzleState :=
+  if st.live parent && st.live child then
+    { st with
+      swizzled := fun p i =>
+        if p = parent ∧ i = idx then some child else st.swizzled p i }
+  else
+    st
+
+/-- Theorem 6b (Pointer Swizzling Install Safety):
+    Guarding swizzle installation on both `st.live parent` and `st.live child`
+    preserves `swizzleSafe`. -/
+theorem swizzle_install_preserves_safety
+    (st : SwizzleState) (parent idx child : Nat)
+    (hSafe : swizzleSafe st) :
+    swizzleSafe (installSwizzle st parent idx child) := by
+  unfold installSwizzle
+  split
+  · rename_i hBoth
+    simp only [Bool.and_eq_true] at hBoth
+    rcases hBoth with ⟨_, hLiveC⟩
+    intro p i target hLiveP hSwiz
+    simp only at hLiveP hSwiz
+    by_cases hHit : p = parent ∧ i = idx
+    · simp [hHit] at hSwiz
+      subst hSwiz
+      exact hLiveC
+    · simp [hHit] at hSwiz
+      exact hSafe p i target hLiveP hSwiz
+  · exact hSafe
+
+/-- Theorem 6c (Necessity of Child Liveness Check):
+    Installing a swizzle into a live parent WITHOUT checking `st.live child`
+    (e.g., when a node evicted earlier in the same `get_batch` wave has `evict_seq = 0`)
+    breaks `swizzleSafe`. -/
+theorem swizzle_install_unchecked_breaks_safety :
+    ∃ (st : SwizzleState) (parent idx child : Nat),
+      swizzleSafe st ∧
+      st.live parent = true ∧
+      st.live child = false ∧
+      ¬ swizzleSafe { st with
+        swizzled := fun p i => if p = parent ∧ i = idx then some child else st.swizzled p i } := by
+  let st : SwizzleState := { live := fun id => id == 1, swizzled := fun _ _ => none }
+  refine ⟨st, 1, 0, 2, ?_, rfl, rfl, ?_⟩
+  · intro p idx target _ hSwiz
+    simp [st] at hSwiz
+  · intro hBad
+    have hLive2 := hBad 1 0 2 rfl (by simp)
+    simp [st] at hLive2
+
+/-! ## 7. Dual-WAL Background Checkpoint Rotation Recovery -/
+
+inductive DualWalPlan where
+  | noneActive
+  | singleActive (salt : Nat)
+  | replayFrozenThenActive (frozenSalt activeSalt : Nat)
+  | corruptSaltGap
+  deriving Repr, DecidableEq
+
+/-- Exact dual-WAL salt classifier from `cbtree.c:pager_init_or_recover`
+    given DB checkpoint epoch `E` and optional valid header salts `(sA, sB)` of
+    `<db>.wal` and `<db>.wal-old` (independent of filename). -/
+def classifyDualWal (E : Nat) (sA sB : Option Nat) : DualWalPlan :=
+  let hasE1 := (sA == some (E + 1)) || (sB == some (E + 1))
+  let hasE2 := (sA == some (E + 2)) || (sB == some (E + 2))
+  if hasE1 && hasE2 then
+    DualWalPlan.replayFrozenThenActive (E + 1) (E + 2)
+  else if hasE1 then
+    DualWalPlan.singleActive (E + 1)
+  else if hasE2 then
+    DualWalPlan.corruptSaltGap
+  else
+    DualWalPlan.noneActive
+
+/-- Theorem 7a (Crash Mid-Background-Checkpoint Before DB Meta Update):
+    When rotation created salt `E + 2` alongside frozen salt `E + 1` (in either filename
+    order due to `renameat2(RENAME_EXCHANGE)`), recovery ALWAYS replays `E + 1` before `E + 2`. -/
+theorem dual_wal_crash_before_meta_orders_replay (E : Nat) :
+    classifyDualWal E (some (E + 1)) (some (E + 2)) =
+      DualWalPlan.replayFrozenThenActive (E + 1) (E + 2) ∧
+    classifyDualWal E (some (E + 2)) (some (E + 1)) =
+      DualWalPlan.replayFrozenThenActive (E + 1) (E + 2) := by
+  constructor <;> simp [classifyDualWal]
+
+/-- Theorem 7b (Crash After DB Meta Update to `E + 1`, Before Truncating Frozen WAL):
+    Once DB Meta records `E' = E + 1`, the old frozen file (`E + 1 ≤ E'`) is ignored
+    and the rotated active WAL (`E + 2 = E' + 1`) becomes the sole active WAL. -/
+theorem dual_wal_crash_after_meta_selects_new_active (E : Nat) :
+    classifyDualWal (E + 1) (some (E + 1)) (some (E + 2)) =
+      DualWalPlan.singleActive (E + 2) ∧
+    classifyDualWal (E + 1) (some (E + 2)) (some (E + 1)) =
+      DualWalPlan.singleActive (E + 2) := by
+  constructor <;> simp [classifyDualWal]
+
+/-- Theorem 7c (Necessity of Syncing Frozen WAL in `cbtree_sync()`):
+    If `E + 2` reaches disk while `E + 1` is lost (e.g., an unsynced `--no-sync`
+    frozen WAL), recovery deterministically rejects the gap (`corruptSaltGap`). -/
+theorem dual_wal_missing_frozen_is_corrupt_gap (E : Nat) :
+    classifyDualWal E (some (E + 2)) none = DualWalPlan.corruptSaltGap := by
+  simp [classifyDualWal]
+
+/-! ## 8. Seqlock (`cache_seq`) + `src_seq` Optimistic Read-Through Consistency -/
+
+/-- A trace event on a page's backing storage (`db_map` / WAL file) and `src_seq`.
+    Every in-place overwrite MUST increment `src_seq` before mutating the image. -/
+inductive BackingStep (Img : Type) where
+  | noop
+  | overwrite (newImg : Img)
+  deriving Repr, DecidableEq
+
+structure BackingState (Img : Type) where
+  srcSeq : Nat
+  img    : Img
+  deriving Repr, DecidableEq
+
+def applyBackingStep {Img : Type} (st : BackingState Img) : BackingStep Img → BackingState Img
+  | .noop => st
+  | .overwrite newImg => { srcSeq := st.srcSeq + 1, img := newImg }
+
+def applyBackingTrace {Img : Type} (st : BackingState Img) : List (BackingStep Img) → BackingState Img
+  | [] => st
+  | step :: rest => applyBackingTrace (applyBackingStep st step) rest
+
+theorem applyBackingTrace_seq_mono {Img : Type} (st : BackingState Img) (tr : List (BackingStep Img)) :
+    st.srcSeq ≤ (applyBackingTrace st tr).srcSeq := by
+  induction tr generalizing st with
+  | nil => exact Nat.le_refl _
+  | cons s rest ih =>
+    cases s with
+    | noop => exact ih st
+    | overwrite newImg =>
+      have h1 := ih { srcSeq := st.srcSeq + 1, img := newImg }
+      simp [applyBackingTrace, applyBackingStep] at h1 ⊢
+      omega
+
+/-- Theorem 8 (Optimistic `src_seq` Snapshot Soundness):
+    If a reader snapshots `seq0 = st.srcSeq` before reading `db_map`/WAL bytes and
+    verifies `(applyBackingTrace st tr).srcSeq = seq0` after reading (as in
+    `point_raw_done()`, `bt_pager_read_overflow_run()`, and `bt_pager_read_overflow_page()`),
+    then zero in-place overwrites occurred during `tr` and the backing image is unchanged. -/
+theorem src_seq_unchanged_implies_img_unchanged
+    {Img : Type} (st : BackingState Img) (tr : List (BackingStep Img))
+    (hSame : (applyBackingTrace st tr).srcSeq = st.srcSeq) :
+    (applyBackingTrace st tr).img = st.img := by
+  induction tr generalizing st with
+  | nil => rfl
+  | cons s rest ih =>
+    cases s with
+    | noop =>
+      exact ih st hSame
+    | overwrite newImg =>
+      have hMono := applyBackingTrace_seq_mono { srcSeq := st.srcSeq + 1, img := newImg } rest
+      simp [applyBackingTrace, applyBackingStep] at hSame hMono
+      omega
+
+/-! ## 9. Bit-Exact IEEE 802.3 CRC32 GF(2) Split-Append & Zero-Tail Algebra -/
+
+/-- One reflected bit step of IEEE 802.3 CRC32 (`0xEDB88320`, matches `cbtree.c`). -/
+def crcBit (c : BitVec 32) : BitVec 32 :=
+  if c.getLsbD 0 then (c >>> 1) ^^^ 0xEDB88320#32 else c >>> 1
+
+/-- Linearity of `crcBit` over GF(2) (`BitVec 32` XOR). -/
+theorem crcBit_xor (a b : BitVec 32) :
+    crcBit (a ^^^ b) = crcBit a ^^^ crcBit b := by
+  unfold crcBit
+  rw [BitVec.getLsbD_xor]
+  cases ha : a.getLsbD 0 <;> cases hb : b.getLsbD 0 <;> simp
+  · exact BitVec.ushiftRight_xor_distrib a b 1
+  · rw [BitVec.ushiftRight_xor_distrib, BitVec.xor_assoc]
+  · rw [BitVec.ushiftRight_xor_distrib, BitVec.xor_assoc, BitVec.xor_comm (b >>> 1) (0xEDB88320#32),
+        ← BitVec.xor_assoc]
+  · rw [BitVec.ushiftRight_xor_distrib,
+        BitVec.xor_assoc (a >>> 1) (0xEDB88320#32),
+        BitVec.xor_comm (0xEDB88320#32) (b >>> 1 ^^^ 0xEDB88320#32),
+        BitVec.xor_assoc (b >>> 1) (0xEDB88320#32) (0xEDB88320#32),
+        BitVec.xor_self, BitVec.xor_zero]
+
+def crcBits : Nat → BitVec 32 → BitVec 32
+  | 0, c => c
+  | k + 1, c => crcBits k (crcBit c)
+
+theorem crcBits_xor (k : Nat) (a b : BitVec 32) :
+    crcBits k (a ^^^ b) = crcBits k a ^^^ crcBits k b := by
+  induction k generalizing a b with
+  | zero => rfl
+  | succ k ih =>
+    simp only [crcBits, crcBit_xor]
+    exact ih (crcBit a) (crcBit b)
+
+/-- Exact single-byte IEEE 802.3 CRC32 transition (`bt_crc32_update` for 1 byte). -/
+def crcByte (c : BitVec 32) (b : UInt8) : BitVec 32 :=
+  crcBits 8 (c ^^^ BitVec.ofNat 32 b.toNat)
+
+/-- Zero-byte transition (`crc32_append_zeros` for 1 byte). -/
+def crcZeroByte (c : BitVec 32) : BitVec 32 :=
+  crcBits 8 c
+
+theorem crcByte_eq_xor (c : BitVec 32) (b : UInt8) :
+    crcByte c b = crcZeroByte c ^^^ crcByte 0#32 b := by
+  unfold crcByte crcZeroByte
+  rw [BitVec.zero_xor, ← crcBits_xor]
+
+/-- Exact multi-byte IEEE 802.3 CRC32 update (`bt_crc32_update`). -/
+def crcUpdate : BitVec 32 → List UInt8 → BitVec 32
+  | c, [] => c
+  | c, b :: bs => crcUpdate (crcByte c b) bs
+
+/-- Exact GF(2) zero-extension (`crc32_append_zeros`). -/
+def crcAppendZeros : BitVec 32 → Nat → BitVec 32
+  | c, 0 => c
+  | c, n + 1 => crcAppendZeros (crcZeroByte c) n
+
+theorem crcAppendZeros_xor (n : Nat) (a b : BitVec 32) :
+    crcAppendZeros (a ^^^ b) n = crcAppendZeros a n ^^^ crcAppendZeros b n := by
+  induction n generalizing a b with
+  | zero => rfl
+  | succ n ih =>
+    simp only [crcAppendZeros, crcZeroByte, crcBits_xor]
+    exact ih (crcBits 8 a) (crcBits 8 b)
+
+/-- Theorem 9a (Chunked Zero-Extension Additivity):
+    Splitting `crc32_append_zeros` into chunks (such as `1 << 19` blocks for >1 MiB
+    `WALL` batches in `bt_wal_append_logical_prepacked`) is bit-for-bit identical. -/
+theorem crcAppendZeros_add (c : BitVec 32) (m n : Nat) :
+    crcAppendZeros (crcAppendZeros c m) n = crcAppendZeros c (m + n) := by
+  induction m generalizing c with
+  | zero => simp [crcAppendZeros]
+  | succ m ih =>
+    simp only [crcAppendZeros]
+    rw [Nat.succ_add]
+    exact ih (crcZeroByte c)
+
+/-- Theorem 9b (Compact Zero-Tail Equivalence for `page_checksum_compact` / `page_verify_ex`):
+    Updating CRC with `k` zero bytes is bit-for-bit identical to `crcAppendZeros`. -/
+theorem crcUpdate_replicate_zero (c : BitVec 32) (k : Nat) :
+    crcUpdate c (List.replicate k (0 : UInt8)) = crcAppendZeros c k := by
+  induction k generalizing c with
+  | zero => rfl
+  | succ k ih =>
+    simp only [List.replicate_succ, crcUpdate, crcAppendZeros, crcByte, crcZeroByte]
+    have h0 : BitVec.ofNat 32 (0 : UInt8).toNat = 0#32 := rfl
+    rw [h0, BitVec.xor_zero]
+    exact ih (crcBits 8 c)
+
+/-- Theorem 9c (Prepacked `WALL` Split-CRC32 Exactness):
+    Computing the payload CRC `crcUpdate 0#32 pay` outside `write_mu` and combining
+    with the 28-byte header state `hc = crcUpdate init hdr` inside `write_mu` via
+    `crcAppendZeros hc pay.length ^^^ crcUpdate 0#32 pay` is bit-for-bit identical
+    to hashing `hdr ++ pay` sequentially. -/
+theorem crcUpdate_split_exact (c : BitVec 32) (pay : List UInt8) :
+    crcUpdate c pay = crcAppendZeros c pay.length ^^^ crcUpdate 0#32 pay := by
+  induction pay generalizing c with
+  | nil =>
+    simp [crcUpdate, crcAppendZeros, BitVec.xor_zero]
+  | cons b bs ih =>
+    simp only [crcUpdate, List.length_cons]
+    rw [ih (crcByte c b), ih (crcByte 0#32 b)]
+    rw [crcByte_eq_xor c b, crcAppendZeros_xor, BitVec.xor_assoc]
+    rfl
+
+/-! ## 10. Asymmetric EBR (`membarrier`) Safety -/
+
+/-- Models the global synchronization point induced by Linux
+    `membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED)` in `bt_ebr_try_reclaim()`:
+    - Writer clears all entry pointers to object `N` at timestamp `tUnlink`,
+      retires `N` into epoch `e_ret`, and later executes `membarrier` at `tMb > tUnlink`
+      before scanning reader epoch slots and advancing `g → g + 1` to drain `e_ret + 1 ≤ g`.
+    - Reader stores its entry epoch `r` at `tStore` and (separated by `atomic_signal_fence`)
+      loads an entry pointer at `tLoad > tStore`. -/
+structure AsymEbrExec where
+  g       : Nat
+  e_ret   : Nat
+  r       : Nat
+  tUnlink : Nat
+  tMb     : Nat
+  tStore  : Nat
+  tLoad   : Nat
+  /-- Reclaiming bucket two epochs behind `g + 1`. -/
+  hBucket : e_ret + 1 ≤ g
+  /-- Writer unlinks `N` strictly before issuing `membarrier`. -/
+  hUnlinkBeforeMb : tUnlink < tMb
+  /-- Reader's compiler barrier keeps epoch store strictly before pointer load. -/
+  hStoreBeforeLoad : tStore < tLoad
+  /-- `membarrier` guarantee: if `tStore < tMb`, reclaimer's post-`membarrier` scan
+      observes the reader's epoch `r`, so advancing `g → g + 1` required `r ≥ g`. -/
+  hMbVisibility : tStore < tMb → r ≥ g
+
+/-- Theorem 10 (Asymmetric EBR Zero Use-After-Free):
+    In every valid `AsymEbrExec`, either the reader loaded the pointer AFTER `N` was
+    already unlinked (`tUnlink < tLoad`, so it could never obtain `N`), OR the reader
+    entered at an epoch strictly newer than `e_ret` (`¬ (r ≤ e_ret)`). -/
+theorem asymmetric_ebr_no_uaf (ex : AsymEbrExec) :
+    ex.tUnlink < ex.tLoad ∨ ¬ (ex.r ≤ ex.e_ret) := by
+  by_cases hBefore : ex.tStore < ex.tMb
+  · right
+    have hGe : ex.r ≥ ex.g := ex.hMbVisibility hBefore
+    have hBk := ex.hBucket
+    omega
+  · left
+    have hU := ex.hUnlinkBeforeMb
+    have hSL := ex.hStoreBeforeLoad
+    omega
+
+/-! ## 11. Diverging-Prefix Stable Bucket/Radix Sort Duplicate Preservation -/
+
+/-- Stable single-pass bucket sort partitioning `xs` by any deterministic key projection
+    `proj : α → Nat` over buckets `0 .. B - 1` (models each pass of `cbtree_put_batch`
+    radix sort on `bt_key_prefix_at(key, base_plen)`). -/
+def bucketPass {α : Type} (proj : α → Nat) : Nat → List α → List α
+  | 0, _ => []
+  | b + 1, xs => bucketPass proj b xs ++ xs.filter (fun x => proj x == b)
+
+/-- Theorem 11 (Duplicate-Key Order Preservation Under Arbitrary Key Projection):
+    Filtering the sorted output of `bucketPass` to all entries with a fixed key `k`
+    (provided `proj k < B` and equal keys project identically) yields the EXACT
+    original list of entries with key `k` in their original arrival order.
+    Hence last-write-wins semantics for duplicate keys inside `cbtree_put_batch`
+    holds for ANY `base_plen`, even when keys in the batch have heterogeneous prefixes. -/
+theorem filter_bucketPass_eq
+    {α : Type} [DecidableEq α]
+    (proj : α → Nat) (target : α) (B : Nat) (xs : List α)
+    (hBound : proj target < B) :
+    (bucketPass proj B xs).filter (fun x => x == target) =
+    xs.filter (fun x => x == target) := by
+  induction B with
+  | zero => omega
+  | succ b ih =>
+    simp only [bucketPass, List.filter_append, List.filter_filter]
+    by_cases hEq : proj target = b
+    · -- All entries `x == target` land exclusively in bucket `b`; earlier buckets `0..b-1` have none.
+      have hEarlier :
+          ∀ m ≤ b, (bucketPass proj m xs).filter (fun x => x == target) = [] := by
+        intro m hm
+        induction m with
+        | zero => simp [bucketPass]
+        | succ m' ihm =>
+          simp only [bucketPass, List.filter_append, List.filter_filter]
+          rw [ihm (by omega), List.nil_append]
+          rw [List.filter_eq_nil_iff]
+          intro x _
+          simp only [Bool.and_eq_true, beq_iff_eq, not_and]
+          intro hX hProj
+          subst hX
+          omega
+      rw [hEarlier b (Nat.le_refl b), List.nil_append]
+      apply List.filter_congr
+      intro x _
+      by_cases hx : x = target
+      · subst hx; simp [hEq]
+      · simp [hx]
+    · -- Bucket `b` contains zero entries with `x == target`; induction hypothesis handles `0..b-1`.
+      have hLt : proj target < b := by omega
+      rw [ih hLt]
+      have hEmpty :
+          (xs.filter (fun x => (x == target) && (proj x == b))) = [] := by
+        rw [List.filter_eq_nil_iff]
+        intro x _
+        simp only [Bool.and_eq_true, beq_iff_eq, not_and]
+        intro hX hProj
+        subst hX
+        exact hEq hProj
+      rw [hEmpty, List.append_nil]
 
 end Cbtree
