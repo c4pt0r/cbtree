@@ -2186,6 +2186,32 @@ static inline size_t bt_prefix_lower_bound(const uint32_t *pfxs, uint32_t n, uin
         while (i < n && pfxs[i] < kpfx) i++;
         return i;
     }
+    {
+        /* Two-level search for large nodes: instead of ~log2(n) dependent loads (binary search),
+         * count the 32-entry blocks whose last prefix is < kpfx with independent loads (they
+         * issue in parallel), then count with SIMD inside the one block that holds the lower bound. */
+        enum { S = 32 };
+        const __m256i sign = _mm256_set1_epi32((int)0x80000000U);
+        const __m256i vkey = _mm256_xor_si256(_mm256_set1_epi32((int)kpfx), sign);
+        uint32_t nb = n / S;
+        uint32_t blk = 0;
+        for (uint32_t j = 0; j < nb; j++) blk += (uint32_t)(pfxs[j * S + (S - 1)] < kpfx);
+        uint32_t start = blk * S;
+        /* Sorted: the entries < kpfx are a prefix of the block, so counting them (branch-free,
+         * no unpredictable early exit) gives the lower bound. */
+        uint32_t lt = 0;
+        if (CBTREE_LIKELY(start + S <= n)) {
+            const uint32_t *b = pfxs + start;
+            for (int v = 0; v < S / 8; v++) {
+                __m256i vp = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(b + 8 * v)), sign);
+                lt += (uint32_t)__builtin_popcount(
+                    (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(vkey, vp))));
+            }
+        } else {
+            for (uint32_t i = start; i < n; i++) lt += (uint32_t)(pfxs[i] < kpfx);
+        }
+        return (size_t)start + lt;
+    }
 #endif
     size_t base = 0;
     size_t len = n;
@@ -11202,6 +11228,263 @@ CbtreeStatus cbtree_get_batch(CbtreeDB *db,
                              out_lens ? out_lens + off : NULL, out_statuses + off);
     }
     return st;
+}
+
+/* ==================== Interleaved (prefetching) zero-copy batch get ==================== */
+
+/* Lookups in flight at once: enough to cover L2/L3 miss latency, few enough that the prefetches
+ * of one round still sit in L1/L2 when their lookup is stepped again. */
+#ifndef CBTREE_GV_WINDOW
+#define CBTREE_GV_WINDOW 16
+#endif
+#define CBTREE_GV_CHUNK 256
+
+enum {
+    GV_PENDING = 0,
+    GV_FOUND,
+    GV_ABSENT,
+    GV_FALLBACK, /* off the cached fast path: answered by cbtree_get */
+};
+
+enum {
+    GV_ST_NODE = 0,    /* header of `n` prefetched: touch and classify it */
+    GV_ST_INTERNAL,    /* search an internal node, step to the swizzled child */
+    GV_ST_LEAF,        /* lower-bound the leaf's key prefixes, prefetch the slot */
+    GV_ST_SLOT,        /* read the slot, prefetch the arena key/value bytes */
+    GV_ST_FINAL,       /* compare the key suffix, record the value */
+};
+
+typedef struct {
+    const BtNode *n;
+    uint32_t key_idx;
+    uint32_t kpfx;  /* prefix at key offset 0 (what bt_node_find_child expects) */
+    uint32_t lo;
+    uint8_t stage;
+} BtGvCursor;
+
+/* Byte equality for the short key fragments compared per lookup (node prefix, key suffix):
+ * overlapping 8-byte loads instead of a libc memcmp call. */
+static inline bool gv_bytes_eq(const uint8_t *a, const uint8_t *b, size_t n) {
+    if (CBTREE_LIKELY(n <= 16)) {
+        uint64_t x, y;
+        if (n >= 8) {
+            uint64_t x2, y2;
+            memcpy(&x, a, 8); memcpy(&y, b, 8);
+            memcpy(&x2, a + n - 8, 8); memcpy(&y2, b + n - 8, 8);
+            return ((x ^ y) | (x2 ^ y2)) == 0;
+        }
+        if (n >= 4) {
+            uint32_t u, v, u2, v2;
+            memcpy(&u, a, 4); memcpy(&v, b, 4);
+            memcpy(&u2, a + n - 4, 4); memcpy(&v2, b + n - 4, 4);
+            return ((u ^ v) | (u2 ^ v2)) == 0;
+        }
+        for (size_t i = 0; i < n; i++) if (a[i] != b[i]) return false;
+        return true;
+    }
+    return memcmp(a, b, n) == 0;
+}
+
+static inline void gv_prefetch_node(const BtNode *n) {
+    CBTREE_PREFETCH_R(n);
+    CBTREE_PREFETCH_R((const uint8_t *)n + 64);
+}
+
+/* Advances one lookup by one stage. Returns true when the key's result is final. Mirrors the
+ * cached path of descend_point_read() + bt_node_find_leaf_slot(), split at each dependent load. */
+static inline bool gv_step(BtGvCursor *c, const uint8_t *key, size_t kl,
+                           const uint8_t **out_val, uint32_t *out_len, uint8_t *out_state) {
+    const BtNode *n = c->n;
+    switch (c->stage) {
+    case GV_ST_NODE: {
+        node_touch((BtNode *)n);
+        if (n->type == CBTREE_PAGE_INTERNAL) {
+            c->stage = GV_ST_INTERNAL;
+            return false;
+        }
+        if (CBTREE_UNLIKELY(n->type != CBTREE_PAGE_LEAF || n->slots == NULL || n->arena_cap > 65535U)) {
+            *out_state = GV_FALLBACK; /* FREE (retry), non-flat leaf or corruption: slow path decides */
+            return true;
+        }
+        if (CBTREE_UNLIKELY(n->count == 0)) {
+            *out_state = GV_ABSENT;
+            return true;
+        }
+        if (n->prefix_len > 0) {
+            CBTREE_PREFETCH_R(&n->slots[0]);
+            CBTREE_PREFETCH_R(n->arena);
+        }
+        c->stage = GV_ST_LEAF;
+        return false;
+    }
+    case GV_ST_INTERNAL: {
+        size_t cidx = bt_node_find_child(n, key, kl, c->kpfx);
+        BtNode *sw = n->swizzled ? atomic_load_explicit(&n->swizzled[cidx], memory_order_acquire) : NULL;
+        if (CBTREE_UNLIKELY(sw == NULL)) {
+            *out_state = GV_FALLBACK; /* child not cached: read-through path */
+            return true;
+        }
+        gv_prefetch_node(sw);
+        c->n = sw;
+        c->stage = GV_ST_NODE;
+        return false;
+    }
+    case GV_ST_LEAF: {
+        uint32_t cnt = n->count;
+        uint16_t plen = n->prefix_len;
+        uint32_t kpfx = c->kpfx;
+        if (CBTREE_UNLIKELY(plen > 0)) {
+            if (kl < (size_t)plen || !gv_bytes_eq(key, n->arena + n->slots[0].k_off, plen)) {
+                *out_state = GV_ABSENT;
+                return true;
+            }
+            kpfx = bt_key_prefix_at(key, kl, plen);
+        }
+        const uint32_t *pfxs = n->key_prefixes;
+        size_t lo = bt_prefix_lower_bound(pfxs, cnt, kpfx);
+        if (lo >= cnt || pfxs[lo] != kpfx) {
+            *out_state = GV_ABSENT;
+            return true;
+        }
+        if (CBTREE_UNLIKELY(lo + 1 < cnt && pfxs[lo + 1] == kpfx)) {
+            /* Several keys share the 4B prefix: the reference search (hash tags) resolves it. */
+            BtLeafSlot sl;
+            if (!bt_node_find_leaf_slot(n, key, kl, c->kpfx, &sl)) {
+                *out_state = GV_ABSENT;
+                return true;
+            }
+            if (CBTREE_UNLIKELY(bt_val_is_overflow(sl.raw_vlen))) {
+                *out_state = GV_FALLBACK;
+                return true;
+            }
+            *out_val = n->arena + sl.v_off;
+            *out_len = sl.raw_vlen;
+            *out_state = GV_FOUND;
+            return true;
+        }
+        CBTREE_PREFETCH_R(&n->slots[lo]);
+        c->lo = (uint32_t)lo;
+        c->stage = GV_ST_SLOT;
+        return false;
+    }
+    case GV_ST_SLOT: {
+        BtLeafSlot sl = n->slots[c->lo];
+        if (sl.k_len != kl) {
+            *out_state = GV_ABSENT;
+            return true;
+        }
+        size_t skip = (size_t)n->prefix_len + 4U;
+        if (kl > skip) CBTREE_PREFETCH_R(n->arena + sl.k_off + skip);
+        CBTREE_PREFETCH_R(n->arena + sl.v_off);
+        c->stage = GV_ST_FINAL;
+        return false;
+    }
+    default: { /* GV_ST_FINAL */
+        BtLeafSlot sl = n->slots[c->lo];
+        size_t skip = (size_t)n->prefix_len + 4U;
+        if (kl > skip && !gv_bytes_eq(n->arena + sl.k_off + skip, key + skip, kl - skip)) {
+            *out_state = GV_ABSENT;
+            return true;
+        }
+        if (CBTREE_UNLIKELY(bt_val_is_overflow(sl.raw_vlen))) {
+            *out_state = GV_FALLBACK;
+            return true;
+        }
+        *out_val = n->arena + sl.v_off;
+        *out_len = sl.raw_vlen;
+        *out_state = GV_FOUND;
+        return true;
+    }
+    }
+}
+
+/* Starts the lookup of key `i` at the current root; false (and GV_FALLBACK) if none is cached. */
+static inline bool gv_start(BtPager *p, BtGvCursor *c, const void *const *keys, const size_t *key_lens,
+                            size_t i, uint8_t *state) {
+    BtNode *root = atomic_load_explicit(&p->root_cache_node, memory_order_acquire);
+    if (CBTREE_UNLIKELY(root == NULL)) {
+        state[i] = GV_FALLBACK;
+        return false;
+    }
+    *c = (BtGvCursor){.n = root, .key_idx = (uint32_t)i,
+                      .kpfx = bt_key_prefix((const uint8_t *)keys[i], key_lens[i]), .stage = GV_ST_NODE};
+    return true;
+}
+
+/* Hands key `i`'s answer to `fn`; the caller's EBR guard pins the node `vals[i]` points into. */
+static inline void gv_emit(CbtreeDB *db, const void *const *keys, const size_t *key_lens, size_t base, size_t i,
+                           const uint8_t *const *vals, const uint32_t *lens, const uint8_t *state,
+                           CbtreeGetVisitFn fn, void *ud) {
+    if (CBTREE_LIKELY(state[i] == GV_FOUND)) {
+        fn(ud, base + i, CBTREE_OK, vals[i], lens[i]);
+    } else if (state[i] == GV_ABSENT) {
+        fn(ud, base + i, CBTREE_ERR_NOT_FOUND, NULL, 0);
+    } else {
+        uint8_t *v = NULL;
+        size_t vl = 0;
+        CbtreeStatus st = cbtree_get(db, keys[i], key_lens[i], &v, &vl);
+        fn(ud, base + i, st, st == CBTREE_OK ? v : NULL, st == CBTREE_OK ? vl : 0);
+        free(v);
+    }
+}
+
+static void get_visit_chunk(CbtreeDB *db, const void *const *keys, const size_t *key_lens,
+                            size_t base, size_t count, CbtreeGetVisitFn fn, void *ud) {
+    const uint8_t *vals[CBTREE_GV_CHUNK];
+    uint32_t lens[CBTREE_GV_CHUNK];
+    uint8_t state[CBTREE_GV_CHUNK];
+    BtGvCursor win[CBTREE_GV_WINDOW];
+    BtPager *p = db->pager;
+
+    int slot = bt_ebr_enter(&p->ebr);
+
+    size_t next = 0, active = 0, emitted = 0;
+    for (size_t i = 0; i < count; i++) {
+        state[i] = (!keys[i] || key_lens[i] == 0) ? GV_FALLBACK : GV_PENDING;
+    }
+    /* Fill the window. Each lookup loads the current root when it starts, like a point read. */
+    while (active < CBTREE_GV_WINDOW && next < count) {
+        if (state[next] == GV_PENDING && gv_start(p, &win[active], keys, key_lens, next, state)) active++;
+        next++;
+    }
+    while (active > 0) {
+        for (size_t w = 0; w < active;) {
+            BtGvCursor *c = &win[w];
+            size_t ki = c->key_idx;
+            if (!gv_step(c, (const uint8_t *)keys[ki], key_lens[ki], &vals[ki], &lens[ki], &state[ki])) {
+                w++;
+                continue;
+            }
+            /* Answer the completed prefix now, while its value lines are still in L1. */
+            while (emitted < next && state[emitted] != GV_PENDING) {
+                gv_emit(db, keys, key_lens, base, emitted++, vals, lens, state, fn, ud);
+            }
+            /* Done: refill this window slot with the next pending key, or shrink the window. */
+            bool refilled = false;
+            while (next < count && !refilled) {
+                if (state[next] == GV_PENDING) refilled = gv_start(p, c, keys, key_lens, next, state);
+                next++;
+            }
+            if (refilled) w++;
+            else win[w] = win[--active];
+        }
+    }
+
+    /* Whatever is left (all answered by now) in key order. */
+    while (emitted < count) gv_emit(db, keys, key_lens, base, emitted++, vals, lens, state, fn, ud);
+    bt_ebr_exit(&p->ebr, slot);
+}
+
+CbtreeStatus cbtree_get_batch_visit(CbtreeDB *db, const void *const *keys, const size_t *key_lens,
+                                    size_t count, CbtreeGetVisitFn fn, void *ud) {
+    if (!db || !fn) return CBTREE_ERR_INVALID_ARG;
+    if (count == 0) return CBTREE_OK;
+    if (!keys || !key_lens) return CBTREE_ERR_INVALID_ARG;
+    for (size_t off = 0; off < count; off += CBTREE_GV_CHUNK) {
+        size_t n = count - off < CBTREE_GV_CHUNK ? count - off : CBTREE_GV_CHUNK;
+        get_visit_chunk(db, keys + off, key_lens + off, off, n, fn, ud);
+    }
+    return CBTREE_OK;
 }
 
 CbtreeStatus cbtree_delete(CbtreeDB *db, const void *key, size_t key_len, bool *out_deleted) {

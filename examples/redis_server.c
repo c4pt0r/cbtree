@@ -585,9 +585,49 @@ typedef struct {
     size_t vlens[WB_CAP];
     Conn *conns[WB_CAP];
     size_t cnt;
+    /* Pending GETs (never pending together with SETs): answered by one interleaved
+     * cbtree_get_batch_visit() so the cache misses of independent keys overlap. */
+    const void *gkeys[WB_CAP];
+    size_t gklens[WB_CAP];
+    Conn *gconns[WB_CAP];
+    size_t gcnt;
 } WorkerBatch;
 
+static void get_batch_reply(void *ud, size_t idx, CbtreeStatus st, const void *val, size_t vlen) {
+    WorkerBatch *wb = (WorkerBatch *)ud;
+    DynBuf *out = &wb->gconns[idx]->wbuf;
+    if (st == CBTREE_OK && vlen < 100) {
+        /* `$<1-2 digits>\r\n<val>\r\n` written in one reserve. */
+        if (!dbuf_reserve(out, vlen + 7)) return;
+        uint8_t *w = out->data + out->len;
+        *w++ = '$';
+        if (vlen >= 10) *w++ = (uint8_t)('0' + vlen / 10);
+        *w++ = (uint8_t)('0' + vlen % 10);
+        *w++ = '\r';
+        *w++ = '\n';
+        memcpy(w, val, vlen);
+        w += vlen;
+        *w++ = '\r';
+        *w++ = '\n';
+        out->len = (size_t)(w - out->data);
+    } else if (st == CBTREE_OK) dbuf_append_bulk(out, val, vlen);
+    else if (st == CBTREE_ERR_NOT_FOUND) dbuf_append(out, "$-1\r\n", 5);
+    else dbuf_append_err(out, cbtree_status_str(st));
+}
+
+static void worker_get_flush(CbtreeDB *db, WorkerBatch *wb) {
+    if (wb->gcnt == 0) return;
+    CbtreeStatus st = cbtree_get_batch_visit(db, wb->gkeys, wb->gklens, wb->gcnt, get_batch_reply, wb);
+    if (st != CBTREE_OK) {
+        for (size_t i = 0; i < wb->gcnt; i++) dbuf_append_err(&wb->gconns[i]->wbuf, cbtree_status_str(st));
+    }
+    wb->gcnt = 0;
+}
+
+static void worker_get_flush(CbtreeDB *db, WorkerBatch *wb);
+
 static void worker_batch_flush(CbtreeDB *db, WorkerBatch *wb) {
+    worker_get_flush(db, wb);
     if (wb->cnt == 0) return;
     CbtreeStatus st = cbtree_put_batch(db, wb->keys, wb->klens, wb->vals, wb->vlens, wb->cnt);
     if (st == CBTREE_OK) {
@@ -645,9 +685,39 @@ static int create_reuseport_listener(const char *host, int port) {
 }
 
 /* Parses all complete pipelined RESP commands in c->rbuf, coalescing SETs into worker-wide batch! */
+/* Fast path for the dominant frame `*2\r\n$3\r\nGET\r\n$<len>\r\n<key>\r\n` (any case of GET).
+ * Returns bytes consumed and the key slice, or 0 when the frame is not exactly that (or incomplete):
+ * the general parser then decides. */
+static inline size_t parse_get_fast(const uint8_t *p, size_t len, const uint8_t **key, size_t *klen) {
+    if (len < 18 || memcmp(p, "*2\r\n$3\r\n", 8) != 0) return 0;
+    if ((p[8] | 0x20) != 'g' || (p[9] | 0x20) != 'e' || (p[10] | 0x20) != 't') return 0;
+    if (p[11] != '\r' || p[12] != '\n' || p[13] != '$') return 0;
+    size_t i = 14, kl = 0;
+    while (i < len && p[i] >= '0' && p[i] <= '9' && i < 14 + 9) kl = kl * 10 + (size_t)(p[i++] - '0');
+    if (i == 14 || i + 2 > len || p[i] != '\r' || p[i + 1] != '\n') return 0;
+    i += 2;
+    if (len - i < kl + 2 || p[i + kl] != '\r' || p[i + kl + 1] != '\n') return 0;
+    *key = p + i;
+    *klen = kl;
+    return i + kl + 2;
+}
+
 static void process_conn_buffer(CbtreeDB *db, Conn *c, WorkerBatch *wb) {
     size_t pos = c->rpos;
     while (pos < c->rbuf.len) {
+        const uint8_t *fkey;
+        size_t fklen;
+        size_t fn = parse_get_fast(c->rbuf.data + pos, c->rbuf.len - pos, &fkey, &fklen);
+        if (fn > 0) {
+            pos += fn;
+            if (wb->cnt > 0) worker_batch_flush(db, wb);
+            wb->gkeys[wb->gcnt] = fkey;
+            wb->gklens[wb->gcnt] = fklen;
+            wb->gconns[wb->gcnt] = c;
+            wb->gcnt++;
+            if (wb->gcnt == WB_CAP) worker_get_flush(db, wb);
+            continue;
+        }
         RespCmd cmd;
         ssize_t n = parse_resp_cmd(c->rbuf.data + pos, c->rbuf.len - pos, &cmd);
         if (n == 0) break; /* Need more bytes */
@@ -660,8 +730,22 @@ static void process_conn_buffer(CbtreeDB *db, Conn *c, WorkerBatch *wb) {
         }
         pos += (size_t)n;
 
+        /* Coalesce consecutive `GET key` commands across pipelines & connections into one interleaved
+         * batch lookup. Pending SETs are committed first, so a GET still sees every earlier SET. */
+        if (cmd.argc == 2 && cmd_eq(cmd.args[0].ptr, cmd.args[0].len, "GET")) {
+            if (wb->cnt > 0) worker_batch_flush(db, wb);
+            wb->gkeys[wb->gcnt] = cmd.args[1].ptr;
+            wb->gklens[wb->gcnt] = cmd.args[1].len;
+            wb->gconns[wb->gcnt] = c;
+            wb->gcnt++;
+            if (wb->gcnt == WB_CAP) worker_get_flush(db, wb);
+            continue;
+        }
+
         /* Coalesce consecutive `SET key val` commands across pipelines & connections into cbtree_put_batch! */
         if (cmd.argc == 3 && cmd_eq(cmd.args[0].ptr, cmd.args[0].len, "SET")) {
+            /* Pending GETs must read before this SET applies. */
+            if (wb->gcnt > 0) worker_get_flush(db, wb);
             wb->keys[wb->cnt] = cmd.args[1].ptr;
             wb->klens[wb->cnt] = cmd.args[1].len;
             wb->vals[wb->cnt] = cmd.args[2].ptr;
@@ -674,8 +758,8 @@ static void process_conn_buffer(CbtreeDB *db, Conn *c, WorkerBatch *wb) {
             continue;
         }
 
-        /* Flush pending SETs before executing a non-SET command to preserve strict reply order. */
-        if (wb->cnt > 0) {
+        /* Flush pending GETs/SETs before executing any other command to preserve strict reply order. */
+        if (wb->cnt > 0 || wb->gcnt > 0) {
             worker_batch_flush(db, wb);
         }
 
@@ -814,6 +898,7 @@ static void *worker_loop(void *arg) {
         /* Phase 2: Parse & execute commands, coalescing SETs across ALL ready connections! */
         WorkerBatch wb;
         wb.cnt = 0;
+        wb.gcnt = 0;
         for (int i = 0; i < nactive; i++) {
             Conn *c = active[i];
             if (!c->dead && c->rbuf.len > 0) {

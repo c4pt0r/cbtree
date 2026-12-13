@@ -192,6 +192,23 @@ CbtreeStatus cbtree_get_batch(CbtreeDB *db,
                               uint8_t **out_vals, size_t *out_lens,
                               CbtreeStatus *out_statuses);
 
+/*
+ * Zero-copy, latency-hiding batch point lookup for hot (cached) data:
+ *   - Interleaves up to 16 lookups at a time, issuing software prefetches for each lookup's next
+ *     node / key-prefix array / slot / arena line before switching to another one, so the cache
+ *     misses of independent keys overlap instead of serializing.
+ *   - Calls `fn` exactly once per key, in index order 0..count-1, with that key's status
+ *     (CBTREE_OK / CBTREE_ERR_NOT_FOUND / error). On CBTREE_OK `val` / `val_len` is the value;
+ *     `val` is valid only for the duration of the callback (it may point into the page cache).
+ *   - Each key is answered at its own moment (no snapshot across keys), like cbtree_get.
+ *   - Keys not on the fully-cached fast path (uncached pages, overflow values) are answered by
+ *     cbtree_get. `fn` must not call mutating cbtree functions on the same db.
+ */
+typedef void (*CbtreeGetVisitFn)(void *ud, size_t idx, CbtreeStatus st, const void *val, size_t val_len);
+CbtreeStatus cbtree_get_batch_visit(CbtreeDB *db,
+                                    const void *const *keys, const size_t *key_lens,
+                                    size_t count, CbtreeGetVisitFn fn, void *ud);
+
 /* Lock-free existence check without copying value bytes or reading overflow pages. */
 CbtreeStatus cbtree_exists(CbtreeDB *db, const void *key, size_t key_len, bool *out_exists);
 
