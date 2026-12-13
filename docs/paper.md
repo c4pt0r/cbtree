@@ -8,12 +8,13 @@
 
 Modern storage engines face a sharp trade-off between performance and durability. Pure in-memory key-value stores such as Redis achieve high throughput when persistence is disabled, yet suffer from single-threaded command execution and severe latency degradation under strict per-write durability (`appendfsync always`). Conversely, traditional disk-backed B+Tree engines incur latch contention, write amplification, and cache-unfriendly memory layouts that underutilize modern multi-core CPUs and NVMe SSDs.
 
-We present **`cbtree`**, a zero-dependency, single-header/single-source C11 persistent concurrent B+Tree storage engine, together with **`cbtree-redis`**, a multi-threaded RESP2 network frontend built directly on `libcbtree.a`. `cbtree` co-designs four layers: (1) a **cache-conscious node representation** featuring 128-byte (two-cacheline) `BtNode` headers, per-node 4-byte prefix-stripped key arrays (16 keys per cacheline), 8-byte compact leaf slots over interleaved key/value arenas, and hybrid AVX2 SIMD / branchless `cmov` search; (2) **lock-free concurrent reads** combining atomic pointer swizzling (both internal-to-child and leaf-to-next-leaf), 3-epoch memory reclamation (EBR) with high-water slot pruning, and lock-free parallel overflow page reads; (3) a **zero-data-loss NVMe write pipeline** uniting dual-mode WAL (compact physical page frames `WALF` and 59-byte/entry logical batches `WALL`), doublewrite torn-page protection, `fallocate`-preallocated written extents that bypass ext4 `i_size` metadata journaling, adaptive group commit, and native Linux `io_uring` (QD=64) checkpointing; and (4) a **3-phase `epoll` + `SO_REUSEPORT` network loop** that automatically coalesces `SET` commands across pipelined and concurrent connections.
+We present **`cbtree`**, a zero-dependency, single-header/single-source C11 persistent concurrent B+Tree storage engine, together with **`cbtree-redis`**, a multi-threaded RESP2 network frontend built directly on `libcbtree.a`. `cbtree` co-designs four layers: (1) a **cache-conscious node representation** featuring 128-byte (two-cacheline) `BtNode` headers, per-node 4-byte prefix-stripped key arrays (16 keys per cacheline), 8-byte compact leaf slots over interleaved key/value arenas, hybrid AVX2 SIMD search (a vector scan for small nodes and a branch-free two-level sample-then-popcount search for large ones), and an interleaved, prefetching batch point lookup that overlaps the cache misses of independent keys; (2) **lock-free concurrent reads** combining atomic pointer swizzling (both internal-to-child and leaf-to-next-leaf), 3-epoch memory reclamation (EBR) with high-water slot pruning, and lock-free parallel overflow page reads; (3) a **zero-data-loss NVMe write pipeline** uniting dual-mode WAL (compact physical page frames `WALF` and 59-byte/entry logical batches `WALL`), doublewrite torn-page protection, `fallocate`-preallocated written extents that bypass ext4 `i_size` metadata journaling, adaptive group commit, and native Linux `io_uring` (QD=64) checkpointing; and (4) a **3-phase `epoll` + `SO_REUSEPORT` network loop** that automatically coalesces `SET` commands into batched commits and `GET` commands into interleaved batch lookups across pipelined and concurrent connections.
 
 Critical safety invariants are machine-checked in **Lean 4** (8 theorems, 0 `sorry`), and the implementation passes **AddressSanitizer, UndefinedBehaviorSanitizer, ThreadSanitizer (0 data races)**, and **5 chaos fault-injection suites** including real `SIGKILL` storms. On an AMD Ryzen 9 9950X with an NVMe SSD:
 - On a 1M-key read/scan workload, `cbtree` outperforms `bbtree-store` by **1.88x** on single-thread `Get` (`126.2 ns` vs `237 ns`), **1.68x** on 8-thread `Get` (`19.6 ns` vs `33 ns`), and **2.41x** on full scan (`7.1 ns` vs `17.1 ns`), scaling to **70.6-72.4M ops/s** across 16 threads.
 - Under strict `--sync` durability, single-thread random `Put` reaches **`784-788 ops/s`** (~100% of raw NVMe `fdatasync` bandwidth at `781.8 ops/s`), 16-thread flat-combined group-commit `Put` reaches **`9,827-10,222 ops/s`**, and 1M-key durable batch ingestion reaches **`1,534,496 ops/s`** (`0.65 s`).
 - Against official **Redis 7.0.15** (`jemalloc`, `--io-threads 8`), `cbtree-redis` in strict `--sync` mode beats Redis `appendfsync always` by **2.27x** on `P=1 SET`, **2.79x** on `P=32 SET`, and **2.50x** on `P=32 GET`. In `--no-sync` mode (while still writing WAL to disk), `cbtree-redis` beats pure in-memory Redis by **2.23-2.64x** on `P=32 GET` (`8.20M req/s`), **2.29x** on 4KB `GET` (`1.79M req/s`), surpasses Redis on both `P=1 SET` (`357K req/s`) and `P=1 GET` (`360K req/s`), and reaches **83-86%** of in-memory Redis on `P=32 SET` (`2.73-2.91M req/s`).
+- On a second testbed (Intel Core Ultra 9 185H, §8.4), the batched read path raises `cbtree-redis` `P=32 GET` throughput by **17-18%** over the per-key path, to **6.36M req/s on one core** and **17.8M req/s on three cores** (**5.5x** Redis 7.0.15 with the same number of I/O threads).
 
 ---
 
@@ -49,7 +50,7 @@ Storage engines running on contemporary server hardware (16+ cores, 64 MiB L3 ca
 |  root_cache_node (atomic)              |   |  1. 2-Pass 16-bit Radix (>512 ops) |
 |    -> Internal.swizzled[] (atomic)     |   |  2. CoW Flat Leaf (512 Slab Pool)  |
 |          -> Leaf.swizzled_next         |   |  3. Private In-Place Overwrite     |
-|  AVX2 / cmov Search + 4B Prefix Strip  |   |  4. Zero-Copy Move into LRU Cache  |
+|  AVX2 2-Level Search + 4B Prefix Strip |   |  4. Zero-Copy Move into LRU Cache  |
 +---------------------+------------------+   +------------------+-----------------+
                       | Miss / Overflow (Lock-Free pread)       | WAL Append + Group Commit
                       v                                         v
@@ -92,7 +93,7 @@ Cached read-only leaves are allocated as a **single 64-byte-aligned contiguous s
 2. **Compact 8-Byte `BtLeafSlot` + Interleaved Arena:** Each slot packs `(k_off, k_len, v_off, raw_vlen)` into a single 64-bit load. Adjacent `[key][val]` storage ensures that verifying a key automatically prefetches its value into L1d.
 3. **1-Byte `hash_tags[]`:** Filters prefix-collision tie-runs before invoking `memcmp`.
 
-### 3.2 Hybrid AVX2 SIMD & Branchless `cmov` Lower-Bound Search
+### 3.2 Hybrid AVX2 SIMD Lower-Bound Search
 
 ```text
                         key_prefixes[0 .. n-1]
@@ -100,14 +101,20 @@ Cached read-only leaves are allocated as a **single 64-byte-aligned contiguous s
                   +---------------+---------------+
                   | n <= 64                       | n > 64
                   v                               v
-     [ AVX2 8-Way Vector Scan ]        [ Branchless cmov Binary Search ]
-     Broadcast (kpfx ^ 0x80000000)     while (rem > 1) {
-     Compare 8 x uint32 per cycle        half = rem >> 1;
-     _mm256_movemask_ps -> count         lo = (pfxs[lo + half] < kpfx)
-     (Zero branch mispredictions)             ? (lo + half) : lo;
-                                         rem -= half;
-                                       }
+     [ AVX2 8-Way Vector Scan ]        [ Branch-Free 2-Level Search ]
+     Broadcast (kpfx ^ 0x80000000)     1. blk = #{ j : pfxs[32j+31] < kpfx }
+     Compare 8 x uint32 per cycle         (n/32 independent loads, no
+     _mm256_movemask_ps -> count           dependency chain between them)
+     (Zero branch mispredictions)      2. AVX2 compare the 32 entries of
+                                          block blk, popcount the masks
+                                       3. lo = 32*blk + count
 ```
+
+The large-node path originally used a branchless `cmov` binary search. Each of its `log2(n)` probes depends on the previous one, so its latency is a chain of L1 loads. The two-level form issues all block-sample loads independently, then counts inside one block with four vector compares; it is exact (validated against a reference on 4M random inputs) and cut single-thread `cbtree_get_into` on a 100K-key tree from 64 ns to 58 ns. Builds without AVX2 keep the `cmov` search.
+
+### 3.3 Interleaved Batch Point Lookup
+
+Even with a cache-resident tree, a point lookup is a chain of dependent loads (node → `key_prefixes` → slot → arena) repeated per level. `cbtree_get_batch_visit()` hides this latency across keys in the style of asynchronous memory-access chaining (AMAC): it keeps 16 lookups in flight, advances each by one step (descend one level, search a leaf, load a slot, compare the suffix), issues a software prefetch for what that lookup touches next, and switches to the next lookup. A whole chunk of up to 256 keys runs inside one EBR section, and found values are handed to a callback in index order as pointers into the cached leaf arena, so `cbtree-redis` copies each value exactly once, straight into the socket buffer. Lookups that leave the fully cached path (unswizzled children, overflow values) fall back to `cbtree_get`, so the batch call has the same per-key linearizable semantics as single gets. On a 1M-key tree that exceeds L2, a batch of 32 costs ~77-86 ns per key versus ~200-240 ns for `cbtree_get_into`.
 
 ---
 
@@ -177,14 +184,16 @@ For large batches (`> 512` entries), `cbtree_put_batch()` runs a stable 2-pass 1
     | 3-Phase Epoll Tick (Adaptive Brief Spin + Transition-Only epoll_ctl)|
     | Phase 1 (Drain) : read() all EPOLLIN sockets (stop on short read)   |
     | Phase 2 (Exec)  : Parse RESP2 frames across all ready connections   |
-    |                   • GET/MGET/RANGE -> immediate lock-free execution |
+    |                   • GET (cross-conn) -> coalesce, one interleaved   |
+    |                     cbtree_get_batch_visit() writes replies in place|
+    |                   • MGET/RANGE -> immediate lock-free execution     |
     |                   • SET (cross-conn) -> coalesce into WorkerBatch   |
     |                   -> single cbtree_put_batch() commit               |
     | Phase 3 (Flush) : compact rbuf + zero-snprintf reply + write()      |
     +---------------------------------------------------------------------+
 ```
 
-Coalescing `SET`s across all ready connections in the same `epoll_wait` tick amortizes `write_mu`, WAL `pwrite()`, and `fdatasync` even under non-pipelined (`P=1`) client workloads, with zero artificial batching delay.
+Coalescing `SET`s across all ready connections in the same `epoll_wait` tick amortizes `write_mu`, WAL `pwrite()`, and `fdatasync` even under non-pipelined (`P=1`) client workloads, with zero artificial batching delay. `GET`s are coalesced the same way, so a pipelined read burst becomes one interleaved batch lookup (§3.3). Switching between a `GET` run and a `SET` run flushes the pending batch first, which keeps per-connection read-your-writes and reply order intact. A fixed-shape parser for `GET` frames and a single-reservation reply path for short values remove most of the remaining per-request parsing and formatting work.
 
 ---
 
@@ -206,7 +215,7 @@ Eight abstract-model safety theorems are formally verified in Lean 4.33.1 with *
 | `swizzle_retire_preserves_safety` | Clearing parent swizzle links on node retirement preserves global swizzle safety |
 
 ### 7.2 Dynamic Sanitizer & Chaos Verification
-- **66 unit/crash/concurrency tests:** 66/66 PASS under ASan+UBSan and ThreadSanitizer (0 leaks, 0 UB, 0 data races), including regression tests for mixed WALL/WALF recovery, small-cache batch No-Steal, concurrent 40KB overflow ABA reads, nested EBR callbacks, 300-thread TLS slot recycling, slot-only 64 KiB flat leaves, concurrent `cbtree_get_batch()` `io_uring` reads under writes and compaction, Phase C evicted-swizzle prevention, and concurrent `cbtree_stats()` TSan safety.
+- **68 unit/crash/concurrency tests:** 68/68 PASS under ASan+UBSan and ThreadSanitizer (0 leaks, 0 UB, 0 data races), including regression tests for mixed WALL/WALF recovery, small-cache batch No-Steal, concurrent 40KB overflow ABA reads, nested EBR callbacks, 300-thread TLS slot recycling, slot-only 64 KiB flat leaves, concurrent `cbtree_get_batch()` `io_uring` reads under writes and compaction, `cbtree_get_batch_visit()` equivalence with `cbtree_get` (cold/hot caches, overflow values, edge keys) and torn-value checks under a concurrent put/delete/compact writer, Phase C evicted-swizzle prevention, and concurrent `cbtree_stats()` TSan safety.
 - **5 chaos fault-injection suites (ASan+UBSan & TSan):** (1) 16-round real `SIGKILL` storm (0 lost ACKed writes); (2) 30-round WAL torn-write & bit-flip storm (100% recovery); (3) Doublewrite mid-checkpoint torn-DB & torn-DW recovery; (4) 13-thread concurrent storm under a tiny 24-page cache (>339K ops, 0 corruption); (5) 5,000-step differential fuzzing against an in-memory oracle (inline + overflow + rollback + restart).
 
 ---
@@ -254,6 +263,20 @@ Eight abstract-model safety theorems are formally verified in Lean 4.33.1 with *
 | **4KB `GET`** (`-d 4096 -c 32 -P 16`) | `781,250 req/s` (`p50=0.407 ms`) | **`1,785,714 req/s`** (`-t 4`, `p50=0.167 ms`) | **2.29x Faster** |
 | **`P=32 SET`** (`-c 50 -n 500k -r 100k`, 3 runs) | `3,246,753-3,378,378 req/s` (`p50=0.359-0.383 ms`) | **`2,732,241-2,906,977 req/s`** (`-t 2`, `p50=0.543-0.583 ms`) | 83-86% of in-memory Redis |
 | **4KB `SET`** (`-d 4096 -c 32 -P 16`) | `666,667 req/s` (`p50=0.263 ms`) | `156,740 req/s` (`-t 1`) / `154,321` (`-t 2`) | Disk overflow pages |
+
+### 8.4 Batched Read Path: Per-Key vs Interleaved `GET` (`cbtree-redis --no-sync`)
+
+**Testbed:** Intel Core Ultra 9 185H (6 P-cores with HT, 8 E-cores, AVX2), Linux 7.2, btrfs on NVMe. Server workers are pinned one per physical P-core; the load generator runs on the remaining cores. 100K keys, 3-byte values, `P=32` pipelined `GET`s over loopback TCP. `redis-benchmark` saturates its own core at about 5.3M req/s and cannot drive these rates, so a closed-loop pinned generator with pre-built requests is used; each data point checks that the server cores are 100% busy.
+
+| Server cores | `cbtree-redis` per-key `GET` | **`cbtree-redis` batched `GET`** | Gain | Redis 7.0.15 (same `io-threads`) |
+|---:|---:|---:|---:|---:|
+| 1 | `5.36-5.41M req/s` | **`6.35-6.37M req/s`** | **+18%** | `2.95-3.00M req/s` |
+| 2 | `10.29-10.31M req/s` | **`12.03-12.17M req/s`** | **+17%** | `3.24-3.30M req/s` |
+| 3 | `15.04-15.14M req/s` | **`17.66-17.94M req/s`** | **+17%** | `3.22-3.23M req/s` |
+
+Of the single-core gain, the interleaved lookup and inline compares account for ~12%, the `GET` fast parser ~4%, and the reply fast path ~1.5%. Server IPC rises from 2.18 to 2.51. `P=1` throughput is unchanged (`0.38M req/s`), since it is bound by one `read`/`write` pair per request. At `P=32` the server already issues about one `read` and one `write` per 32 requests, and roughly half of its CPU time is kernel TCP loopback processing, which bounds further user-space gains.
+
+On this testbed's btrfs filesystem, appending to a preallocated WAL costs the same `fdatasync` latency as overwriting (~600 us both), so the `fallocate` advantage measured on ext4 (§8.3A) does not apply there; durable `SET` results track Redis `appendfsync always` closely rather than exceeding it.
 
 ---
 
