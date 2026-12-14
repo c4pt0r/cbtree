@@ -5656,6 +5656,68 @@ static void test_issue24_logical_only_doublewrite_and_crash_points(void) {
     tests_run++;
 }
 
+/* A7: put/put_batch/tx_put/batch_put accept val == NULL with val_len > 0.
+ * Expected: INVALID_ARG and k1 absent. Actual: put, put_batch and tx_put memcpy from NULL
+ * (SIGSEGV); batch_put records v_len without reserving bytes, so k1 gets "k2SEC".
+ * TRIGGER: one write of ("k1", NULL, 5) per API; batch_put is followed by ("k2", "SECRET").
+ * HARNESS: each API runs in a forked child because the buggy paths crash.
+ * ORACLE:  every child exits 0, i.e. status == INVALID_ARG and get(k1) == NOT_FOUND. */
+static int a7_null_val_case(const char *path, int which) {
+    CbtreeOptions o = cbtree_options_default();
+    CbtreeDB *db = NULL;
+    if (cbtree_open(path, &o, &db) != CBTREE_OK) return 3;
+    CbtreeStatus st;
+    if (which == 0) {
+        st = cbtree_put(db, "k1", 2, NULL, 5);
+    } else if (which == 1) {
+        const void *k[] = {"k1"}, *v[] = {NULL};
+        size_t kl[] = {2}, vl[] = {5};
+        st = cbtree_put_batch(db, k, kl, v, vl, 1);
+    } else if (which == 2) {
+        CbtreeTx *tx = NULL;
+        if (cbtree_begin(db, &tx) != CBTREE_OK) return 3;
+        st = cbtree_tx_put(tx, "k1", 2, NULL, 5);
+        (void)cbtree_tx_commit(tx);
+    } else {
+        CbtreeWriteBatch *b = cbtree_batch_new();
+        st = cbtree_batch_put(b, "k1", 2, NULL, 5);
+        if (cbtree_batch_put(b, "k2", 2, "SECRET", 6) != CBTREE_OK ||
+            cbtree_batch_commit(db, b) != CBTREE_OK) return 3;
+        cbtree_batch_free(b);
+    }
+    uint8_t *v = NULL;
+    size_t n = 0;
+    CbtreeStatus g = cbtree_get(db, "k1", 2, &v, &n);
+    if (g == CBTREE_OK) fprintf(stderr, "  k1 stored as \"%.*s\"\n", (int)n, (char *)v);
+    free(v);
+    cbtree_close(db);
+    return st == CBTREE_ERR_INVALID_ARG && g == CBTREE_ERR_NOT_FOUND ? 0 : 1;
+}
+
+static void test_a7_null_value_nonzero_len_rejected(void) {
+    static const char *names[] = {"put", "put_batch", "tx_put", "batch_put"};
+    char path[512];
+    make_temp_db_path(path, sizeof(path), "a7_null_val");
+    int bad = 0;
+    for (int i = 0; i < 4; i++) {
+        cleanup_db_files(path);
+        fflush(stderr);
+        pid_t pid = fork();
+        ASSERT_TRUE(pid >= 0);
+        if (pid == 0) _exit(a7_null_val_case(path, i));
+        int stt = 0;
+        ASSERT_TRUE(waitpid(pid, &stt, 0) == pid);
+        if (!WIFEXITED(stt) || WEXITSTATUS(stt) != 0) {
+            fprintf(stderr, "A7 %s: %s %d\n", names[i], WIFSIGNALED(stt) ? "signal" : "exit",
+                    WIFSIGNALED(stt) ? WTERMSIG(stt) : WEXITSTATUS(stt));
+            bad++;
+        }
+    }
+    cleanup_db_files(path);
+    ASSERT_TRUE(bad == 0);
+    tests_run++;
+}
+
 int main(void) {
     test_crc32_pclmul_matches_reference();
     test_basic_crud_and_validation();
@@ -5729,6 +5791,7 @@ int main(void) {
     test_overflow_mmap_optimistic_and_free_reuse();
     test_issue31_restore_backup_next_to_uncheckpointed_wal();
     test_issue24_logical_only_doublewrite_and_crash_points();
+    test_a7_null_value_nonzero_len_rejected();
 
     printf("ALL %d CBTREE LIBRARY TESTS PASSED!\n", tests_run);
     return 0;
