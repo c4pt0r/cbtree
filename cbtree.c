@@ -7826,9 +7826,11 @@ uint32_t cbtree_max_leaf_record_size(uint32_t page_size) {
     return (page_size - CBTREE_PAGE_HEADER_SIZE) / 2U;
 }
 
-static CbtreeStatus validate_kv(uint32_t page_size, const void *key, size_t key_len, size_t val_len) {
+static CbtreeStatus validate_kv(uint32_t page_size, const void *key, size_t key_len,
+                                const void *val, size_t val_len) {
     if (!key || key_len == 0) return CBTREE_ERR_KEY_EMPTY;
     if (key_len > cbtree_max_key_size(page_size)) return CBTREE_ERR_KEY_TOO_LARGE;
+    if (!val && val_len > 0) return CBTREE_ERR_INVALID_ARG;
     if (val_len > 0x3FFFFFFFU) return CBTREE_ERR_VALUE_TOO_LARGE; /* cap at 1 GiB */
     return CBTREE_OK;
 }
@@ -9053,7 +9055,7 @@ static CbtreeStatus tree_put_ex(BtTxState *ts, const uint8_t *key, size_t key_le
                                 const uint8_t *val, size_t val_len, BtNode **out_leaf) {
     if (out_leaf) *out_leaf = NULL;
     uint32_t page_size = ts->pager->page_size;
-    CbtreeStatus st = validate_kv(page_size, key, key_len, val_len);
+    CbtreeStatus st = validate_kv(page_size, key, key_len, val, val_len);
     if (st != CBTREE_OK) return st;
 
     uint32_t kpfx = bt_key_prefix(key, key_len);
@@ -10572,7 +10574,7 @@ CbtreeStatus cbtree_put(CbtreeDB *db, const void *key, size_t key_len, const voi
     CbtreeStatus wck = db_check_writable(db);
     if (wck != CBTREE_OK) return wck;
 
-    CbtreeStatus vst = validate_kv(db->pager->page_size, key, key_len, val_len);
+    CbtreeStatus vst = validate_kv(db->pager->page_size, key, key_len, val, val_len);
     if (vst != CBTREE_OK) return vst;
 
     uint64_t sync_lsn = 0;
@@ -10750,7 +10752,7 @@ CbtreeStatus cbtree_put_batch(CbtreeDB *db,
     bool has_overflow = false;
     size_t wall_pay_len = 0;
     for (size_t i = 0; i < count; i++) {
-        CbtreeStatus vst = validate_kv(page_size, keys[i], key_lens[i], val_lens[i]);
+        CbtreeStatus vst = validate_kv(page_size, keys[i], key_lens[i], vals[i], val_lens[i]);
         if (vst != CBTREE_OK) return vst;
         if (needs_overflow(page_size, key_lens[i], val_lens[i])) has_overflow = true;
         wall_pay_len += 7U + key_lens[i] + val_lens[i];
@@ -12678,7 +12680,7 @@ CbtreeStatus cbtree_begin(CbtreeDB *db, CbtreeTx **out_tx) {
 CbtreeStatus cbtree_tx_put(CbtreeTx *tx, const void *key, size_t key_len, const void *val, size_t val_len) {
     if (!tx || tx->finished) return CBTREE_ERR_TX_ACTIVE;
     if (tx->failed != CBTREE_OK) return tx->failed;
-    CbtreeStatus st = validate_kv(tx->db->pager->page_size, key, key_len, val_len);
+    CbtreeStatus st = validate_kv(tx->db->pager->page_size, key, key_len, val, val_len);
     if (st != CBTREE_OK) return st; /* rejected before anything changed */
     BtEbr *ebr = &tx->db->pager->ebr;
     int slot = bt_ebr_enter(ebr);
@@ -12954,6 +12956,7 @@ static CbtreeStatus batch_append_op(CbtreeWriteBatch *b, uint8_t op,
     if (!b) return CBTREE_ERR_INVALID_ARG;
     if (!key || klen == 0) return CBTREE_ERR_KEY_EMPTY;
     if (klen > CBTREE_MAX_KEY_LIMIT) return CBTREE_ERR_KEY_TOO_LARGE;
+    if (!val && vlen > 0) return CBTREE_ERR_INVALID_ARG;
     if (vlen > 0x3FFFFFFFU) return CBTREE_ERR_VALUE_TOO_LARGE;
 
     if (b->count == b->cap) {
@@ -12978,7 +12981,7 @@ static CbtreeStatus batch_append_op(CbtreeWriteBatch *b, uint8_t op,
     b->buf_len += klen;
 
     uint32_t v_off = (uint32_t)b->buf_len;
-    if (vlen > 0 && val) {
+    if (vlen > 0) {
         memcpy(b->buf + b->buf_len, val, vlen);
         b->buf_len += vlen;
     }
@@ -13167,7 +13170,8 @@ CbtreeStatus cbtree_batch_commit(CbtreeDB *db, const CbtreeWriteBatch *batch) {
     bool has_overflow = false;
     for (size_t i = 0; i < batch->count; i++) {
         BtBatchOp op = batch->ops[i];
-        CbtreeStatus vst = validate_kv(page_size, batch->buf + op.k_off, op.k_len, op.v_len);
+        CbtreeStatus vst = validate_kv(page_size, batch->buf + op.k_off, op.k_len,
+                                       batch->buf + op.v_off, op.v_len);
         if (vst != CBTREE_OK) return vst;
         if (op.op == 1 && needs_overflow(page_size, op.k_len, op.v_len)) has_overflow = true;
     }
