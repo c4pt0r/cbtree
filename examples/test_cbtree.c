@@ -5337,6 +5337,325 @@ static void test_overflow_mmap_optimistic_and_free_reuse(void) {
     tests_run++;
 }
 
+/* Issue #31: restoring a backup db file next to a later, non-checkpointed WAL (both appending
+ * and preallocated, with 0 or multiple intervening checkpoints, and even raw OS copies) must
+ * NEVER corrupt the database by overlaying mismatched WAL frames onto the older tree. */
+static void test_issue31_restore_backup_next_to_uncheckpointed_wal(void) {
+    for (int mode = 0; mode < 2; mode++) {
+        char path[256], bak[300];
+        make_temp_db_path(path, sizeof(path), mode == 0 ? "i31_pre" : "i31_app");
+        snprintf(bak, sizeof(bak), "%s.bak", path);
+        unlink(bak);
+
+        CbtreeOptions o = cbtree_options_default();
+        o.page_size = 512;
+        o.cache_size = 128;
+        o.auto_checkpoint_frames = -1;
+        o.disable_background_checkpoint = true;
+        o.disable_sync = true;
+        o.wal_prealloc_bytes = (mode == 0) ? (128U * 1024U) : CBTREE_WAL_PREALLOC_NONE;
+
+        /* Variant 1 (restore2/restore3): backup at E=1, 2 checkpoints (E=2, E=3), then MORE
+         * uncheckpointed physical + logical writes (salt = 4), close without final checkpoint,
+         * copy backup over <db> leaving <db>.wal intact! */
+        CbtreeDB *db = NULL;
+        ASSERT_OK(cbtree_open(path, &o, &db));
+        for (int i = 0; i < 100; i++) tl_put(db, "base", i);
+        ASSERT_OK(cbtree_backup(db, bak)); /* stamps fresh db_id on bak */
+
+        for (int i = 0; i < 200; i++) tl_put(db, "later", i);
+        ASSERT_OK(cbtree_checkpoint(db));
+        for (int i = 0; i < 100; i++) tl_put(db, "more", i);
+        ASSERT_OK(cbtree_checkpoint(db));
+        for (int i = 0; i < 80; i++) tl_put(db, "unckpt", i);
+        const void *lk[2] = {"unckpt_l0", "unckpt_l1"};
+        const void *lv[2] = {"v0", "v1"};
+        size_t lkl[2] = {9, 9}, lvl[2] = {2, 2};
+        ASSERT_OK(cbtree_put_batch(db, lk, lkl, lv, lvl, 2));
+        ASSERT_OK(cbtree_close(db)); /* no final checkpoint: non-empty WAL stays on disk! */
+
+        size_t blen = 0;
+        uint8_t *bdata = i16_read_file(bak, &blen);
+        ASSERT_TRUE(bdata != NULL);
+        i16_write_file(path, bdata, blen);
+        free(bdata);
+
+        /* Read-only open first: must ignore foreign WAL and see ONLY "base". */
+        CbtreeOptions ro = o;
+        ro.read_only = true;
+        ASSERT_OK(cbtree_open(path, &ro, &db));
+        verify_db(db, "issue31 ro restored backup");
+        ASSERT_TRUE(tl_count(db, "base", 100) == 100);
+        ASSERT_TRUE(tl_count(db, "later", 200) == 0);
+        ASSERT_TRUE(tl_count(db, "more", 100) == 0);
+        ASSERT_TRUE(tl_count(db, "unckpt", 80) == 0);
+        bool ex = true;
+        ASSERT_OK(cbtree_exists(db, "unckpt_l0", 9, &ex));
+        ASSERT_TRUE(!ex);
+        ASSERT_OK(cbtree_close(db));
+
+        /* Read-write open: truncates foreign WAL, accepts new writes, survives crash + reopen. */
+        ASSERT_OK(cbtree_open(path, &o, &db));
+        verify_db(db, "issue31 rw restored backup");
+        ASSERT_TRUE(tl_count(db, "base", 100) == 100);
+        ASSERT_TRUE(tl_count(db, "later", 200) == 0);
+        ASSERT_TRUE(tl_count(db, "unckpt", 80) == 0);
+        for (int i = 0; i < 60; i++) tl_put(db, "fresh", i);
+        ASSERT_OK(cbtree_close(db));
+
+        ASSERT_OK(cbtree_open(path, &o, &db));
+        verify_db(db, "issue31 reopened after fresh writes");
+        ASSERT_TRUE(tl_count(db, "base", 100) == 100);
+        ASSERT_TRUE(tl_count(db, "fresh", 60) == 60);
+        ASSERT_TRUE(tl_count(db, "unckpt", 80) == 0);
+        ASSERT_OK(cbtree_close(db));
+
+        /* Variant 2: 0 checkpoints between cbtree_backup() and uncheckpointed writes (salt = E+1). */
+        ASSERT_OK(cbtree_open(path, &o, &db));
+        ASSERT_OK(cbtree_backup(db, bak));
+        for (int i = 0; i < 40; i++) tl_put(db, "zero_ckpt", i);
+        ASSERT_OK(cbtree_close(db)); /* non-empty WAL at salt = E+1 with old db_id */
+
+        bdata = i16_read_file(bak, &blen);
+        ASSERT_TRUE(bdata != NULL);
+        i16_write_file(path, bdata, blen);
+        free(bdata);
+
+        ASSERT_OK(cbtree_open(path, &o, &db));
+        verify_db(db, "issue31 zero-ckpt restore");
+        ASSERT_TRUE(tl_count(db, "base", 100) == 100);
+        ASSERT_TRUE(tl_count(db, "fresh", 60) == 60);
+        ASSERT_TRUE(tl_count(db, "zero_ckpt", 40) == 0);
+        ASSERT_OK(cbtree_close(db));
+
+        /* Variant 3: raw OS file copy (identical db_id!) restored next to non-empty salt >= E+3 WAL
+         * must be rejected with CBTREE_ERR_CORRUPT_WAL rather than silently corrupting the tree. */
+        ASSERT_OK(cbtree_open(path, &o, &db));
+        ASSERT_OK(cbtree_checkpoint(db));
+        ASSERT_OK(cbtree_close(db));
+        size_t raw_len = 0;
+        uint8_t *raw_bak = i16_read_file(path, &raw_len);
+        ASSERT_TRUE(raw_bak != NULL);
+
+        ASSERT_OK(cbtree_open(path, &o, &db));
+        for (int i = 0; i < 60; i++) tl_put(db, "r1", i);
+        ASSERT_OK(cbtree_checkpoint(db));
+        for (int i = 0; i < 60; i++) tl_put(db, "r2", i);
+        ASSERT_OK(cbtree_checkpoint(db));
+        for (int i = 0; i < 40; i++) tl_put(db, "r3_unckpt", i);
+        ASSERT_OK(cbtree_close(db)); /* salt == raw_epoch + 3, same db_id, non-empty! */
+
+        i16_write_file(path, raw_bak, raw_len);
+        free(raw_bak);
+        ASSERT_TRUE(cbtree_open(path, &o, &db) == CBTREE_ERR_CORRUPT_WAL);
+
+        /* Variant 4: legacy db_id == 0 DB + WAL remains 100% readable and recoverable. */
+        cleanup_db_files(path);
+        ASSERT_OK(cbtree_open(path, &o, &db));
+        for (int i = 0; i < 30; i++) tl_put(db, "leg", i);
+        ASSERT_OK(cbtree_checkpoint(db));
+        for (int i = 30; i < 60; i++) tl_put(db, "leg", i);
+        ASSERT_OK(cbtree_close(db));
+
+        char walp[300];
+        snprintf(walp, sizeof(walp), "%s.wal", path);
+        int dfd = open(path, O_RDWR);
+        ASSERT_TRUE(dfd >= 0);
+        uint8_t z8[8] = {0};
+        ASSERT_TRUE(pwrite(dfd, z8, 8, 84) == 8); /* clear meta db_id trailer */
+        close(dfd);
+        int wfd = open(walp, O_RDWR);
+        ASSERT_TRUE(wfd >= 0);
+        uint8_t whdr[32];
+        ASSERT_TRUE(pread(wfd, whdr, 32, 0) == 32);
+        memset(whdr + 24, 0, 4); /* clear WAL db_id */
+        uint32_t wcrc = cbtree_crc32(whdr, 28);
+        whdr[28] = (uint8_t)(wcrc & 0xFFU);
+        whdr[29] = (uint8_t)((wcrc >> 8) & 0xFFU);
+        whdr[30] = (uint8_t)((wcrc >> 16) & 0xFFU);
+        whdr[31] = (uint8_t)((wcrc >> 24) & 0xFFU);
+        ASSERT_TRUE(pwrite(wfd, whdr, 32, 0) == 32);
+        close(wfd);
+
+        ASSERT_OK(cbtree_open(path, &o, &db));
+        verify_db(db, "issue31 legacy zero db_id");
+        ASSERT_TRUE(tl_count(db, "leg", 60) == 60);
+        ASSERT_OK(cbtree_close(db));
+
+        cleanup_db_files(path);
+        unlink(bak);
+    }
+    tests_run++;
+}
+
+static char g_i24_src[256];
+static char g_i24_snap4[256];
+static char g_i24_snap5[256];
+static _Atomic uint32_t g_i24_dw_count = 0;
+static _Atomic uint64_t g_i24_dw_first_pid = 0;
+static _Atomic int g_i24_stage4_had_dw = -1;
+static _Atomic int g_i24_saw4 = 0;
+static _Atomic int g_i24_saw5 = 0;
+
+static void issue24_logical_dw_hook(int stage) {
+    char dw[300];
+    snprintf(dw, sizeof(dw), "%s.dw", g_i24_src);
+    if (stage == 4) {
+        /* Phase 1 finished (W flushed to <db>): <db>.dw must NOT exist yet! */
+        atomic_store(&g_i24_stage4_had_dw, access(dw, F_OK) == 0 ? 1 : 0);
+        snap_copy(g_i24_src, g_i24_snap4, "");
+        snap_copy(g_i24_src, g_i24_snap4, ".wal");
+        atomic_store(&g_i24_saw4, 1);
+    } else if (stage == 5) {
+        /* Phase 2 finished: <db>.dw must hold ONLY logical-dirty pages + Meta! */
+        int fd = open(dw, O_RDONLY);
+        if (fd >= 0) {
+            uint8_t hdr[40];
+            if (pread(fd, hdr, 40, 0) == 40) {
+                uint32_t cnt = (uint32_t)hdr[12] | ((uint32_t)hdr[13] << 8) |
+                               ((uint32_t)hdr[14] << 16) | ((uint32_t)hdr[15] << 24);
+                uint64_t fpid = 0;
+                for (int b = 0; b < 8; b++) fpid |= ((uint64_t)hdr[32 + b]) << (b * 8);
+                atomic_store(&g_i24_dw_count, cnt);
+                atomic_store(&g_i24_dw_first_pid, fpid);
+            }
+            close(fd);
+        }
+        snap_copy(g_i24_src, g_i24_snap5, "");
+        snap_copy(g_i24_src, g_i24_snap5, ".dw");
+        snap_copy(g_i24_src, g_i24_snap5, ".wal");
+        atomic_store(&g_i24_saw5, 1);
+    }
+}
+
+/* Issue #24: in a mixed WALF + WALL checkpoint, <db>.dw must contain ONLY the logical-dirty
+ * pages (+ Meta), never the WALF-backed pages; and crashing after Phase 1 (torn W page, no .dw)
+ * or after Phase 2 (torn L page + torn Page 0 with logical-only .dw) must recover 100% of data. */
+static void test_issue24_logical_only_doublewrite_and_crash_points(void) {
+    make_temp_db_path(g_i24_src, sizeof(g_i24_src), "i24_ldw_src");
+    make_temp_db_path(g_i24_snap4, sizeof(g_i24_snap4), "i24_ldw_s4");
+    make_temp_db_path(g_i24_snap5, sizeof(g_i24_snap5), "i24_ldw_s5");
+    cleanup_db_files(g_i24_src);
+    cleanup_db_files(g_i24_snap4);
+    cleanup_db_files(g_i24_snap5);
+
+    CbtreeOptions o = cbtree_options_default();
+    o.page_size = 512;
+    o.cache_size = 256;
+    o.auto_checkpoint_frames = -1;
+    o.disable_background_checkpoint = true;
+    o.disable_sync = true;
+
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(g_i24_src, &o, &db));
+    for (int i = 0; i < 400; i++) tl_put(db, "init", i);
+    ASSERT_OK(cbtree_checkpoint(db));
+
+    /* Create many WALF-backed dirty pages (inline puts + 10 4KB overflow values = ~100+ W pages). */
+    for (int i = 0; i < 120; i++) tl_put(db, "walf", i);
+    uint8_t bigv[2048];
+    for (int i = 0; i < 10; i++) {
+        char k[24];
+        snprintf(k, sizeof(k), "ovf%04d", i);
+        memset(bigv, (uint8_t)('A' + i), sizeof(bigv));
+        ASSERT_OK(cbtree_put(db, k, strlen(k), bigv, sizeof(bigv)));
+    }
+    /* Now add ONE tiny logical batch touching just 1 leaf (L = 1 logical-dirty page!). */
+    const void *lk[1] = {"init000200"};
+    const void *lv[1] = {"logical_updated"};
+    size_t lkl[1] = {10}, lvl[1] = {15};
+    ASSERT_OK(cbtree_put_batch(db, lk, lkl, lv, lvl, 1));
+
+    atomic_store(&g_i24_dw_count, 0);
+    atomic_store(&g_i24_dw_first_pid, 0);
+    atomic_store(&g_i24_stage4_had_dw, -1);
+    atomic_store(&g_i24_saw4, 0);
+    atomic_store(&g_i24_saw5, 0);
+    atomic_store(&cbtree_test_ckpt_hook, issue24_logical_dw_hook);
+    ASSERT_OK(cbtree_checkpoint(db));
+    atomic_store(&cbtree_test_ckpt_hook, NULL);
+    ASSERT_OK(cbtree_close(db));
+
+    ASSERT_TRUE(atomic_load(&g_i24_saw4) == 1);
+    ASSERT_TRUE(atomic_load(&g_i24_saw5) == 1);
+    ASSERT_TRUE(atomic_load(&g_i24_stage4_had_dw) == 0); /* Phase 1: no .dw yet */
+    /* Crucial Issue #24 check: <db>.dw holds ONLY the 1 logical-dirty page + Meta (<= 3 pages),
+     * NOT the 100+ WALF-backed / overflow pages! */
+    uint32_t dw_cnt = atomic_load(&g_i24_dw_count);
+    ASSERT_TRUE(dw_cnt >= 2 && dw_cnt <= 4);
+
+    /* Crash Point 1 (Stage 4): simulate torn W page in snap4 (no .dw exists); WAL must heal it! */
+    {
+        int fd = open(g_i24_snap4, O_RDWR);
+        ASSERT_TRUE(fd >= 0);
+        struct stat st;
+        ASSERT_TRUE(fstat(fd, &st) == 0);
+        /* Tear the last page of snap4 (one of the newly written overflow pages in W!). */
+        uint8_t trash[512];
+        memset(trash, 0xCC, sizeof(trash));
+        ASSERT_TRUE(pwrite(fd, trash, sizeof(trash), st.st_size - 512) == 512);
+        close(fd);
+
+        ASSERT_OK(cbtree_open(g_i24_snap4, &o, &db));
+        verify_db(db, "issue24 stage4 torn W recovery");
+        ASSERT_TRUE(tl_count(db, "walf", 120) == 120);
+        char got[64];
+        size_t gl = 0;
+        ASSERT_OK(cbtree_get_into(db, "init000200", 10, got, sizeof(got), &gl));
+        ASSERT_TRUE(gl == 15 && memcmp(got, "logical_updated", 15) == 0);
+        for (int i = 0; i < 10; i++) {
+            char k[24];
+            snprintf(k, sizeof(k), "ovf%04d", i);
+            uint8_t ob[2048];
+            size_t ol = 0;
+            ASSERT_OK(cbtree_get_into(db, k, strlen(k), ob, sizeof(ob), &ol));
+            ASSERT_TRUE(ol == sizeof(ob) && ob[0] == (uint8_t)('A' + i) && ob[2047] == (uint8_t)('A' + i));
+        }
+        ASSERT_OK(cbtree_close(db));
+    }
+
+    /* Crash Point 2 (Stage 5): tear BOTH Page 0 (Meta) AND the L page in snap5 while logical-only
+     * <db>.dw is on disk; W is already durable from Phase 1, and <db>.dw heals L + Page 0! */
+    {
+        uint64_t lpid = atomic_load(&g_i24_dw_first_pid);
+        ASSERT_TRUE(lpid > 0);
+        int fd = open(g_i24_snap5, O_RDWR);
+        ASSERT_TRUE(fd >= 0);
+        uint8_t trash[512];
+        memset(trash, 0xEE, sizeof(trash));
+        ASSERT_TRUE(pwrite(fd, trash, sizeof(trash), 0) == 512); /* tear Page 0 */
+        ASSERT_TRUE(pwrite(fd, trash, sizeof(trash), (off_t)(lpid * 512ULL)) == 512); /* tear L page */
+        close(fd);
+
+        CbtreeOptions ro = o;
+        ro.read_only = true;
+        ASSERT_TRUE(cbtree_open(g_i24_snap5, &ro, &db) == CBTREE_ERR_READ_ONLY);
+
+        ASSERT_OK(cbtree_open(g_i24_snap5, &o, &db));
+        verify_db(db, "issue24 stage5 logical-only dw recovery");
+        ASSERT_TRUE(tl_count(db, "init", 400) == 400);
+        ASSERT_TRUE(tl_count(db, "walf", 120) == 120);
+        char got[64];
+        size_t gl = 0;
+        ASSERT_OK(cbtree_get_into(db, "init000200", 10, got, sizeof(got), &gl));
+        ASSERT_TRUE(gl == 15 && memcmp(got, "logical_updated", 15) == 0);
+        for (int i = 0; i < 10; i++) {
+            char k[24];
+            snprintf(k, sizeof(k), "ovf%04d", i);
+            uint8_t ob[2048];
+            size_t ol = 0;
+            ASSERT_OK(cbtree_get_into(db, k, strlen(k), ob, sizeof(ob), &ol));
+            ASSERT_TRUE(ol == sizeof(ob) && ob[0] == (uint8_t)('A' + i) && ob[2047] == (uint8_t)('A' + i));
+        }
+        ASSERT_OK(cbtree_close(db));
+    }
+
+    cleanup_db_files(g_i24_src);
+    cleanup_db_files(g_i24_snap4);
+    cleanup_db_files(g_i24_snap5);
+    tests_run++;
+}
+
 int main(void) {
     test_crc32_pclmul_matches_reference();
     test_basic_crud_and_validation();
@@ -5408,6 +5727,8 @@ int main(void) {
     test_combined_logical_puts_and_sync();
     test_page_verify_legacy_zero_hint_and_used_hint();
     test_overflow_mmap_optimistic_and_free_reuse();
+    test_issue31_restore_backup_next_to_uncheckpointed_wal();
+    test_issue24_logical_only_doublewrite_and_crash_points();
 
     printf("ALL %d CBTREE LIBRARY TESTS PASSED!\n", tests_run);
     return 0;

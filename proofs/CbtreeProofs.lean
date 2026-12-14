@@ -14,6 +14,8 @@
     9. Bit-Exact IEEE 802.3 CRC32 GF(2) Split-Append & Compact Zero-Tail Algebra.
    10. Asymmetric EBR (`membarrier`) Safety (Zero Use-After-Free without Reader Fence).
    11. Diverging-Prefix Stable Bucket/Radix Sort Duplicate-Key Order Preservation.
+   12. Database Identity (`db_id`) & Strict Salt Validation (Issue #31).
+   13. 4-Phase Logical-Only Doublewrite Crash Recovery (Issue #24).
 -/
 
 namespace Cbtree
@@ -650,5 +652,140 @@ theorem filter_bucketPass_eq
         subst hX
         exact hEq hProj
       rw [hEmpty, List.append_nil]
+
+/-! ## 12. Database Identity (`db_id`) & Strict Salt Validation (Issue #31) -/
+
+/-- Exact identity matcher from `cbtree.c:bt_db_id_matches` (0 = legacy wildcard). -/
+def dbIdMatches (dbId walDbId : Nat) : Bool :=
+  (dbId == 0) || (walDbId == 0) || (dbId == walDbId)
+
+inductive BoundWalAction where
+  | ignoreAndReset
+  | overlayWAL
+  | corruptSaltGap
+  deriving Repr, DecidableEq
+
+/-- Models `cbtree.c:pager_init_or_recover` with `db_id` binding and strict salt validation
+    for a valid DB meta `(dbId, E)` and a WAL file `(walDbId, walSalt, walNonEmpty, hasFrozenE1)`. -/
+def decideBoundWal (dbId E walDbId walSalt : Nat) (walNonEmpty hasFrozenE1 : Bool) : BoundWalAction :=
+  if !dbIdMatches dbId walDbId then
+    BoundWalAction.ignoreAndReset
+  else if !hasFrozenE1 && decide (walSalt ≥ E + 2) then
+    if walNonEmpty then BoundWalAction.corruptSaltGap else BoundWalAction.ignoreAndReset
+  else if decide (walSalt ≤ E) then
+    BoundWalAction.ignoreAndReset
+  else if walNonEmpty then
+    BoundWalAction.overlayWAL
+  else
+    BoundWalAction.ignoreAndReset
+
+/-- Theorem 12a (Foreign WAL Never Overlaid — Issue #31):
+    Whenever a restored DB and leftover WAL carry distinct non-zero `db_id`s, recovery
+    ALWAYS ignores/resets the foreign WAL and NEVER overlays it onto the DB, regardless
+    of `walSalt` or whether the WAL is non-empty. -/
+theorem wal_foreign_db_id_never_overlaid
+    (dbId E walDbId walSalt : Nat) (walNonEmpty hasFrozenE1 : Bool)
+    (hDbPos : dbId ≠ 0) (hWalPos : walDbId ≠ 0) (hNe : dbId ≠ walDbId) :
+    decideBoundWal dbId E walDbId walSalt walNonEmpty hasFrozenE1 = BoundWalAction.ignoreAndReset := by
+  have hMis : dbIdMatches dbId walDbId = false := by
+    simp [dbIdMatches, hDbPos, hWalPos, hNe]
+  simp [decideBoundWal, hMis]
+
+/-- Theorem 12b (Same-`db_id` Salt Gap Rejected — Issue #31):
+    Even when a raw OS file copy preserves `db_id`, any non-empty WAL at `walSalt ≥ E + 2`
+    without a matching frozen `E + 1` WAL is deterministically rejected with `corruptSaltGap`
+    (never silently overlaid onto epoch `E`). -/
+theorem wal_same_db_id_salt_gap_rejected
+    (dbId E walSalt : Nat)
+    (hGap : walSalt ≥ E + 2) :
+    decideBoundWal dbId E dbId walSalt true false = BoundWalAction.corruptSaltGap := by
+  have hMatch : dbIdMatches dbId dbId = true := by simp [dbIdMatches]
+  simp [decideBoundWal, hMatch, hGap]
+
+/-! ## 13. 4-Phase Logical-Only Doublewrite Crash Recovery (Issue #24) -/
+
+/-- Abstract page store for a mixed `WALF` (`W`) + `WALL` (`L`) checkpoint:
+    - `base p`   : page `p` in `<db>` before checkpoint (epoch `E`).
+    - `walfImg p`: post-`WALF` image of page `p` in the WAL (defined for `p ∈ W`).
+    - `logImg p` : post-`WALL` image of page `p` in memory & logical-only `<db>.dw` (defined for `p ∈ L`).
+    - `isW`, `isL`: disjoint membership predicates (`W ∩ L = ∅`, neither contains page `0`).
+    - Page `0` is the Meta Page (`mOld` at epoch `E`, `mNew` at epoch `E + 1`). -/
+structure MixedCkptModel (Img : Type) where
+  base    : Nat → Img
+  walfImg : Nat → Img
+  logImg  : Nat → Img
+  isW     : Nat → Bool
+  isL     : Nat → Bool
+  mOld    : Img
+  mNew    : Img
+  hDisj   : ∀ p, ¬ (isW p = true ∧ isL p = true)
+  hWNot0  : isW 0 = false
+  hLNot0  : isL 0 = false
+
+/-- Target consistent post-checkpoint image of every page `p`. -/
+def targetImage {Img : Type} (m : MixedCkptModel Img) (p : Nat) : Img :=
+  if p = 0 then m.mNew
+  else if m.isL p then m.logImg p
+  else if m.isW p then m.walfImg p
+  else m.base p
+
+/-- Phase-1 crash disk state: arbitrary subset of `W` pages in `<db>` may be torn or updated;
+    `L` pages and Page `0` (`mOld`) are untouched, and `<db>.dw` does not exist yet. -/
+def phase1CrashDisk {Img : Type} (m : MixedCkptModel Img) (tornW : Nat → Img) (p : Nat) : Img :=
+  if p = 0 then m.mOld
+  else if m.isW p then tornW p
+  else m.base p
+
+/-- WAL recovery from a Phase-1 crash (no `.dw`, Meta Page is `mOld`):
+    overlays `WALF` (`W`) over disk, then replays `WALL` (`L`), yielding final tree + `mNew`. -/
+def recoverFromWal {Img : Type} (m : MixedCkptModel Img) (disk : Nat → Img) (p : Nat) : Img :=
+  if p = 0 then m.mNew
+  else if m.isL p then m.logImg p
+  else if m.isW p then m.walfImg p
+  else disk p
+
+/-- Theorem 13a (Phase-1 Crash Exact Recovery — Issue #24):
+    Crashing anywhere during Phase 1 (flushing `W` before writing `<db>.dw`) with arbitrary
+    torn `W` pages recovers the exact `targetImage` for every page `p`. -/
+theorem logical_dw_phase1_crash_recovers_exact
+    {Img : Type} (m : MixedCkptModel Img) (tornW : Nat → Img) (p : Nat) :
+    recoverFromWal m (phase1CrashDisk m tornW) p = targetImage m p := by
+  unfold recoverFromWal phase1CrashDisk targetImage
+  by_cases h0 : p = 0
+  · simp [h0]
+  · cases hL : m.isL p
+    · cases hW : m.isW p <;> simp [h0]
+    · simp [h0]
+
+/-- Phase-3/4 crash disk state: Phase 1 already flushed 100% of `W` durably to `<db>`, and
+    Phase 2 persisted logical-only `<db>.dw` (`L` + `mNew`); arbitrary pages in `L ∪ {0}`
+    may now be torn on disk. -/
+def phase34CrashDisk {Img : Type} (m : MixedCkptModel Img) (tornL0 : Nat → Img) (p : Nat) : Img :=
+  if p = 0 then tornL0 0
+  else if m.isL p then tornL0 p
+  else if m.isW p then m.walfImg p
+  else m.base p
+
+/-- Logical-only Doublewrite recovery (`pager_recover_doublewrite`): replays ONLY `L ∪ {0}`
+    from `<db>.dw` onto disk (touching zero `W` pages). -/
+def replayLogicalDw {Img : Type} (m : MixedCkptModel Img) (disk : Nat → Img) (p : Nat) : Img :=
+  if p = 0 then m.mNew
+  else if m.isL p then m.logImg p
+  else disk p
+
+/-- Theorem 13b (Phase-3/4 Logical-Only DW Crash Exact Recovery — Issue #24):
+    After Phase 1 makes `W` durable and Phase 2 makes logical-only `<db>.dw` (`L ∪ {0}`)
+    durable, crashing during Phase 3 or Phase 4 with arbitrary torn pages in `L ∪ {0}`
+    and replaying ONLY `L ∪ {0}` from `<db>.dw` recovers the exact `targetImage` for
+    EVERY page `p` (whether `p = 0`, `p ∈ L`, `p ∈ W`, or unmodified). -/
+theorem logical_dw_phase3_4_crash_recovers_exact
+    {Img : Type} (m : MixedCkptModel Img) (tornL0 : Nat → Img) (p : Nat) :
+    replayLogicalDw m (phase34CrashDisk m tornL0) p = targetImage m p := by
+  unfold replayLogicalDw phase34CrashDisk targetImage
+  by_cases h0 : p = 0
+  · simp [h0]
+  · cases hL : m.isL p
+    · cases hW : m.isW p <;> simp [h0]
+    · simp [h0]
 
 end Cbtree
