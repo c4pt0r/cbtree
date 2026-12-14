@@ -149,7 +149,12 @@ make server
 redis-cli -p 6379 SET user:1 alice
 redis-cli -p 6379 RANGE user:1 user:9
 redis-benchmark -p 6379 -c 32 -n 50000 -P 32 -t set,get -q
+make test-server  # protocol tests (AUTH, hashes, MULTI/EXEC/WATCH, restart)
 ```
+
+Commands: strings (`GET`, `SET [NX|XX|IFEQ v|IFNE v] [GET]`, `MGET`, `MSET`, `DEL`, `EXISTS`, `TYPE`, `INCR`/`DECR`/`INCRBY`), hashes (`HSET`, `HMSET`, `HSETNX`, `HGET`, `HMGET`, `HGETALL`, `HKEYS`, `HVALS`, `HLEN`, `HEXISTS`, `HDEL`), transactions (`MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`; each `EXEC` and each multi-key write commits as one cbtree transaction), `AUTH` / `HELLO 2 AUTH` (`--requirepass` or `CBTREE_REDIS_PASSWORD`), `KEYS <prefix>*`, `RANGE`, `INFO`, `DBSIZE`, `SAVE`/`CHECKPOINT`, `VERIFY`. Not supported: key expiry (`SET EX/PX` is rejected rather than ignored), Lua, lists/sets/sorted sets/streams, pub/sub and RESP3. `WATCH` compares values, so a key changed and changed back before `EXEC` does not abort it. Keys starting with byte `0xFF` are reserved for hash fields.
+
+A container image: `docker build -t cbtree-redis .` (data in `/data`, set `CBTREE_REDIS_PASSWORD` to require `AUTH`).
 
 ---
 

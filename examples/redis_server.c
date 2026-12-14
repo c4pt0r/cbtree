@@ -9,9 +9,17 @@
  *   - Zero external dependencies (C11 + POSIX + Linux epoll + libcbtree.a)
  *
  * Supported commands:
- *   PING, ECHO, QUIT, COMMAND, CLIENT, HELLO, INFO, DBSIZE,
- *   SET, GET, MGET, MSET, DEL, EXISTS, INCR, DECR, INCRBY,
- *   KEYS, RANGE, SAVE, BGSAVE, CHECKPOINT, VERIFY
+ *   Connection: AUTH, HELLO (RESP2), PING, ECHO, QUIT, SELECT, CLIENT, COMMAND
+ *   Strings:    GET, SET [NX|XX|IFEQ v|IFNE v] [GET], MGET, MSET, DEL, UNLINK, EXISTS, TYPE,
+ *               INCR, DECR, INCRBY
+ *   Hashes:     HSET, HMSET, HSETNX, HGET, HMGET, HGETALL, HKEYS, HVALS, HLEN, HEXISTS, HDEL
+ *   Transactions: MULTI, EXEC, DISCARD, WATCH, UNWATCH (EXEC runs as one cbtree transaction)
+ *   Keyspace & admin: KEYS <prefix>*, RANGE, DBSIZE, INFO, SAVE, BGSAVE, CHECKPOINT, VERIFY
+ *   Tooling stubs: CONFIG GET, SLOWLOG, LATENCY (empty replies)
+ *
+ * Not supported: key expiry (SET EX/PX is rejected, not ignored), Lua, lists, sets, sorted sets,
+ * streams, pub/sub, RESP3. WATCH compares values, not modifications: a key that is changed and then
+ * changed back before EXEC does not abort the transaction.
  *
  * Usage:
  *   ./cbtree-redis --port 6379 --db data.db --threads 8 --wal-prealloc 16
@@ -52,7 +60,6 @@
 #define MAX_INLINE_VAL 4096
 
 static _Atomic int g_stop = 0;
-static pthread_mutex_t g_incr_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void on_signal(int sig) {
     (void)sig;
@@ -250,172 +257,276 @@ static bool parse_int64_slice(const uint8_t *s, size_t len, int64_t *out) {
     return true;
 }
 
-/* Executes a single parsed RESP command and appends reply to `out`. Returns false on QUIT. */
-static bool exec_resp_cmd(CbtreeDB *db, const RespCmd *c, DynBuf *out) {
+/* ==================== Key Space: Strings, Hashes & Transactions ==================== */
+
+static void dbuf_append_array_hdr(DynBuf *b, size_t n) {
+    char hdr[32];
+    int hl = snprintf(hdr, sizeof(hdr), "*%zu\r\n", n);
+    dbuf_append(b, hdr, (size_t)hl);
+}
+
+static void dbuf_append_nil(DynBuf *b) { dbuf_append(b, "$-1\r\n", 5); }
+
+static void dbuf_append_wrongtype(DynBuf *b) {
+    dbuf_append_str(b, "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n");
+}
+
+/* Reads and writes either directly on the DB (lock-free reads, auto-commit writes) or inside one
+ * explicit cbtree transaction, which holds the DB's single write lock until commit: everything a
+ * command or a MULTI/EXEC block does through a transactional Kv is atomic and serializable. */
+typedef struct {
+    CbtreeDB *db;
+    CbtreeTx *tx;
+} Kv;
+
+static CbtreeStatus kv_get(Kv *kv, const void *k, size_t kl, uint8_t **v, size_t *vl) {
+    *v = NULL;
+    *vl = 0;
+    return kv->tx ? cbtree_tx_get(kv->tx, k, kl, v, vl) : cbtree_get(kv->db, k, kl, v, vl);
+}
+
+static CbtreeStatus kv_put(Kv *kv, const void *k, size_t kl, const void *v, size_t vl) {
+    return kv->tx ? cbtree_tx_put(kv->tx, k, kl, v, vl) : cbtree_put(kv->db, k, kl, v, vl);
+}
+
+static CbtreeStatus kv_del(Kv *kv, const void *k, size_t kl, bool *deleted) {
+    return kv->tx ? cbtree_tx_delete(kv->tx, k, kl, deleted) : cbtree_delete(kv->db, k, kl, deleted);
+}
+
+static CbtreeStatus kv_pscan(Kv *kv, const void *p, size_t pl, size_t limit, CbtreeScanCallback cb, void *ud) {
+    return kv->tx ? cbtree_tx_prefix_scan(kv->tx, p, pl, limit, cb, ud)
+                  : cbtree_prefix_scan(kv->db, p, pl, limit, cb, ud);
+}
+
+/* 1 = present, 0 = absent, <0 = -(CbtreeStatus) on error. */
+static int kv_exists(Kv *kv, const void *k, size_t kl) {
+    if (!kv->tx) {
+        bool ex = false;
+        CbtreeStatus st = cbtree_exists(kv->db, k, kl, &ex);
+        return st == CBTREE_OK ? (ex ? 1 : 0) : -(int)st;
+    }
+    uint8_t *v = NULL;
+    size_t vl = 0;
+    CbtreeStatus st = kv_get(kv, k, kl, &v, &vl);
+    free(v);
+    if (st == CBTREE_OK) return 1;
+    return st == CBTREE_ERR_NOT_FOUND ? 0 : -(int)st;
+}
+
+/*
+ * Hash encoding: every field is its own B+Tree entry under a reserved key space,
+ *     0xFF 'H' <escaped name> 0x00 0x01 <field>
+ * where the name escapes each 0x00 byte as 0x00 0xFF. All fields of one hash are therefore one
+ * contiguous, order-preserving key range (HGETALL = one prefix scan), and a name prefix is a key
+ * prefix too (KEYS). String keys may not start with 0xFF, so the two spaces never collide.
+ */
+#define HKEY_MAX 2048
+#define HKEY_TAG0 0xFFu
+#define HKEY_TAG1 'H'
+
+static inline bool key_reserved(const uint8_t *k, size_t kl) { return kl > 0 && k[0] == HKEY_TAG0; }
+
+static size_t hkey_prefix(uint8_t *dst, const uint8_t *name, size_t nl, bool terminate) {
+    size_t o = 0;
+    dst[o++] = HKEY_TAG0;
+    dst[o++] = HKEY_TAG1;
+    for (size_t i = 0; i < nl; i++) {
+        if (o + 4 > HKEY_MAX) return 0;
+        if (name[i] == 0) {
+            dst[o++] = 0;
+            dst[o++] = 0xFF;
+        } else {
+            dst[o++] = name[i];
+        }
+    }
+    if (terminate) {
+        dst[o++] = 0;
+        dst[o++] = 1;
+    }
+    return o;
+}
+
+static size_t hkey_field(uint8_t *dst, const uint8_t *name, size_t nl, const uint8_t *f, size_t fl) {
+    size_t o = hkey_prefix(dst, name, nl, true);
+    if (o == 0 || o + fl > HKEY_MAX) return 0;
+    memcpy(dst + o, f, fl);
+    return o + fl;
+}
+
+/* Decodes the hash name of an encoded field key into `out`; false if `k` is not one. */
+static bool hkey_decode_name(const uint8_t *k, size_t kl, DynBuf *out) {
+    out->len = 0;
+    if (kl < 4 || k[0] != HKEY_TAG0 || k[1] != HKEY_TAG1) return false;
+    for (size_t i = 2; i + 1 < kl; i++) {
+        if (k[i] != 0) {
+            dbuf_append(out, &k[i], 1);
+        } else if (k[i + 1] == 0xFF) {
+            uint8_t z = 0;
+            dbuf_append(out, &z, 1);
+            i++;
+        } else {
+            return k[i + 1] == 1;
+        }
+    }
+    return false;
+}
+
+/* KEYS: string keys first (stopping at the reserved space), then each hash name once. */
+typedef struct {
+    DynBuf items;
+    DynBuf last;
+    bool have_last;
+    size_t count;
+    size_t limit;
+} KeysCtx;
+
+static bool keys_string_cb(const uint8_t *k, size_t kl, const uint8_t *v, size_t vl, void *ud) {
+    (void)v;
+    (void)vl;
+    KeysCtx *c = (KeysCtx *)ud;
+    if (key_reserved(k, kl)) return false;
+    dbuf_append_bulk(&c->items, k, kl);
+    return ++c->count < c->limit;
+}
+
+static bool keys_hash_cb(const uint8_t *k, size_t kl, const uint8_t *v, size_t vl, void *ud) {
+    (void)v;
+    (void)vl;
+    KeysCtx *c = (KeysCtx *)ud;
+    DynBuf name = {0};
+    if (!hkey_decode_name(k, kl, &name)) {
+        free(name.data);
+        return true;
+    }
+    bool same = c->have_last && name.len == c->last.len && (name.len == 0 || memcmp(name.data, c->last.data, name.len) == 0);
+    if (!same) {
+        dbuf_append_bulk(&c->items, name.data, name.len);
+        c->last.len = 0;
+        dbuf_append(&c->last, name.data, name.len);
+        c->have_last = true;
+        c->count++;
+    }
+    free(name.data);
+    return c->count < c->limit;
+}
+
+/* Collects the fields of one hash (prefix-stripped) as RESP bulks, or counts them. */
+typedef struct {
+    DynBuf items;
+    size_t skip;
+    size_t count;
+    bool fields, vals;
+} HashScan;
+
+static bool hash_scan_cb(const uint8_t *k, size_t kl, const uint8_t *v, size_t vl, void *ud) {
+    HashScan *h = (HashScan *)ud;
+    if (h->fields) dbuf_append_bulk(&h->items, k + h->skip, kl - h->skip);
+    if (h->vals) dbuf_append_bulk(&h->items, v, vl);
+    h->count++;
+    return true;
+}
+
+/* Collects whole keys ([u32 len][bytes]...) so they can be deleted after the scan. */
+typedef struct {
+    DynBuf keys;
+    size_t count;
+} KeyList;
+
+static bool keylist_cb(const uint8_t *k, size_t kl, const uint8_t *v, size_t vl, void *ud) {
+    (void)v;
+    (void)vl;
+    KeyList *l = (KeyList *)ud;
+    uint32_t n = (uint32_t)kl;
+    dbuf_append(&l->keys, &n, sizeof(n));
+    dbuf_append(&l->keys, k, kl);
+    l->count++;
+    return true;
+}
+
+/* 1 = the hash has at least one field, 0 = none, <0 = -(CbtreeStatus). */
+static int hash_exists(Kv *kv, const uint8_t *name, size_t nl) {
+    uint8_t hp[HKEY_MAX];
+    size_t hpl = hkey_prefix(hp, name, nl, true);
+    if (hpl == 0) return 0;
+    HashScan h = {.skip = hpl};
+    CbtreeStatus st = kv_pscan(kv, hp, hpl, 1, hash_scan_cb, &h);
+    return st == CBTREE_OK ? (h.count > 0 ? 1 : 0) : -(int)st;
+}
+
+/* Deletes every field of a hash. */
+static CbtreeStatus hash_delete_all(Kv *kv, const uint8_t *name, size_t nl, bool *removed) {
+    *removed = false;
+    uint8_t hp[HKEY_MAX];
+    size_t hpl = hkey_prefix(hp, name, nl, true);
+    if (hpl == 0) return CBTREE_OK;
+    KeyList l = {0};
+    CbtreeStatus st = kv_pscan(kv, hp, hpl, 0, keylist_cb, &l);
+    for (size_t off = 0; st == CBTREE_OK && off < l.keys.len;) {
+        uint32_t n;
+        memcpy(&n, l.keys.data + off, sizeof(n));
+        off += sizeof(n);
+        bool d = false;
+        st = kv_del(kv, l.keys.data + off, n, &d);
+        if (d) *removed = true;
+        off += n;
+    }
+    free(l.keys.data);
+    return st;
+}
+
+/* WATCH: a 64-bit FNV-1a digest of everything stored under a name (string value and hash fields). */
+static inline uint64_t fnv_mix(uint64_t h, const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    for (size_t i = 0; i < n; i++) {
+        h ^= b[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+static bool digest_cb(const uint8_t *k, size_t kl, const uint8_t *v, size_t vl, void *ud) {
+    uint64_t *h = (uint64_t *)ud;
+    uint64_t lens[2] = {kl, vl};
+    *h = fnv_mix(*h, lens, sizeof(lens));
+    *h = fnv_mix(*h, k, kl);
+    *h = fnv_mix(*h, v, vl);
+    return true;
+}
+
+static CbtreeStatus key_digest(Kv *kv, const uint8_t *k, size_t kl, uint64_t *out) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    uint8_t *v = NULL;
+    size_t vl = 0;
+    CbtreeStatus st = kl > 0 ? kv_get(kv, k, kl, &v, &vl) : CBTREE_ERR_NOT_FOUND;
+    if (st == CBTREE_OK) {
+        h = fnv_mix(h, "s", 1);
+        h = fnv_mix(h, &vl, sizeof(vl));
+        h = fnv_mix(h, v, vl);
+        free(v);
+    } else if (st == CBTREE_ERR_NOT_FOUND) {
+        h = fnv_mix(h, "n", 1);
+    } else {
+        return st;
+    }
+    uint8_t hp[HKEY_MAX];
+    size_t hpl = hkey_prefix(hp, k, kl, true);
+    if (hpl > 0) {
+        st = kv_pscan(kv, hp, hpl, 0, digest_cb, &h);
+        if (st != CBTREE_OK) return st;
+    }
+    *out = h;
+    return CBTREE_OK;
+}
+
+/* Executes a non-data command (admin, scans, introspection) and appends its reply to `out`.
+ * Returns false on QUIT. */
+static bool exec_basic_cmd(CbtreeDB *db, const RespCmd *c, DynBuf *out) {
     if (c->argc == 0) return true;
     const uint8_t *name = c->args[0].ptr;
     size_t nlen = c->args[0].len;
 
-    if (cmd_eq(name, nlen, "GET")) {
-        if (c->argc != 2) { dbuf_append_err(out, "wrong number of arguments for 'get'"); return true; }
-        uint8_t stack_buf[MAX_INLINE_VAL];
-        size_t vlen = 0;
-        CbtreeStatus st = cbtree_get_into(db, c->args[1].ptr, c->args[1].len,
-                                          stack_buf, sizeof(stack_buf), &vlen);
-        if (st == CBTREE_ERR_NOT_FOUND) {
-            dbuf_append_str(out, "$-1\r\n");
-        } else if (st == CBTREE_OK) {
-            dbuf_append_bulk(out, stack_buf, vlen);
-        } else if (st == CBTREE_ERR_BUFFER_TOO_SMALL) {
-            uint8_t *big = NULL;
-            st = cbtree_get(db, c->args[1].ptr, c->args[1].len, &big, &vlen);
-            if (st == CBTREE_OK) {
-                dbuf_append_bulk(out, big, vlen);
-                free(big);
-            } else if (st == CBTREE_ERR_NOT_FOUND) {
-                dbuf_append_str(out, "$-1\r\n"); /* deleted between the two reads */
-            } else {
-                dbuf_append_err(out, cbtree_status_str(st));
-            }
-        } else {
-            dbuf_append_err(out, cbtree_status_str(st));
-        }
-        return true;
-    }
-
-    if (cmd_eq(name, nlen, "SET")) {
-        if (c->argc < 3) { dbuf_append_err(out, "wrong number of arguments for 'set'"); return true; }
-        CbtreeStatus st = cbtree_put(db, c->args[1].ptr, c->args[1].len,
-                                     c->args[2].ptr, c->args[2].len);
-        if (st == CBTREE_OK) dbuf_append_str(out, "+OK\r\n");
-        else dbuf_append_err(out, cbtree_status_str(st));
-        return true;
-    }
-
-    if (cmd_eq(name, nlen, "MGET")) {
-        if (c->argc < 2) { dbuf_append_err(out, "wrong number of arguments for 'mget'"); return true; }
-        char hdr[32];
-        int hl = snprintf(hdr, sizeof(hdr), "*%d\r\n", c->argc - 1);
-        dbuf_append(out, hdr, (size_t)hl);
-        uint8_t stack_buf[MAX_INLINE_VAL];
-        for (int i = 1; i < c->argc; i++) {
-            size_t vlen = 0;
-            CbtreeStatus st = cbtree_get_into(db, c->args[i].ptr, c->args[i].len,
-                                              stack_buf, sizeof(stack_buf), &vlen);
-            if (st == CBTREE_OK) {
-                dbuf_append_bulk(out, stack_buf, vlen);
-            } else if (st == CBTREE_ERR_BUFFER_TOO_SMALL) {
-                uint8_t *big = NULL;
-                if (cbtree_get(db, c->args[i].ptr, c->args[i].len, &big, &vlen) == CBTREE_OK) {
-                    dbuf_append_bulk(out, big, vlen);
-                    free(big);
-                } else {
-                    dbuf_append_str(out, "$-1\r\n");
-                }
-            } else {
-                dbuf_append_str(out, "$-1\r\n");
-            }
-        }
-        return true;
-    }
-
-    if (cmd_eq(name, nlen, "MSET")) {
-        if (c->argc < 3 || ((c->argc - 1) % 2) != 0) {
-            dbuf_append_err(out, "wrong number of arguments for 'mset'");
-            return true;
-        }
-        size_t pairs = (size_t)(c->argc - 1) / 2;
-        const void *kp[MAX_ARGS / 2], *vp[MAX_ARGS / 2];
-        size_t kl[MAX_ARGS / 2], vl[MAX_ARGS / 2];
-        for (size_t i = 0; i < pairs; i++) {
-            kp[i] = c->args[1 + i * 2].ptr;
-            kl[i] = c->args[1 + i * 2].len;
-            vp[i] = c->args[2 + i * 2].ptr;
-            vl[i] = c->args[2 + i * 2].len;
-        }
-        CbtreeStatus st = cbtree_put_batch(db, kp, kl, vp, vl, pairs);
-        if (st == CBTREE_OK) dbuf_append_str(out, "+OK\r\n");
-        else dbuf_append_err(out, cbtree_status_str(st));
-        return true;
-    }
-
-    if (cmd_eq(name, nlen, "DEL") || cmd_eq(name, nlen, "UNLINK")) {
-        if (c->argc < 2) { dbuf_append_err(out, "wrong number of arguments for 'del'"); return true; }
-        int64_t removed = 0;
-        for (int i = 1; i < c->argc; i++) {
-            bool del = false;
-            CbtreeStatus st = cbtree_delete(db, c->args[i].ptr, c->args[i].len, &del);
-            if (st != CBTREE_OK) { dbuf_append_err(out, cbtree_status_str(st)); return true; }
-            if (del) removed++;
-        }
-        dbuf_append_int(out, removed);
-        return true;
-    }
-
-    if (cmd_eq(name, nlen, "EXISTS")) {
-        if (c->argc < 2) { dbuf_append_err(out, "wrong number of arguments for 'exists'"); return true; }
-        int64_t found = 0;
-        for (int i = 1; i < c->argc; i++) {
-            bool ex = false;
-            if (cbtree_exists(db, c->args[i].ptr, c->args[i].len, &ex) == CBTREE_OK && ex) {
-                found++;
-            }
-        }
-        dbuf_append_int(out, found);
-        return true;
-    }
-
-    if (cmd_eq(name, nlen, "INCR") || cmd_eq(name, nlen, "DECR") || cmd_eq(name, nlen, "INCRBY")) {
-        int64_t delta = 1;
-        if (cmd_eq(name, nlen, "DECR")) {
-            if (c->argc != 2) { dbuf_append_err(out, "wrong number of arguments for 'decr'"); return true; }
-            delta = -1;
-        } else if (cmd_eq(name, nlen, "INCRBY")) {
-            if (c->argc != 3 || !parse_int64_slice(c->args[2].ptr, c->args[2].len, &delta)) {
-                dbuf_append_err(out, "value is not an integer or out of range");
-                return true;
-            }
-        } else {
-            if (c->argc != 2) { dbuf_append_err(out, "wrong number of arguments for 'incr'"); return true; }
-        }
-
-        pthread_mutex_lock(&g_incr_mu);
-        char vbuf[64];
-        size_t vlen = 0;
-        int64_t cur = 0;
-        CbtreeStatus st = cbtree_get_into(db, c->args[1].ptr, c->args[1].len, vbuf, sizeof(vbuf), &vlen);
-        if (st == CBTREE_OK) {
-            if (!parse_int64_slice((const uint8_t *)vbuf, vlen, &cur)) {
-                pthread_mutex_unlock(&g_incr_mu);
-                dbuf_append_err(out, "value is not an integer or out of range");
-                return true;
-            }
-        } else if (st == CBTREE_ERR_BUFFER_TOO_SMALL) {
-            /* Longer than any int64 rendering: cannot be an integer. */
-            pthread_mutex_unlock(&g_incr_mu);
-            dbuf_append_err(out, "value is not an integer or out of range");
-            return true;
-        } else if (st != CBTREE_ERR_NOT_FOUND) {
-            pthread_mutex_unlock(&g_incr_mu);
-            dbuf_append_err(out, cbtree_status_str(st));
-            return true;
-        }
-        if (__builtin_add_overflow(cur, delta, &cur)) {
-            pthread_mutex_unlock(&g_incr_mu);
-            dbuf_append_err(out, "increment or decrement would overflow");
-            return true;
-        }
-        char nbuf[32];
-        int nl = snprintf(nbuf, sizeof(nbuf), "%lld", (long long)cur);
-        st = cbtree_put(db, c->args[1].ptr, c->args[1].len, nbuf, (size_t)nl);
-        pthread_mutex_unlock(&g_incr_mu);
-
-        if (st == CBTREE_OK) dbuf_append_int(out, cur);
-        else dbuf_append_err(out, cbtree_status_str(st));
-        return true;
-    }
-
     if (cmd_eq(name, nlen, "KEYS")) {
+        /* Only `*` and `<prefix>*` patterns: a B+Tree prefix scan. Lists string keys, then hash names. */
         const uint8_t *pfx = NULL;
         size_t pfx_len = 0;
         if (c->argc >= 2) {
@@ -423,18 +534,22 @@ static bool exec_resp_cmd(CbtreeDB *db, const RespCmd *c, DynBuf *out) {
             pfx_len = c->args[1].len;
             if (pfx_len > 0 && pfx[pfx_len - 1] == '*') pfx_len--;
         }
-        ScanRespCtx sctx = {.include_vals = false};
-        CbtreeStatus st = cbtree_prefix_scan(db, pfx, pfx_len, 10000, scan_resp_cb, &sctx);
+        KeysCtx kc = {.limit = 10000};
+        CbtreeStatus st = cbtree_prefix_scan(db, pfx, pfx_len, 0, keys_string_cb, &kc);
+        uint8_t hp[HKEY_MAX];
+        size_t hpl = hkey_prefix(hp, pfx, pfx_len, false);
+        if (st == CBTREE_OK && hpl > 0 && kc.count < kc.limit) {
+            st = cbtree_prefix_scan(db, hp, hpl, 0, keys_hash_cb, &kc);
+        }
+        free(kc.last.data);
         if (st != CBTREE_OK) {
-            free(sctx.items.data);
+            free(kc.items.data);
             dbuf_append_err(out, cbtree_status_str(st));
             return true;
         }
-        char hdr[32];
-        int hl = snprintf(hdr, sizeof(hdr), "*%zu\r\n", sctx.count);
-        dbuf_append(out, hdr, (size_t)hl);
-        dbuf_append(out, sctx.items.data, sctx.items.len);
-        free(sctx.items.data);
+        dbuf_append_array_hdr(out, kc.count);
+        dbuf_append(out, kc.items.data, kc.items.len);
+        free(kc.items.data);
         return true;
     }
 
@@ -541,6 +656,24 @@ static bool exec_resp_cmd(CbtreeDB *db, const RespCmd *c, DynBuf *out) {
         return true;
     }
 
+    /* Introspection that Redis tooling (e.g. redis_exporter) polls: answered empty instead of failing. */
+    if (cmd_eq(name, nlen, "CONFIG")) {
+        if (c->argc >= 2 && cmd_eq(c->args[1].ptr, c->args[1].len, "GET")) dbuf_append_str(out, "*0\r\n");
+        else dbuf_append_err(out, "CONFIG SET/REWRITE/RESETSTAT are not supported");
+        return true;
+    }
+    if (cmd_eq(name, nlen, "SLOWLOG")) {
+        if (c->argc >= 2 && cmd_eq(c->args[1].ptr, c->args[1].len, "LEN")) dbuf_append_str(out, ":0\r\n");
+        else if (c->argc >= 2 && cmd_eq(c->args[1].ptr, c->args[1].len, "RESET")) dbuf_append_str(out, "+OK\r\n");
+        else dbuf_append_str(out, "*0\r\n");
+        return true;
+    }
+    if (cmd_eq(name, nlen, "LATENCY")) {
+        if (c->argc >= 2 && cmd_eq(c->args[1].ptr, c->args[1].len, "RESET")) dbuf_append_str(out, ":0\r\n");
+        else dbuf_append_str(out, "*0\r\n");
+        return true;
+    }
+
     if (cmd_eq(name, nlen, "COMMAND")) {
         dbuf_append_str(out, "*0\r\n");
         return true;
@@ -548,11 +681,6 @@ static bool exec_resp_cmd(CbtreeDB *db, const RespCmd *c, DynBuf *out) {
 
     if (cmd_eq(name, nlen, "CLIENT") || cmd_eq(name, nlen, "SELECT")) {
         dbuf_append_str(out, "+OK\r\n");
-        return true;
-    }
-
-    if (cmd_eq(name, nlen, "HELLO")) {
-        dbuf_append_str(out, "*4\r\n$6\r\nserver\r\n$6\r\ncbtree\r\n$5\r\nproto\r\n:2\r\n");
         return true;
     }
 
@@ -565,7 +693,346 @@ static bool exec_resp_cmd(CbtreeDB *db, const RespCmd *c, DynBuf *out) {
     return true;
 }
 
+/* ==================== Data Commands (strings & hashes, transactional) ==================== */
+
+typedef enum { DC_NONE = 0, DC_READ, DC_WRITE } DataKind;
+
+/* Which commands the data executor serves; `*plain` marks writes that are atomic on their own
+ * (a single put or one put_batch) and need no explicit transaction outside MULTI. */
+static DataKind data_cmd_kind(const RespCmd *c, bool *plain) {
+    const uint8_t *n = c->args[0].ptr;
+    size_t l = c->args[0].len;
+    *plain = false;
+    if (cmd_eq(n, l, "GET") || cmd_eq(n, l, "MGET") || cmd_eq(n, l, "EXISTS") || cmd_eq(n, l, "TYPE") ||
+        cmd_eq(n, l, "HGET") || cmd_eq(n, l, "HMGET") || cmd_eq(n, l, "HGETALL") || cmd_eq(n, l, "HLEN") ||
+        cmd_eq(n, l, "HEXISTS") || cmd_eq(n, l, "HKEYS") || cmd_eq(n, l, "HVALS")) {
+        return DC_READ;
+    }
+    if (cmd_eq(n, l, "SET")) {
+        *plain = (c->argc == 3);
+        return DC_WRITE;
+    }
+    if (cmd_eq(n, l, "MSET")) {
+        *plain = true;
+        return DC_WRITE;
+    }
+    if (cmd_eq(n, l, "DEL") || cmd_eq(n, l, "UNLINK") || cmd_eq(n, l, "INCR") || cmd_eq(n, l, "DECR") ||
+        cmd_eq(n, l, "INCRBY") || cmd_eq(n, l, "HSET") || cmd_eq(n, l, "HMSET") || cmd_eq(n, l, "HSETNX") ||
+        cmd_eq(n, l, "HDEL")) {
+        return DC_WRITE;
+    }
+    return DC_NONE;
+}
+
+static void reply_status_err(DynBuf *out, CbtreeStatus st) { dbuf_append_err(out, cbtree_status_str(st)); }
+
+static void reply_reserved(DynBuf *out) {
+    dbuf_append_err(out, "keys starting with byte 0xFF are reserved by cbtree-redis");
+}
+
+static void reply_get(Kv *kv, const RespArg *key, DynBuf *out) {
+    uint8_t *v = NULL;
+    size_t vl = 0;
+    CbtreeStatus st = kv_get(kv, key->ptr, key->len, &v, &vl);
+    if (st == CBTREE_OK) dbuf_append_bulk(out, v, vl);
+    else if (st == CBTREE_ERR_NOT_FOUND) dbuf_append_nil(out);
+    else reply_status_err(out, st);
+    free(v);
+}
+
+#define HKEY_OR_ERR(buf, outlen, name, field)                                                \
+    size_t outlen = hkey_field(buf, (name)->ptr, (name)->len, (field)->ptr, (field)->len);   \
+    if (outlen == 0) { dbuf_append_err(out, "hash name or field too large"); return; }
+
+/* SET key value [NX | XX | IFEQ v | IFNE v] [GET]. Key expiry is not supported, and saying so
+ * beats silently ignoring EX/PX (a lock taken with SET NX PX would never expire). */
+static void cmd_set(Kv *kv, const RespCmd *c, DynBuf *out) {
+    if (c->argc < 3) { dbuf_append_err(out, "wrong number of arguments for 'set'"); return; }
+    const RespArg *k = &c->args[1], *val = &c->args[2], *cmp = NULL;
+    bool nx = false, xx = false, ifeq = false, ifne = false, getold = false;
+    for (int i = 3; i < c->argc; i++) {
+        const RespArg *o = &c->args[i];
+        if (cmd_eq(o->ptr, o->len, "NX")) nx = true;
+        else if (cmd_eq(o->ptr, o->len, "XX")) xx = true;
+        else if (cmd_eq(o->ptr, o->len, "GET")) getold = true;
+        else if ((cmd_eq(o->ptr, o->len, "IFEQ") || cmd_eq(o->ptr, o->len, "IFNE")) && i + 1 < c->argc) {
+            if (cmd_eq(o->ptr, o->len, "IFEQ")) ifeq = true; else ifne = true;
+            cmp = &c->args[++i];
+        } else if (cmd_eq(o->ptr, o->len, "EX") || cmd_eq(o->ptr, o->len, "PX") || cmd_eq(o->ptr, o->len, "EXAT") ||
+                   cmd_eq(o->ptr, o->len, "PXAT") || cmd_eq(o->ptr, o->len, "KEEPTTL")) {
+            dbuf_append_err(out, "key expiry (EX/PX/EXAT/PXAT/KEEPTTL) is not supported by cbtree-redis");
+            return;
+        } else {
+            dbuf_append_err(out, "syntax error");
+            return;
+        }
+    }
+    if ((int)nx + (int)xx + (int)ifeq + (int)ifne > 1) { dbuf_append_err(out, "syntax error"); return; }
+    if (key_reserved(k->ptr, k->len)) { reply_reserved(out); return; }
+    if (!nx && !xx && !ifeq && !ifne && !getold) {
+        CbtreeStatus st = kv_put(kv, k->ptr, k->len, val->ptr, val->len);
+        if (st == CBTREE_OK) dbuf_append_str(out, "+OK\r\n");
+        else reply_status_err(out, st);
+        return;
+    }
+    uint8_t *cur = NULL;
+    size_t cl = 0;
+    CbtreeStatus st = kv_get(kv, k->ptr, k->len, &cur, &cl);
+    if (st != CBTREE_OK && st != CBTREE_ERR_NOT_FOUND) { reply_status_err(out, st); return; }
+    bool exists = (st == CBTREE_OK);
+    bool equal = exists && cmp && cl == cmp->len && (cl == 0 || memcmp(cur, cmp->ptr, cl) == 0);
+    bool apply = nx ? !exists : xx ? exists : ifeq ? equal : ifne ? !equal : true;
+    if (apply) {
+        st = kv_put(kv, k->ptr, k->len, val->ptr, val->len);
+        if (st != CBTREE_OK) { free(cur); reply_status_err(out, st); return; }
+    }
+    if (getold) {
+        if (exists) dbuf_append_bulk(out, cur, cl);
+        else dbuf_append_nil(out);
+    } else if (apply) {
+        dbuf_append_str(out, "+OK\r\n");
+    } else {
+        dbuf_append_nil(out);
+    }
+    free(cur);
+}
+
+static void cmd_incrby(Kv *kv, const RespCmd *c, int64_t delta, DynBuf *out) {
+    const RespArg *k = &c->args[1];
+    if (key_reserved(k->ptr, k->len)) { reply_reserved(out); return; }
+    uint8_t *cur = NULL;
+    size_t cl = 0;
+    int64_t v = 0;
+    CbtreeStatus st = kv_get(kv, k->ptr, k->len, &cur, &cl);
+    if (st == CBTREE_OK) {
+        bool ok = parse_int64_slice(cur, cl, &v);
+        free(cur);
+        if (!ok) { dbuf_append_err(out, "value is not an integer or out of range"); return; }
+    } else if (st != CBTREE_ERR_NOT_FOUND) {
+        reply_status_err(out, st);
+        return;
+    }
+    if (__builtin_add_overflow(v, delta, &v)) { dbuf_append_err(out, "increment or decrement would overflow"); return; }
+    char nb[32];
+    int nl = snprintf(nb, sizeof(nb), "%lld", (long long)v);
+    st = kv_put(kv, k->ptr, k->len, nb, (size_t)nl);
+    if (st == CBTREE_OK) dbuf_append_int(out, v);
+    else reply_status_err(out, st);
+}
+
+static void cmd_hset(Kv *kv, const RespCmd *c, bool nx, bool hmset, DynBuf *out) {
+    if (c->argc < 4 || (nx ? c->argc != 4 : (c->argc % 2) != 0)) {
+        dbuf_append_err(out, nx ? "wrong number of arguments for 'hsetnx'" : "wrong number of arguments for 'hset'");
+        return;
+    }
+    const RespArg *name = &c->args[1];
+    int ex = kv_exists(kv, name->ptr, name->len);
+    if (ex < 0) { reply_status_err(out, (CbtreeStatus)-ex); return; }
+    if (ex > 0) { dbuf_append_wrongtype(out); return; }
+    int64_t added = 0;
+    for (int i = 2; i + 1 < c->argc; i += 2) {
+        uint8_t fk[HKEY_MAX];
+        HKEY_OR_ERR(fk, fkl, name, &c->args[i]);
+        int had = kv_exists(kv, fk, fkl);
+        if (had < 0) { reply_status_err(out, (CbtreeStatus)-had); return; }
+        if (nx && had) { dbuf_append_int(out, 0); return; }
+        CbtreeStatus st = kv_put(kv, fk, fkl, c->args[i + 1].ptr, c->args[i + 1].len);
+        if (st != CBTREE_OK) { reply_status_err(out, st); return; }
+        if (!had) added++;
+    }
+    if (hmset) dbuf_append_str(out, "+OK\r\n");
+    else dbuf_append_int(out, added);
+}
+
+static void cmd_hscan(Kv *kv, const RespArg *name, bool fields, bool vals, bool count_only, DynBuf *out) {
+    uint8_t hp[HKEY_MAX];
+    size_t hpl = hkey_prefix(hp, name->ptr, name->len, true);
+    if (hpl == 0) { dbuf_append_err(out, "hash name too large"); return; }
+    HashScan h = {.skip = hpl, .fields = fields && !count_only, .vals = vals && !count_only};
+    CbtreeStatus st = kv_pscan(kv, hp, hpl, 0, hash_scan_cb, &h);
+    if (st != CBTREE_OK) {
+        reply_status_err(out, st);
+    } else if (count_only) {
+        dbuf_append_int(out, (int64_t)h.count);
+    } else {
+        dbuf_append_array_hdr(out, h.count * ((fields ? 1 : 0) + (vals ? 1 : 0)));
+        dbuf_append(out, h.items.data, h.items.len);
+    }
+    free(h.items.data);
+}
+
+/* Executes one string/hash command through `kv` and appends its reply. */
+static void exec_data_cmd(Kv *kv, const RespCmd *c, DynBuf *out) {
+    const uint8_t *n = c->args[0].ptr;
+    size_t l = c->args[0].len;
+
+    if (cmd_eq(n, l, "GET")) {
+        if (c->argc != 2) dbuf_append_err(out, "wrong number of arguments for 'get'");
+        else reply_get(kv, &c->args[1], out);
+        return;
+    }
+    if (cmd_eq(n, l, "SET")) { cmd_set(kv, c, out); return; }
+    if (cmd_eq(n, l, "MGET")) {
+        if (c->argc < 2) { dbuf_append_err(out, "wrong number of arguments for 'mget'"); return; }
+        dbuf_append_array_hdr(out, (size_t)(c->argc - 1));
+        for (int i = 1; i < c->argc; i++) reply_get(kv, &c->args[i], out);
+        return;
+    }
+    if (cmd_eq(n, l, "MSET")) {
+        if (c->argc < 3 || ((c->argc - 1) % 2) != 0) { dbuf_append_err(out, "wrong number of arguments for 'mset'"); return; }
+        for (int i = 1; i < c->argc; i += 2) {
+            if (key_reserved(c->args[i].ptr, c->args[i].len)) { reply_reserved(out); return; }
+        }
+        CbtreeStatus st = CBTREE_OK;
+        if (kv->tx) {
+            for (int i = 1; i < c->argc && st == CBTREE_OK; i += 2) {
+                st = kv_put(kv, c->args[i].ptr, c->args[i].len, c->args[i + 1].ptr, c->args[i + 1].len);
+            }
+        } else {
+            size_t pairs = (size_t)(c->argc - 1) / 2;
+            const void *kp[MAX_ARGS / 2], *vp[MAX_ARGS / 2];
+            size_t kl[MAX_ARGS / 2], vl[MAX_ARGS / 2];
+            for (size_t i = 0; i < pairs; i++) {
+                kp[i] = c->args[1 + i * 2].ptr;
+                kl[i] = c->args[1 + i * 2].len;
+                vp[i] = c->args[2 + i * 2].ptr;
+                vl[i] = c->args[2 + i * 2].len;
+            }
+            st = cbtree_put_batch(kv->db, kp, kl, vp, vl, pairs);
+        }
+        if (st == CBTREE_OK) dbuf_append_str(out, "+OK\r\n");
+        else reply_status_err(out, st);
+        return;
+    }
+    if (cmd_eq(n, l, "DEL") || cmd_eq(n, l, "UNLINK")) {
+        if (c->argc < 2) { dbuf_append_err(out, "wrong number of arguments for 'del'"); return; }
+        int64_t removed = 0;
+        for (int i = 1; i < c->argc; i++) {
+            bool ds = false, dh = false;
+            CbtreeStatus st = key_reserved(c->args[i].ptr, c->args[i].len)
+                                  ? CBTREE_OK : kv_del(kv, c->args[i].ptr, c->args[i].len, &ds);
+            if (st == CBTREE_OK) st = hash_delete_all(kv, c->args[i].ptr, c->args[i].len, &dh);
+            if (st != CBTREE_OK) { reply_status_err(out, st); return; }
+            if (ds || dh) removed++;
+        }
+        dbuf_append_int(out, removed);
+        return;
+    }
+    if (cmd_eq(n, l, "EXISTS")) {
+        if (c->argc < 2) { dbuf_append_err(out, "wrong number of arguments for 'exists'"); return; }
+        int64_t found = 0;
+        for (int i = 1; i < c->argc; i++) {
+            int e = key_reserved(c->args[i].ptr, c->args[i].len) ? 0 : kv_exists(kv, c->args[i].ptr, c->args[i].len);
+            if (e == 0) e = hash_exists(kv, c->args[i].ptr, c->args[i].len);
+            if (e < 0) { reply_status_err(out, (CbtreeStatus)-e); return; }
+            found += e;
+        }
+        dbuf_append_int(out, found);
+        return;
+    }
+    if (cmd_eq(n, l, "TYPE")) {
+        if (c->argc != 2) { dbuf_append_err(out, "wrong number of arguments for 'type'"); return; }
+        int e = key_reserved(c->args[1].ptr, c->args[1].len) ? 0 : kv_exists(kv, c->args[1].ptr, c->args[1].len);
+        int h = e == 0 ? hash_exists(kv, c->args[1].ptr, c->args[1].len) : 0;
+        if (e < 0 || h < 0) reply_status_err(out, (CbtreeStatus)-(e < 0 ? e : h));
+        else dbuf_append_str(out, e > 0 ? "+string\r\n" : h > 0 ? "+hash\r\n" : "+none\r\n");
+        return;
+    }
+    if (cmd_eq(n, l, "INCR") || cmd_eq(n, l, "DECR")) {
+        if (c->argc != 2) { dbuf_append_err(out, "wrong number of arguments"); return; }
+        cmd_incrby(kv, c, cmd_eq(n, l, "INCR") ? 1 : -1, out);
+        return;
+    }
+    if (cmd_eq(n, l, "INCRBY")) {
+        int64_t d = 0;
+        if (c->argc != 3 || !parse_int64_slice(c->args[2].ptr, c->args[2].len, &d)) {
+            dbuf_append_err(out, "value is not an integer or out of range");
+            return;
+        }
+        cmd_incrby(kv, c, d, out);
+        return;
+    }
+    if (cmd_eq(n, l, "HSET")) { cmd_hset(kv, c, false, false, out); return; }
+    if (cmd_eq(n, l, "HMSET")) { cmd_hset(kv, c, false, true, out); return; }
+    if (cmd_eq(n, l, "HSETNX")) { cmd_hset(kv, c, true, false, out); return; }
+    if (cmd_eq(n, l, "HGET") || cmd_eq(n, l, "HEXISTS")) {
+        if (c->argc != 3) { dbuf_append_err(out, "wrong number of arguments"); return; }
+        uint8_t fk[HKEY_MAX];
+        HKEY_OR_ERR(fk, fkl, &c->args[1], &c->args[2]);
+        if (cmd_eq(n, l, "HGET")) {
+            reply_get(kv, &(RespArg){.ptr = fk, .len = fkl}, out);
+        } else {
+            int e = kv_exists(kv, fk, fkl);
+            if (e < 0) reply_status_err(out, (CbtreeStatus)-e);
+            else dbuf_append_int(out, e);
+        }
+        return;
+    }
+    if (cmd_eq(n, l, "HMGET")) {
+        if (c->argc < 3) { dbuf_append_err(out, "wrong number of arguments for 'hmget'"); return; }
+        DynBuf tmp = {0};
+        for (int i = 2; i < c->argc; i++) {
+            uint8_t fk[HKEY_MAX];
+            size_t fkl = hkey_field(fk, c->args[1].ptr, c->args[1].len, c->args[i].ptr, c->args[i].len);
+            if (fkl == 0) dbuf_append_nil(&tmp);
+            else reply_get(kv, &(RespArg){.ptr = fk, .len = fkl}, &tmp);
+        }
+        dbuf_append_array_hdr(out, (size_t)(c->argc - 2));
+        dbuf_append(out, tmp.data, tmp.len);
+        free(tmp.data);
+        return;
+    }
+    if (cmd_eq(n, l, "HGETALL") || cmd_eq(n, l, "HKEYS") || cmd_eq(n, l, "HVALS") || cmd_eq(n, l, "HLEN")) {
+        if (c->argc != 2) { dbuf_append_err(out, "wrong number of arguments"); return; }
+        bool all = cmd_eq(n, l, "HGETALL");
+        cmd_hscan(kv, &c->args[1], all || cmd_eq(n, l, "HKEYS"), all || cmd_eq(n, l, "HVALS"), cmd_eq(n, l, "HLEN"), out);
+        return;
+    }
+    if (cmd_eq(n, l, "HDEL")) {
+        if (c->argc < 3) { dbuf_append_err(out, "wrong number of arguments for 'hdel'"); return; }
+        int64_t removed = 0;
+        for (int i = 2; i < c->argc; i++) {
+            uint8_t fk[HKEY_MAX];
+            size_t fkl = hkey_field(fk, c->args[1].ptr, c->args[1].len, c->args[i].ptr, c->args[i].len);
+            if (fkl == 0) continue;
+            bool d = false;
+            CbtreeStatus st = kv_del(kv, fk, fkl, &d);
+            if (st != CBTREE_OK) { reply_status_err(out, st); return; }
+            if (d) removed++;
+        }
+        dbuf_append_int(out, removed);
+        return;
+    }
+    dbuf_append_err(out, "unknown command");
+}
+
+/* Runs one write command in its own transaction: its reply is sent only if the commit succeeds. */
+static void exec_data_in_tx(CbtreeDB *db, const RespCmd *c, DynBuf *out) {
+    CbtreeTx *tx = NULL;
+    CbtreeStatus st = cbtree_begin(db, &tx);
+    if (st != CBTREE_OK) { reply_status_err(out, st); return; }
+    DynBuf tmp = {0};
+    Kv kv = {.db = db, .tx = tx};
+    exec_data_cmd(&kv, c, &tmp);
+    st = cbtree_tx_commit(tx);
+    if (st == CBTREE_OK) dbuf_append(out, tmp.data, tmp.len);
+    else reply_status_err(out, st);
+    free(tmp.data);
+}
+
 /* ==================== Per-Connection & Epoll Worker Loop ==================== */
+
+static const uint8_t *g_requirepass = NULL; /* NULL: no AUTH needed */
+static size_t g_requirepass_len = 0;
+
+#define MAX_WATCH 64
+#define MAX_MULTI_BYTES (64U * 1024U * 1024U)
+
+typedef struct {
+    uint8_t *key;
+    size_t len;
+    uint64_t digest;
+} Watch;
 
 typedef struct {
     int fd;
@@ -576,7 +1043,241 @@ typedef struct {
     bool want_out;
     bool closing;
     bool dead;
+    bool authed;
+    /* MULTI: raw frames queued for EXEC; multi_err is set by a command refused while queuing. */
+    bool in_multi;
+    bool multi_err;
+    DynBuf mq;
+    size_t mq_count;
+    Watch *watches; /* MAX_WATCH slots, allocated on first WATCH */
+    size_t nwatch;
 } Conn;
+
+static void conn_unwatch(Conn *c) {
+    for (size_t i = 0; i < c->nwatch; i++) free(c->watches[i].key);
+    c->nwatch = 0;
+}
+
+static void conn_free_watches(Conn *c) {
+    conn_unwatch(c);
+    free(c->watches);
+    c->watches = NULL;
+}
+
+static void conn_reset_multi(Conn *c) {
+    c->in_multi = false;
+    c->multi_err = false;
+    c->mq.len = 0;
+    c->mq_count = 0;
+    conn_unwatch(c);
+}
+
+/* Constant-time password check; `user` (AUTH user pass) must be "default". */
+static bool auth_check(const RespArg *user, const RespArg *pass) {
+    if (user && !(user->len == 7 && memcmp(user->ptr, "default", 7) == 0)) return false;
+    size_t n = pass->len > g_requirepass_len ? pass->len : g_requirepass_len;
+    unsigned diff = (unsigned)(pass->len != g_requirepass_len);
+    for (size_t i = 0; i < n; i++) {
+        uint8_t a = i < pass->len ? pass->ptr[i] : 0;
+        uint8_t b = i < g_requirepass_len ? g_requirepass[i] : 0;
+        diff |= (unsigned)(a ^ b);
+    }
+    return diff == 0;
+}
+
+static void reply_auth(Conn *c, const RespArg *user, const RespArg *pass, DynBuf *out, bool *ok) {
+    *ok = false;
+    if (!g_requirepass) {
+        dbuf_append_err(out, "AUTH <password> called without any password configured for the default user. "
+                             "Are you sure your configuration is correct?");
+    } else if (auth_check(user, pass)) {
+        c->authed = true;
+        *ok = true;
+    } else {
+        dbuf_append_str(out, "-WRONGPASS invalid username-password pair or user is disabled.\r\n");
+    }
+}
+
+/* EXEC: one cbtree transaction validates the WATCHed keys, then runs every queued command. */
+static void exec_multi(CbtreeDB *db, Conn *c, DynBuf *out) {
+    if (c->multi_err) {
+        conn_reset_multi(c);
+        dbuf_append_str(out, "-EXECABORT Transaction discarded because of previous errors.\r\n");
+        return;
+    }
+    CbtreeTx *tx = NULL;
+    CbtreeStatus st = cbtree_begin(db, &tx);
+    if (st != CBTREE_OK) {
+        conn_reset_multi(c);
+        reply_status_err(out, st);
+        return;
+    }
+    Kv kv = {.db = db, .tx = tx};
+    for (size_t i = 0; i < c->nwatch; i++) {
+        uint64_t d = 0;
+        st = key_digest(&kv, c->watches[i].key, c->watches[i].len, &d);
+        if (st != CBTREE_OK || d != c->watches[i].digest) {
+            cbtree_tx_rollback(tx);
+            conn_reset_multi(c);
+            if (st != CBTREE_OK) reply_status_err(out, st);
+            else dbuf_append_str(out, "*-1\r\n"); /* a watched key changed: aborted */
+            return;
+        }
+    }
+    RespCmd *qc = malloc(sizeof(RespCmd));
+    if (!qc) {
+        cbtree_tx_rollback(tx);
+        conn_reset_multi(c);
+        dbuf_append_err(out, "out of memory");
+        return;
+    }
+    DynBuf tmp = {0};
+    size_t done = 0;
+    for (size_t off = 0; off < c->mq.len;) {
+        ssize_t n = parse_resp_cmd(c->mq.data + off, c->mq.len - off, qc);
+        if (n <= 0) break;
+        off += (size_t)n;
+        bool plain;
+        if (data_cmd_kind(qc, &plain) != DC_NONE) exec_data_cmd(&kv, qc, &tmp);
+        else exec_basic_cmd(db, qc, &tmp); /* PING / ECHO */
+        done++;
+    }
+    free(qc);
+    st = cbtree_tx_commit(tx);
+    if (st == CBTREE_OK) {
+        dbuf_append_array_hdr(out, done);
+        dbuf_append(out, tmp.data, tmp.len);
+    } else {
+        reply_status_err(out, st);
+    }
+    free(tmp.data);
+    conn_reset_multi(c);
+}
+
+/* Executes one command for connection `c` (`raw` is its frame, queued verbatim inside MULTI).
+ * Returns false on QUIT. */
+static bool exec_conn_cmd(CbtreeDB *db, Conn *c, const RespCmd *cmd, const uint8_t *raw, size_t raw_len, DynBuf *out) {
+    if (cmd->argc == 0) return true;
+    const uint8_t *n = cmd->args[0].ptr;
+    size_t l = cmd->args[0].len;
+
+    if (cmd_eq(n, l, "QUIT")) {
+        dbuf_append_str(out, "+OK\r\n");
+        return false;
+    }
+    if (cmd_eq(n, l, "AUTH")) {
+        if (cmd->argc != 2 && cmd->argc != 3) { dbuf_append_err(out, "wrong number of arguments for 'auth'"); return true; }
+        bool ok;
+        reply_auth(c, cmd->argc == 3 ? &cmd->args[1] : NULL, &cmd->args[cmd->argc - 1], out, &ok);
+        if (ok) dbuf_append_str(out, "+OK\r\n");
+        return true;
+    }
+    if (cmd_eq(n, l, "HELLO")) {
+        /* HELLO [2 [AUTH user pass] [SETNAME name]]: RESP2 only. */
+        if (cmd->argc >= 2 && !(cmd->args[1].len == 1 && cmd->args[1].ptr[0] == '2')) {
+            dbuf_append_str(out, "-NOPROTO sorry, this protocol version is not supported.\r\n");
+            return true;
+        }
+        for (int i = 2; i < cmd->argc; i++) {
+            if (cmd_eq(cmd->args[i].ptr, cmd->args[i].len, "AUTH") && i + 2 < cmd->argc) {
+                bool ok;
+                reply_auth(c, &cmd->args[i + 1], &cmd->args[i + 2], out, &ok);
+                if (!ok) return true;
+                i += 2;
+            } else if (cmd_eq(cmd->args[i].ptr, cmd->args[i].len, "SETNAME") && i + 1 < cmd->argc) {
+                i += 1;
+            } else {
+                dbuf_append_err(out, "syntax error in HELLO option");
+                return true;
+            }
+        }
+        if (!c->authed) {
+            dbuf_append_str(out, "-NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time\r\n");
+            return true;
+        }
+        dbuf_append_str(out, "*4\r\n$6\r\nserver\r\n$6\r\ncbtree\r\n$5\r\nproto\r\n:2\r\n");
+        return true;
+    }
+    if (!c->authed) {
+        dbuf_append_str(out, "-NOAUTH Authentication required.\r\n");
+        return true;
+    }
+
+    if (cmd_eq(n, l, "MULTI")) {
+        if (c->in_multi) { dbuf_append_err(out, "MULTI calls can not be nested"); return true; }
+        c->in_multi = true;
+        c->multi_err = false;
+        c->mq.len = 0;
+        c->mq_count = 0;
+        dbuf_append_str(out, "+OK\r\n");
+        return true;
+    }
+    if (cmd_eq(n, l, "EXEC")) {
+        if (!c->in_multi) dbuf_append_err(out, "EXEC without MULTI");
+        else exec_multi(db, c, out);
+        return true;
+    }
+    if (cmd_eq(n, l, "DISCARD")) {
+        if (!c->in_multi) { dbuf_append_err(out, "DISCARD without MULTI"); return true; }
+        conn_reset_multi(c);
+        dbuf_append_str(out, "+OK\r\n");
+        return true;
+    }
+    if (cmd_eq(n, l, "WATCH")) {
+        if (c->in_multi) { dbuf_append_err(out, "WATCH inside MULTI is not allowed"); return true; }
+        if (cmd->argc < 2) { dbuf_append_err(out, "wrong number of arguments for 'watch'"); return true; }
+        if (c->nwatch + (size_t)(cmd->argc - 1) > MAX_WATCH) { dbuf_append_err(out, "too many watched keys"); return true; }
+        if (!c->watches && !(c->watches = calloc(MAX_WATCH, sizeof(Watch)))) {
+            dbuf_append_err(out, "out of memory");
+            return true;
+        }
+        Kv kv = {.db = db, .tx = NULL};
+        for (int i = 1; i < cmd->argc; i++) {
+            uint64_t d = 0;
+            CbtreeStatus st = key_digest(&kv, cmd->args[i].ptr, cmd->args[i].len, &d);
+            if (st != CBTREE_OK) { reply_status_err(out, st); return true; }
+            uint8_t *k = malloc(cmd->args[i].len ? cmd->args[i].len : 1);
+            if (!k) { dbuf_append_err(out, "out of memory"); return true; }
+            memcpy(k, cmd->args[i].ptr, cmd->args[i].len);
+            c->watches[c->nwatch++] = (Watch){.key = k, .len = cmd->args[i].len, .digest = d};
+        }
+        dbuf_append_str(out, "+OK\r\n");
+        return true;
+    }
+    if (cmd_eq(n, l, "UNWATCH")) {
+        conn_unwatch(c);
+        dbuf_append_str(out, "+OK\r\n");
+        return true;
+    }
+
+    bool plain = false;
+    DataKind kind = data_cmd_kind(cmd, &plain);
+    if (c->in_multi) {
+        if (kind == DC_NONE && !cmd_eq(n, l, "PING") && !cmd_eq(n, l, "ECHO")) {
+            c->multi_err = true;
+            dbuf_append_err(out, "command not supported inside MULTI");
+        } else if (c->mq.len + raw_len > MAX_MULTI_BYTES) {
+            c->multi_err = true;
+            dbuf_append_err(out, "MULTI queue too large");
+        } else {
+            dbuf_append(&c->mq, raw, raw_len);
+            c->mq_count++;
+            dbuf_append_str(out, "+QUEUED\r\n");
+        }
+        return true;
+    }
+    if (kind == DC_WRITE && !plain) {
+        exec_data_in_tx(db, cmd, out);
+        return true;
+    }
+    if (kind != DC_NONE) {
+        Kv kv = {.db = db, .tx = NULL};
+        exec_data_cmd(&kv, cmd, out);
+        return true;
+    }
+    return exec_basic_cmd(db, cmd, out);
+}
+
 
 #define WB_CAP 2048
 
@@ -690,6 +1391,8 @@ static void conn_free(Conn *c) {
     if (c->fd >= 0) close(c->fd);
     free(c->rbuf.data);
     free(c->wbuf.data);
+    free(c->mq.data);
+    conn_free_watches(c);
     free(c);
 }
 
@@ -752,7 +1455,9 @@ static void process_conn_buffer(CbtreeDB *db, Conn *c, WorkerBatch *wb) {
         const uint8_t *p = base + pos;
         const uint8_t *fkey;
         size_t fklen;
-        size_t fn = parse_get_fast(p, (size_t)(end - p), &fkey, &fklen);
+        /* Batching fast paths only for authenticated connections outside MULTI. */
+        const bool plain = c->authed && !c->in_multi;
+        size_t fn = plain ? parse_get_fast(p, (size_t)(end - p), &fkey, &fklen) : 0;
         if (fn > 0) {
             pos += fn;
             if (wb->cnt > 0) worker_batch_flush(db, wb);
@@ -764,14 +1469,14 @@ static void process_conn_buffer(CbtreeDB *db, Conn *c, WorkerBatch *wb) {
             continue;
         }
         /* Fast path for pipelined SET (*3\r\n$3\r\nSET\r\n...): avoids 32 KiB RespCmd frame & 4x memchr. */
-        if (p + 13 <= end && memcmp(p, "*3\r\n$3\r\n", 8) == 0 &&
+        if (plain && p + 13 <= end && memcmp(p, "*3\r\n$3\r\n", 8) == 0 &&
             (p[8] | 0x20) == 's' && (p[9] | 0x20) == 'e' && (p[10] | 0x20) == 't' &&
             p[11] == '\r' && p[12] == '\n') {
             const uint8_t *kp = NULL, *vp = NULL;
             size_t kl = 0, vl = 0;
             const uint8_t *q = fast_parse_bulk(p + 13, end, &kp, &kl);
             if (q) q = fast_parse_bulk(q, end, &vp, &vl);
-            if (q) {
+            if (q && !key_reserved(kp, kl)) {
                 pos = (size_t)(q - base);
                 if (wb->gcnt > 0) worker_get_flush(db, wb);
                 wb->keys[wb->cnt] = kp;
@@ -798,7 +1503,7 @@ static void process_conn_buffer(CbtreeDB *db, Conn *c, WorkerBatch *wb) {
 
         /* Coalesce consecutive `GET key` commands across pipelines & connections into one interleaved
          * batch lookup. Pending SETs are committed first, so a GET still sees every earlier SET. */
-        if (cmd.argc == 2 && cmd_eq(cmd.args[0].ptr, cmd.args[0].len, "GET")) {
+        if (plain && cmd.argc == 2 && cmd_eq(cmd.args[0].ptr, cmd.args[0].len, "GET")) {
             if (wb->cnt > 0) worker_batch_flush(db, wb);
             wb->gkeys[wb->gcnt] = cmd.args[1].ptr;
             wb->gklens[wb->gcnt] = cmd.args[1].len;
@@ -809,7 +1514,8 @@ static void process_conn_buffer(CbtreeDB *db, Conn *c, WorkerBatch *wb) {
         }
 
         /* Coalesce consecutive `SET key val` commands across pipelines & connections into cbtree_put_batch! */
-        if (cmd.argc == 3 && cmd_eq(cmd.args[0].ptr, cmd.args[0].len, "SET")) {
+        if (plain && cmd.argc == 3 && cmd_eq(cmd.args[0].ptr, cmd.args[0].len, "SET") &&
+            !key_reserved(cmd.args[1].ptr, cmd.args[1].len)) {
             /* Pending GETs must read before this SET applies. */
             if (wb->gcnt > 0) worker_get_flush(db, wb);
             wb->keys[wb->cnt] = cmd.args[1].ptr;
@@ -829,7 +1535,7 @@ static void process_conn_buffer(CbtreeDB *db, Conn *c, WorkerBatch *wb) {
             worker_batch_flush(db, wb);
         }
 
-        if (!exec_resp_cmd(db, &cmd, &c->wbuf)) {
+        if (!exec_conn_cmd(db, c, &cmd, p, (size_t)n, &c->wbuf)) {
             c->closing = true;
             break;
         }
@@ -927,6 +1633,7 @@ static void *worker_loop(void *arg) {
                     Conn *c = calloc(1, sizeof(Conn));
                     if (!c) { close(cfd); continue; }
                     c->fd = cfd;
+                    c->authed = (g_requirepass == NULL);
                     struct epoll_event cev;
                     memset(&cev, 0, sizeof(cev));
                     cev.events = EPOLLIN;
@@ -1019,6 +1726,7 @@ static void print_usage(void) {
          "  --cache-size <pages>      LRU cache capacity in pages (default 16384)\n"
          "  --wal-prealloc <MB>       Preallocate WAL in MB for fast NVMe sync (default 16)\n"
          "  --no-sync                 Disable fsync on commit (unsafe on power loss)\n"
+         "  --requirepass <password>  Require AUTH (also: env CBTREE_REDIS_PASSWORD)\n"
          "  -h, --help                Show this help");
 }
 
@@ -1044,9 +1752,16 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--cache-size") == 0 && i + 1 < argc) opts.cache_size = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--wal-prealloc") == 0 && i + 1 < argc) opts.wal_prealloc_bytes = (uint32_t)atoi(argv[++i]) * 1024U * 1024U;
         else if (strcmp(argv[i], "--no-sync") == 0) opts.disable_sync = true;
+        else if (strcmp(argv[i], "--requirepass") == 0 && i + 1 < argc) g_requirepass = (const uint8_t *)argv[++i];
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { print_usage(); return 0; }
         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); print_usage(); return 2; }
     }
+    if (!g_requirepass) {
+        const char *env = getenv("CBTREE_REDIS_PASSWORD");
+        if (env && env[0]) g_requirepass = (const uint8_t *)env;
+    }
+    if (g_requirepass && g_requirepass[0] == '\0') g_requirepass = NULL;
+    if (g_requirepass) g_requirepass_len = strlen((const char *)g_requirepass);
     if (nthreads < 1) nthreads = 1;
     if (nthreads > 32) nthreads = 32;
 
@@ -1064,6 +1779,7 @@ int main(int argc, char **argv) {
     printf("cbtree-redis listening on %s:%d | db=%s | workers=%d | page=%uB | cache=%u pages | sync=%s\n",
            host, port, db_path, nthreads, opts.page_size, opts.cache_size,
            opts.disable_sync ? "off" : "on");
+    printf("auth=%s\n", g_requirepass ? "required" : "off");
     fflush(stdout);
 
     pthread_t workers[32];

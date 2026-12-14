@@ -13,7 +13,7 @@ CHAOS_TSAN := chaos_cbtree_tsan
 BENCH_BIN  := bench_cbtree
 REDIS_BIN  := cbtree-redis
 
-.PHONY: all lib server test test-tsan chaos chaos-tsan bench proof clean
+.PHONY: all lib server test test-tsan test-server chaos chaos-tsan bench proof clean
 
 all: lib
 
@@ -53,6 +53,9 @@ test: $(TEST_BIN)
 
 test-tsan: $(TSAN_BIN)
 	setarch $$(uname -m) -R ./$(TSAN_BIN)
+
+test-server: $(REDIS_BIN)
+	python3 examples/redis_server_test.py ./$(REDIS_BIN)
 
 chaos: $(CHAOS_BIN)
 	./$(CHAOS_BIN)
