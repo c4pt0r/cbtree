@@ -20,20 +20,20 @@ Redis 7.0.15 (`jemalloc-5.3.0`) was configured with `--io-threads 8 --io-threads
 
 | Workload (`redis-benchmark`) | Redis 7.0.15 (`appendfsync always`) | **`cbtree-redis` (`--sync -t 4`)** | Speedup |
 |---|---:|---:|---:|
-| **`P=1 SET`** (`-c 16 -n 5000 -r 10000`) | `1,797 req/s` (`p50=9.96 ms`) | **`4,088 req/s` (`p50=3.72 ms`)** | **2.27x** |
-| **`P=32 SET`** (`-c 32 -n 50000 -r 10000`) | `73,553 req/s` (`p50=10.48 ms`) | **`204,984 req/s` (`p50=5.27 ms`)** | **2.79x** |
-| **`P=32 GET`** (`-c 32 -n 50000 -r 10000`) | `3,334,400 req/s` (`p50=0.255 ms`) | **`8,336,000 req/s` (`p50=0.071 ms`)** | **2.50x** |
+| **`P=1 SET`** (`-c 16 -n 5000 -r 10000`) | `1,777 req/s` (`p50=9.96 ms`) | **`4,039 req/s` (`p50=3.86 ms`)** | **2.27x** |
+| **`P=32 SET`** (`-c 32 -n 50000 -r 10000`) | `96,930 req/s` (`p50=10.34 ms`) | **`211,038 req/s` (`p50=5.26 ms`)** | **2.18x** |
+| **`P=32 GET`** (`-c 32 -n 50000 -r 10000`) | `5,001,600 req/s` (`p50=0.167 ms`) | **`7,145,143 req/s` (`p50=0.071 ms`)** | **1.43x** (`2.35x` lower p50) |
 
 #### (B) Peak Throughput (`--no-sync` with Disk WAL vs Pure In-Memory Redis)
 
 | Workload (`redis-benchmark`) | Redis 7.0.15 (In-Memory, No Disk I/O) | **`cbtree-redis` (`--no-sync`, Disk WAL)** | Comparison |
 |---|---:|---:|---:|
-| **`P=1 SET`** (`-c 50 -n 200k -r 100k`) | `339,559 req/s` (`p50=0.079 ms`) | **`357,143 req/s`** (`-t 1`) / `341,880` (`-t 2`) | **Beats Redis** |
-| **`P=1 GET`** (`-c 50 -n 200k -r 100k`) | `345,423 req/s` (`p50=0.079 ms`) | **`359,712 req/s`** (`-t 1`, `p50=0.071 ms`) / `344,828` (`-t 2`) | **Beats Redis** |
-| **`P=32 GET`** (`-c 50 -n 500k -r 100k`, 3 runs) | `3,105,590-3,676,471 req/s` (`p50=0.335-0.431 ms`) | **`8,196,721 req/s`** (`-t 2`, `p50=0.103 ms`) | **2.23-2.64x Faster** |
-| **4KB `GET`** (`-d 4096 -c 32 -P 16`) | `781,250 req/s` (`p50=0.407 ms`) | **`1,785,714 req/s`** (`-t 4`, `p50=0.167 ms`) | **2.29x Faster** |
-| **`P=32 SET`** (`-c 50 -n 500k -r 100k`, 3 runs) | `3,246,753-3,378,378 req/s` (`p50=0.359-0.383 ms`) | **`2,732,241-2,906,977 req/s`** (`-t 2`, `p50=0.543-0.583 ms`) | 83-86% of in-memory Redis |
-| **4KB `SET`** (`-d 4096 -c 32 -P 16`) | `666,667 req/s` (`p50=0.263 ms`) | `156,740 req/s` (`-t 1`) / `154,321` (`-t 2`) | Disk overflow pages |
+| **`P=1 SET`** (`-c 50 -n 200k -r 100k`) | `354,610 req/s` (`p50=0.071 ms`) | **`375,940 req/s`** (`-t 1`, `p50=0.071 ms`) / `354,610` (`-t 2`) | **Beats Redis** |
+| **`P=1 GET`** (`-c 50 -n 200k -r 100k`) | `358,423 req/s` (`p50=0.071 ms`) | **`373,134 req/s`** (`-t 1`, `p50=0.071 ms`) / `361,011` (`-t 2`) | **Beats Redis** |
+| **`P=32 GET`** (`-c 50 -n 500k -r 100k`, 3 runs) | `3,289,474-4,545,455 req/s` (`p50=0.255-0.383 ms`) | **`8,064,517-8,333,334 req/s`** (`-t 2`, `p50=0.103 ms`) | **1.83-2.53x Faster** |
+| **4KB `GET`** (`-d 4096 -c 32 -P 16`) | `1,136,364 req/s` (`p50=0.335 ms`) | **`2,000,000 req/s`** (`-t 4`, `p50=0.087 ms`) | **1.76x Faster** (`3.85x` lower p50) |
+| **`P=32 SET`** (`-c 50 -n 500k -r 100k`, 3 runs) | `3,496,503-3,968,254 req/s` (`p50=0.311-0.351 ms`) | **`3,311,259-3,401,361 req/s`** (`-t 1`, `p50=0.479 ms`; `-t 2` up to `3.65M`) | 86-95% of in-memory Redis |
+| **4KB `SET`** (`-d 4096 -c 32 -P 16`) | `943,396 req/s` (`p50=0.199 ms`) | **`251,256 req/s`** (`-t 1`) / `236,967` (`-t 2`) | Disk overflow pages |
 
 ---
 
@@ -43,18 +43,18 @@ The 79 MB database is larger than the benchmark's default cache (`16,384` pages 
 
 | Benchmark (`bench_cbtree --keys 1000000 --threads 16 --sync --wal-prealloc 64 --cache-size 32768`) | Result | Latency / Notes |
 |---|---:|---|
-| **1M Logical Batch Load (`--sync`, 50k/batch)** | **`1,534,496 ops/s`** | `651.7 ns/op` (real `fdatasync`) |
-| **1-Thread Random Put (`--sync`)** | **`784-788 ops/s`** | `1,270 us/op` (~100% of raw NVMe `782 ops/s`) |
-| **16-Thread Group Commit Put (`--sync`)** | **`9,827-10,222 ops/s`** | Every ACKed write physically synced to NVMe; concurrent puts are coalesced into one transaction per round |
-| **1M Random GetInto (1 / 8 / 16 threads)** | **`3.99M` / `34.74M` / `70.62-72.36M ops/s`** | `250.6 ns` / `28.8 ns` / **`13.8-14.2 ns/op`** |
-| **1M Full Scan / Bounded Range64** | **`84.27M keys/s`** / **`1.14M scans/s`** | `11.87 ns/key` / `879 ns/scan` |
-| **Mixed 15 Readers + 1 `--sync` Writer** | **`60.9-67.3M read ops/s`** + `767-778 write ops/s` | Lock-free reads unblocked by disk flushes (0.65 s run: ±10% run to run) |
+| **1M Logical Batch Load (`--sync`, 50k/batch)** | **`1,533K-1,556K ops/s`** | `643-652 ns/op` (real `fdatasync`) |
+| **1-Thread Random Put (`--sync`)** | **`786-789 ops/s`** | `1,267-1,272 us/op` (~100% of raw NVMe `782 ops/s`) |
+| **16-Thread Group Commit Put (`--sync`)** | **`9,744-9,854 ops/s`** | Every ACKed write physically synced to NVMe; concurrent puts are coalesced into one transaction per round |
+| **1M Random GetInto (1 / 8 / 16 threads)** | **`4.22-4.53M` / `34.64-36.27M` / `70.28-73.01M ops/s`** | `221-237 ns` / `27.6-28.9 ns` / **`13.7-14.2 ns/op`** |
+| **1M Full Scan / Bounded Range64** | **`83.7-87.4M keys/s`** / **`1.05-1.10M scans/s`** | `11.4-12.0 ns/key` / `906-950 ns/scan` |
+| **Mixed 15 Readers + 1 `--sync` Writer** | **`62.9-63.1M read ops/s`** + `731-775 write ops/s` | Lock-free reads unblocked by disk flushes |
 
 | Default cache (`bench_cbtree --keys 1000000 --threads 16 --sync --wal-prealloc 64`) | Result |
 |---|---:|
-| **1M Random GetInto (1 / 4 / 8 / 16 threads)** | `2.97M` / `10.49M` / `17.70M` / `21.0-22.5M ops/s` |
-| **1M Full Scan / Bounded Range64** | `80.3-86.2M keys/s` / `896-910K scans/s` |
-| **Mixed 15 Readers + 1 `--sync` Writer** | `20.3-20.9M read ops/s` + `669-713 write ops/s` |
+| **1M Random GetInto (1 / 4 / 8 / 16 threads)** | `3.13-3.25M` / `11.43-11.54M` / `19.05-19.61M` / **`24.24-24.67M ops/s`** |
+| **1M Full Scan / Bounded Range64** | `84.1-86.1M keys/s` / **`948K-1.01M scans/s`** |
+| **Mixed 15 Readers + 1 `--sync` Writer** | **`21.4-23.1M read ops/s`** + `606-719 write ops/s` |
 
 Cache misses read through without caching (admission filter, lock-free optimistic misses), so throughput keeps scaling with threads when the working set exceeds the cache: before read-through the same default-cache run reached `3.7M` GetInto ops/s at 16 threads and `3.2M` mixed reads.
 
@@ -82,13 +82,13 @@ Comparison against [`XiangpengHao/bbtree`](https://github.com/XiangpengHao/bbtre
 ## Key Features
 
 - **Single-File Amalgamated C11 Library:** Drop `cbtree.h` and `cbtree.c` into any C/C++ project, or link `libcbtree.a` / `libcbtree.so` (53 exported `cbtree_*` symbols, zero third-party dependencies).
-- **Rich Ergonomic KV API:** Pull-based bidirectional iterators (`CbtreeIter`: `Seek`/`Next`/`Prev`), mixed atomic `CbtreeWriteBatch` (`PUT` + `DELETE` in one compact Logical WAL frame), `cbtree_get_batch()` (optimistic read-through with `mmap`, or QD=64 Linux `io_uring` cold-read waves with `disable_mmap`), cross-process `flock()` safety + `read_only` mode, `cbtree_exists()`, `cbtree_sync()`, `cbtree_try_begin()`, online `cbtree_backup()`, and online `cbtree_compact()`.
-- **Cache-Conscious & SIMD-Accelerated:** 128B (2-cacheline) `BtNode`, 4B per-node prefix-stripped `key_prefixes[]` (16 keys/cacheline), slot-only flat leaf slabs (`BtLeafSlot` over interleaved `[key][val]` arenas with single-`memcpy` encode/decode), AVX2 8-way scan (`n <= 64`), and branchless `cmov` binary search (`n > 64`).
+- **Rich Ergonomic KV API:** Pull-based bidirectional iterators (`CbtreeIter`: `Seek`/`Next`/`Prev`), mixed atomic `CbtreeWriteBatch` (`PUT` + `DELETE` in one compact Logical WAL frame), `cbtree_get_batch()` (optimistic read-through with `mmap`, or QD=64 Linux `io_uring` cold-read waves with `disable_mmap`), `cbtree_get_batch_visit()` (16-cursor interleaved zero-copy batch read), cross-process `flock()` safety + `read_only` mode, `cbtree_exists()`, `cbtree_sync()`, `cbtree_try_begin()`, online `cbtree_backup()`, and online `cbtree_compact()`.
+- **Cache-Conscious & SIMD-Accelerated:** 128B (2-cacheline) `BtNode`, 4B per-node prefix-stripped `key_prefixes[]` (16 keys/cacheline), slot-only flat leaf slabs (`BtLeafSlot` over interleaved `[key][val]` arenas with single-`memcpy` encode/decode), AVX2 8-way scan (`n <= 64`), and two-level branch-free AVX2 search (`n > 64`).
 - **Lock-Free Multi-Core Reads & Optimistic Read-Through:** Atomic pointer swizzling (internal children + leaf `swizzled_next`), high-water 3-Epoch Memory Reclamation (`BtEbr`), TinyLFU admission filter + `cache_seq` seqlock optimistic misses (point reads, internal descents, scans, bidirectional iterators, and batch gets read through uncached pages without locking `cache_mu` or thrashing the cache), and lock-free contiguous overflow runs (up to 64 pages per `pread`, values up to 1 GiB).
 - **Zero-Data-Loss NVMe Persistence & Flat-Combining Writes:** Physical (`WALF`) + compact 59B/entry Logical (`WALL`) WAL, Doublewrite (`<db>.dw`) torn-page guard, flat-combining of contended `cbtree_put()` calls (durable and `--no-sync`, across both physical and logical WAL modes), adaptive Group Commit, `pwritev2(RWF_DSYNC)`, compact used-byte CRC32 with PCLMULQDQ / table-driven GF(2) zero-extension and derived WAL frame CRCs, and native Linux `io_uring` (QD=64) checkpointing & cold reads.
 - **Preallocated WAL by Default:** On Linux, the WAL grows in zero-filled 4 MiB chunks via `fallocate`, so durable `fdatasync` flushes data only with no ext4 `jbd2` `i_size` journal commit (~4x durable write throughput over an appending WAL). Pass `CBTREE_WAL_PREALLOC_NONE` to opt out.
 - **Background Checkpointer:** Automatic checkpoints run on a per-handle background thread. The WAL rotates between `<db>.wal` and `<db>.wal-old` (distinguished on recovery by salt), so writers keep committing while the frozen WAL flushes; `write_mu` is held only for the rotation itself. `cbtree_checkpoint()` remains synchronous, and `disable_background_checkpoint` restores inline auto-checkpoints.
-- **Verified Correctness:** 66 unit/crash/concurrency tests (ASan+UBSan & TSan), 5 chaos fault-injection suites (real `SIGKILL` storm, WAL bit-flip/truncation, Doublewrite crash, 13-thread eviction storm, 5,000-step differential fuzz), and 8 Lean 4 machine-checked abstract-model theorems (0 `sorry`).
+- **Verified Correctness:** 70 unit/crash/concurrency tests (ASan+UBSan & TSan), 5 chaos fault-injection suites (real `SIGKILL` storm, WAL bit-flip/truncation, Doublewrite crash, 13-thread eviction storm, 5,000-step differential fuzz), and 19 Lean 4 machine-checked theorems (0 `sorry`).
 
 ---
 
@@ -97,8 +97,8 @@ Comparison against [`XiangpengHao/bbtree`](https://github.com/XiangpengHao/bbtre
 ```bash
 make             # builds libcbtree.a and libcbtree.so
 make server      # builds cbtree-redis (RESP2 server example)
-make test        # 66 unit/crash/concurrency tests under ASan + UBSan
-make test-tsan   # 66 tests under ThreadSanitizer (0 data races)
+make test        # 70 unit/crash/concurrency tests under ASan + UBSan
+make test-tsan   # 70 tests under ThreadSanitizer (0 data races)
 make chaos       # 5 chaos fault-injection suites under ASan + UBSan
 make chaos-tsan  # 5 chaos suites under ThreadSanitizer (0 data races)
 make bench       # builds and runs bench_cbtree

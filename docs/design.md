@@ -17,7 +17,7 @@ cbtree/
 ├── examples/
 │   ├── redis_server.c       # Multi-threaded RESP2 server (cbtree-redis)
 │   ├── bench_cbtree.c       # Parameterized micro & durability benchmark
-│   ├── test_cbtree.c        # 66 unit, crash, concurrency & API tests
+│   ├── test_cbtree.c        # 70 unit, crash, concurrency & API tests
 │   └── chaos_cbtree.c       # 5 chaos fault-injection suites
 └── proofs/
     └── CbtreeProofs.lean    # Lean 4.33.1 machine-checked safety proofs
@@ -40,13 +40,13 @@ Every page in `<path>` starts with a 32-byte header (`CBTREE_PAGE_HEADER_SIZE = 
 ```text
 Offset  Size  Field           Description
 ------  ----  --------------  ---------------------------------------------------------
-0       1     page_type       1=META, 2=INTERNAL, 3=LEAF, 4=FREE, 5=OVERFLOW
+0       1     page_type       1=LEAF, 2=INTERNAL, 3=FREE, 4=OVERFLOW (page 0 is META)
 1       1     flags           Reserved (0)
 2       2     count/dlen      LEAF: num_entries; INTERNAL: num_keys; OVERFLOW: data_len
 4       4     checksum        PCLMULQDQ IEEE CRC32 over full page (with [4..7] zeroed)
 8       8     next/child0     LEAF/OVERFLOW/FREE: next_page; INTERNAL: leftmost child[0]
 16      8     prev_page       LEAF: prev_page (doubly-linked leaf chain)
-24      8     reserved        Reserved / alignment padding (0)
+24      8     reserved/hint   LEAF/INTERNAL: [24..27]=used_len hint (0=legacy); OVERFLOW: self page_id; META: page_count
 ```
 
 ### 2.2 Record Encodings & Fanout Limits
@@ -184,7 +184,7 @@ Holding `write_mu` does **not** keep a borrowed cached node alive: readers can e
 ### 4.3 3-Epoch EBR (`BtEbr`)
 
 - Each thread obtains a TLS slot index `0..255` via `get_thread_slot()`, updating `g_ebr_high_water`.
-- `bt_ebr_enter()`: loads `global_epoch` (`acquire`), stores to `slots[idx].epoch` with **`memory_order_seq_cst`** (prevents Store-Load reordering with subsequent pointer loads).
+- `bt_ebr_enter()`: loads `global_epoch` (`acquire`); on Linux with `SYS_membarrier` (non-TSan), writes `slots[idx].epoch` with `memory_order_relaxed` + `atomic_signal_fence(memory_order_seq_cst)` (asymmetric EBR paired with `membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED)` in `bt_ebr_try_reclaim()`, removing the per-read `xchg` fence); elsewhere uses `memory_order_seq_cst`.
 - `bt_ebr_exit()`: stores `CBTREE_EBR_INACTIVE` (`UINT64_MAX`) with `memory_order_release`.
 - Threads beyond `CBTREE_EBR_MAX_SLOTS` simultaneously live threads never share a slot: they get `CBTREE_EBR_OVERFLOW_SLOT` and are counted in `overflow_readers` (`seq_cst` RMW). `bt_ebr_try_reclaim()` does not advance the epoch while that counter is non-zero.
 - `bt_ebr_retire()`: appends pointer to `retired[g % 3]`. Every 64 retirements (when `retired_count >= reclaim_threshold`), calls `bt_ebr_try_reclaim()`, which scans only `slots[0 .. g_ebr_high_water - 1]`. If all active threads have `epoch >= g`, advances `global_epoch` to `g + 1` (`seq_cst`) and drains `retired[(g + 2) % 3]` (which is two epochs old and guaranteed unreachable).
@@ -206,8 +206,8 @@ Reader Thread:
 
 - **Single publish section:** `bt_tx_state_commit()` writes its WAL frames without `cache_mu` (`bt_wal_write_txn`: readers ignore frames until they are indexed), then indexes them and publishes the new nodes in **one** `cache_mu` critical section (`bt_wal_index_txn`, which cannot fail because index capacity was reserved before the write), then bumps `publish_seq`. A reader that sees a FREE page while `publish_seq` is unchanged therefore found a corrupt tree, not a race.
 - **Page-ID quarantine:** page IDs freed by a transaction are quarantined in the current EBR bucket only **after** the publish has unlinked the nodes referencing them (`pager_publish_done_locked`). They are never reused within the freeing transaction, and they become reusable once that bucket drains (two epoch advances). A reused ID can therefore never be observed by a reader that still holds an old leaf.
-- **Checksums hash the used bytes only:** encoders checksum a page's used bytes followed by zeros to page_size (`page_checksum_compact`), and appending the zero tail is a multiplication of the CRC state by x^(8n) mod P: with PCLMUL, one carry-less multiply plus Barrett reduction per set bit of n, against 20 precomputed constants (`crc32_mulmod`); without it, four 256-entry byte tables per power. Readers verify the same way (`page_verify`): they prefetch the image, find its used length from its own headers (bounds-checked), hash that prefix and fold in the zero tail; a mismatch falls back to the full-page hash, so every image that verified before still does. Effect: page checksum per put about 3,700 -> 650 cycles; cold point reads +8% (1 thread) and +12-16% (16 threads), cold batch gets +7-14%.
-- **Contiguous runs:** chains are usually allocated at the file end, so `bt_pager_read_overflow_run()` checks up to 64 consecutive page IDs (at most 256 KiB) against the WAL index in one `cache_mu` round-trip and reads them with one `pread`, verifying each page as above, while `next == id + 1`. Anything else falls back to the per-page path. Overwriting or deleting a value frees its chain last page first, so the free list hands the pages out first to last again and rewritten chains stay contiguous (before: about 62% of rewritten 4 KiB values and 72% of 12 KiB values had contiguous chains; after: all of them). Freeing a chain also reads it in runs. Effect on reads after 200K random overwrites of 100K values (8 threads): 4 KiB values +10–18%, 12 KiB +21%.
+- **Checksums hash the used bytes only:** encoders checksum a page's used bytes followed by zeros to page_size (`page_checksum_compact`), and appending the zero tail is a multiplication of the CRC state by x^(8n) mod P: with PCLMUL, one carry-less multiply plus Barrett reduction per set bit of n, against 20 precomputed constants (`crc32_mulmod`); without it, four 256-entry byte tables per power. LEAF/INTERNAL encoders store `used_len` as a backward-compatible O(1) hint in header bytes `24..27` (covered by CRC32; legacy `0` falls back to `page_used_len()`), so `page_verify_ex()` skips the record-header walk and avoids prefetching trailing zero bytes, also supplying `used` directly to cold scans and iterators.
+- **Lock-free optimistic `mmap` overflow reads & contiguous runs:** both `bt_pager_read_overflow_run()` (up to 64 contiguous pages / 256 KiB) and `bt_pager_read_overflow_page()` resolve the WAL index and `db_map` optimistically under `cache_seq` without locking `cache_mu`, reading DB-resident overflow pages directly from `db_map` (zero `pread` syscall, zero heap allocation) and re-validating `src_seq` + `node_ids_stale` afterwards. Overwriting or deleting a value frees its chain last page first so rewritten chains stay contiguous; `bt_tx_state_commit()` keeps `OVERFLOW` and `FREE` pages out of the hot LRU cache, `bt_tx_state_alloc_page_id()` reads `FREE` `prev_page` via `pager_read_free_prev()` without caching `FREE` nodes, and auto-commit/batch overflow writes borrow caller buffers directly into `wal_buf` (`borrow_overflow_vals`).
 - **Retry everywhere:** `cbtree_get`/`get_into`/`exists` retry from the root; `cbtree_scan`/`prefix_scan` resume at the undelivered key, or strictly after the last passed key when the restart happens at a leaf boundary (`ScanResume.exclusive`); iterators repeat the step from their unchanged position, or re-seek to the key they had already moved to (`iter_step`). The private status never reaches API callers.
 
 ### 4.5 Stale Nodes: Node Stamps (Supersede, Evict, Compaction)

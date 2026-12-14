@@ -10,7 +10,7 @@ Modern storage engines face a sharp trade-off between performance and durability
 
 We present **`cbtree`**, a zero-dependency, single-header/single-source C11 persistent concurrent B+Tree storage engine, together with **`cbtree-redis`**, a multi-threaded RESP2 network frontend built directly on `libcbtree.a`. `cbtree` co-designs four layers: (1) a **cache-conscious node representation** featuring 128-byte (two-cacheline) `BtNode` headers, per-node 4-byte prefix-stripped key arrays (16 keys per cacheline), 8-byte compact leaf slots over interleaved key/value arenas, hybrid AVX2 SIMD search (a vector scan for small nodes and a branch-free two-level sample-then-popcount search for large ones), and an interleaved, prefetching batch point lookup that overlaps the cache misses of independent keys; (2) **lock-free concurrent reads** combining atomic pointer swizzling (both internal-to-child and leaf-to-next-leaf), 3-epoch memory reclamation (EBR) with high-water slot pruning, and lock-free parallel overflow page reads; (3) a **zero-data-loss NVMe write pipeline** uniting dual-mode WAL (compact physical page frames `WALF` and 59-byte/entry logical batches `WALL`), doublewrite torn-page protection, `fallocate`-preallocated written extents that bypass ext4 `i_size` metadata journaling, adaptive group commit, and native Linux `io_uring` (QD=64) checkpointing; and (4) a **3-phase `epoll` + `SO_REUSEPORT` network loop** that automatically coalesces `SET` commands into batched commits and `GET` commands into interleaved batch lookups across pipelined and concurrent connections.
 
-Critical safety invariants are machine-checked in **Lean 4** (8 theorems, 0 `sorry`), and the implementation passes **AddressSanitizer, UndefinedBehaviorSanitizer, ThreadSanitizer (0 data races)**, and **5 chaos fault-injection suites** including real `SIGKILL` storms. On an AMD Ryzen 9 9950X with an NVMe SSD:
+Critical safety invariants are machine-checked in **Lean 4** (19 theorems, 0 `sorry`), and the implementation passes **AddressSanitizer, UndefinedBehaviorSanitizer, ThreadSanitizer (0 data races)**, and **5 chaos fault-injection suites** including real `SIGKILL` storms. On an AMD Ryzen 9 9950X with an NVMe SSD:
 - On a 1M-key read/scan workload, `cbtree` outperforms `bbtree-store` by **1.88x** on single-thread `Get` (`126.2 ns` vs `237 ns`), **1.68x** on 8-thread `Get` (`19.6 ns` vs `33 ns`), and **2.41x** on full scan (`7.1 ns` vs `17.1 ns`), scaling to **70.6-72.4M ops/s** across 16 threads.
 - Under strict `--sync` durability, single-thread random `Put` reaches **`784-788 ops/s`** (~100% of raw NVMe `fdatasync` bandwidth at `781.8 ops/s`), 16-thread flat-combined group-commit `Put` reaches **`9,827-10,222 ops/s`**, and 1M-key durable batch ingestion reaches **`1,534,496 ops/s`** (`0.65 s`).
 - Against official **Redis 7.0.15** (`jemalloc`, `--io-threads 8`), `cbtree-redis` in strict `--sync` mode beats Redis `appendfsync always` by **2.27x** on `P=1 SET`, **2.79x** on `P=32 SET`, and **2.50x** on `P=32 GET`. In `--no-sync` mode (while still writing WAL to disk), `cbtree-redis` beats pure in-memory Redis by **2.23-2.64x** on `P=32 GET` (`8.20M req/s`), **2.29x** on 4KB `GET` (`1.79M req/s`), surpasses Redis on both `P=1 SET` (`357K req/s`) and `P=1 GET` (`360K req/s`), and reaches **83-86%** of in-memory Redis on `P=32 SET` (`2.73-2.91M req/s`).
@@ -201,9 +201,9 @@ Coalescing `SET`s across all ready connections in the same `epoll_wait` tick amo
 
 ### 7.1 Machine-Checked Proofs in Lean 4 (`proofs/CbtreeProofs.lean`)
 
-Eight abstract-model safety theorems are formally verified in Lean 4.33.1 with **0 `sorry`** (modeling core algebraic invariants rather than C11 memory-model details or dual-mode WAL interleaving):
+Nineteen safety and algebraic theorems (plus 7 supporting lemmas) are formally verified in Lean 4.33.1 with **0 `sorry`** and **0 custom axioms** (zero external dependencies):
 
-| Theorem | Verified Abstract Invariant |
+| Theorem | Verified Invariant |
 |---|---|
 | `wal_recover_torn_tail_invariance` | Arbitrary WAL tail truncation/corruption preserves deterministic recovery of all committed prefix transactions |
 | `checkpoint_crash_before_wal_reset_safe` | Crash after DB meta update but before WAL reset selects the DB meta cleanly |
@@ -213,9 +213,20 @@ Eight abstract-model safety theorems are formally verified in Lean 4.33.1 with *
 | `prefix_stripping_preserves_order` | Per-node prefix stripping preserves lexicographical byte order for keys sharing the node prefix |
 | `ebr_reclaim_no_use_after_free` | 3-epoch arithmetic condition guarantees a bucket two epochs behind active readers is disjoint from active epochs |
 | `swizzle_retire_preserves_safety` | Clearing parent swizzle links on node retirement preserves global swizzle safety |
+| `swizzle_install_preserves_safety` | Guarding swizzle install on both `live parent` and `live child` preserves global swizzle safety |
+| `swizzle_install_unchecked_breaks_safety` | Counterexample proving omitting the `live child` check violates swizzle safety (models PR #54 Phase C fix) |
+| `dual_wal_crash_before_meta_orders_replay` | Dual-WAL rotation crash before DB meta update deterministically replays `E+1` before `E+2` regardless of filename |
+| `dual_wal_crash_after_meta_selects_new_active` | Dual-WAL crash after DB meta update to `E+1` ignores stale `E+1` and selects `E+2` |
+| `dual_wal_missing_frozen_is_corrupt_gap` | Losing an unsynced frozen `E+1` WAL while `E+2` survives yields `corruptSaltGap` (motivates syncing `wal_frozen` in `cbtree_sync`) |
+| `src_seq_unchanged_implies_img_unchanged` | Unchanged monotonic `src_seq` across an optimistic read guarantees zero in-place overwrites during the window |
+| `crcAppendZeros_add` | Bit-exact IEEE 802.3 (`0xEDB88320`, `BitVec 32`) chunked zero-extension additivity |
+| `crcUpdate_replicate_zero` | Bit-exact equivalence between `page_checksum_compact` zero-tail folding and hashing trailing zeros |
+| `crcUpdate_split_exact` | Bit-exact equivalence of prepacked `WALL` split-CRC32 (`crcAppendZeros(hc, len) ^^^ crc(0, pay)`) |
+| `asymmetric_ebr_no_uaf` | Linux `membarrier` asymmetric EBR guarantees zero use-after-free without a reader-side `seq_cst` fence |
+| `filter_bucketPass_eq` | Diverging-prefix stable bucket/radix sort preserves exact duplicate-key arrival order under any key projection |
 
 ### 7.2 Dynamic Sanitizer & Chaos Verification
-- **68 unit/crash/concurrency tests:** 68/68 PASS under ASan+UBSan and ThreadSanitizer (0 leaks, 0 UB, 0 data races), including regression tests for mixed WALL/WALF recovery, small-cache batch No-Steal, concurrent 40KB overflow ABA reads, nested EBR callbacks, 300-thread TLS slot recycling, slot-only 64 KiB flat leaves, concurrent `cbtree_get_batch()` `io_uring` reads under writes and compaction, `cbtree_get_batch_visit()` equivalence with `cbtree_get` (cold/hot caches, overflow values, edge keys) and torn-value checks under a concurrent put/delete/compact writer, Phase C evicted-swizzle prevention, and concurrent `cbtree_stats()` TSan safety.
+- **70 unit/crash/concurrency tests:** 70/70 PASS under ASan+UBSan and ThreadSanitizer (0 leaks, 0 UB, 0 data races), including regression tests for mixed WALL/WALF recovery, small-cache batch No-Steal, concurrent 40KB overflow ABA reads, nested EBR callbacks, 300-thread TLS slot recycling, slot-only 64 KiB flat leaves, concurrent `cbtree_get_batch()` `io_uring` reads under writes and compaction, `cbtree_get_batch_visit()` equivalence with `cbtree_get` (cold/hot caches, overflow values, edge keys) and torn-value checks under a concurrent put/delete/compact writer, Phase C evicted-swizzle prevention, concurrent `cbtree_stats()` TSan safety, legacy zero-hint `page_verify()` compatibility, and concurrent optimistic `mmap` overflow reads with `FREE`-page reuse.
 - **5 chaos fault-injection suites (ASan+UBSan & TSan):** (1) 16-round real `SIGKILL` storm (0 lost ACKed writes); (2) 30-round WAL torn-write & bit-flip storm (100% recovery); (3) Doublewrite mid-checkpoint torn-DB & torn-DW recovery; (4) 13-thread concurrent storm under a tiny 24-page cache (>339K ops, 0 corruption); (5) 5,000-step differential fuzzing against an in-memory oracle (inline + overflow + rollback + restart).
 
 ---

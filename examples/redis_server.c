@@ -125,11 +125,13 @@ static void dbuf_append_err(DynBuf *b, const char *msg) {
     dbuf_append(b, "\r\n", 2);
 }
 
-static bool cmd_eq(const uint8_t *arg, size_t len, const char *lit) {
+static inline bool cmd_eq(const uint8_t *arg, size_t len, const char *lit) {
     size_t llen = strlen(lit);
     if (len != llen) return false;
     for (size_t i = 0; i < len; i++) {
-        if (toupper((unsigned char)arg[i]) != (unsigned char)lit[i]) return false;
+        uint8_t ch = arg[i];
+        if (ch >= 'a' && ch <= 'z') ch = (uint8_t)(ch - 32);
+        if (ch != (uint8_t)lit[i]) return false;
     }
     return true;
 }
@@ -576,7 +578,7 @@ typedef struct {
     bool dead;
 } Conn;
 
-#define WB_CAP 512
+#define WB_CAP 2048
 
 typedef struct {
     const void *keys[WB_CAP];
@@ -624,15 +626,34 @@ static void worker_get_flush(CbtreeDB *db, WorkerBatch *wb) {
     wb->gcnt = 0;
 }
 
-static void worker_get_flush(CbtreeDB *db, WorkerBatch *wb);
+static const char g_ok_bulk[32 * 5 + 1] =
+    "+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n"
+    "+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n"
+    "+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n"
+    "+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n";
 
 static void worker_batch_flush(CbtreeDB *db, WorkerBatch *wb) {
     worker_get_flush(db, wb);
     if (wb->cnt == 0) return;
     CbtreeStatus st = cbtree_put_batch(db, wb->keys, wb->klens, wb->vals, wb->vlens, wb->cnt);
     if (st == CBTREE_OK) {
-        for (size_t i = 0; i < wb->cnt; i++) {
-            dbuf_append(&wb->conns[i]->wbuf, "+OK\r\n", 5);
+        size_t i = 0;
+        while (i < wb->cnt) {
+            Conn *c = wb->conns[i];
+            size_t j = i + 1;
+            while (j < wb->cnt && wb->conns[j] == c) j++;
+            size_t run = j - i;
+            if (dbuf_reserve(&c->wbuf, run * 5)) {
+                uint8_t *dst = c->wbuf.data + c->wbuf.len;
+                c->wbuf.len += run * 5;
+                while (run >= 32) {
+                    memcpy(dst, g_ok_bulk, 32 * 5);
+                    dst += 32 * 5;
+                    run -= 32;
+                }
+                if (run > 0) memcpy(dst, g_ok_bulk, run * 5);
+            }
+            i = j;
         }
     } else {
         const char *emsg = cbtree_status_str(st);
@@ -641,6 +662,27 @@ static void worker_batch_flush(CbtreeDB *db, WorkerBatch *wb) {
         }
     }
     wb->cnt = 0;
+}
+
+/* Inline parser for one RESP bulk string "$<len>\r\n<bytes>\r\n".
+ * Returns pointer past trailing \r\n on success, NULL if incomplete or malformed (caller falls back). */
+static inline const uint8_t *fast_parse_bulk(const uint8_t *p, const uint8_t *end,
+                                             const uint8_t **out_ptr, size_t *out_len) {
+    if (p + 4 > end || *p != '$') return NULL;
+    p++;
+    if (*p < '0' || *p > '9') return NULL;
+    size_t blen = (size_t)(*p++ - '0');
+    while (p < end && *p >= '0' && *p <= '9') {
+        blen = blen * 10 + (size_t)(*p++ - '0');
+        if (blen > 64U * 1024U * 1024U) return NULL;
+    }
+    if (p + 2 > end || p[0] != '\r' || p[1] != '\n') return NULL;
+    p += 2;
+    if ((size_t)(end - p) < blen + 2) return NULL;
+    if (p[blen] != '\r' || p[blen + 1] != '\n') return NULL;
+    *out_ptr = p;
+    *out_len = blen;
+    return p + blen + 2;
 }
 
 static void conn_free(Conn *c) {
@@ -703,11 +745,14 @@ static inline size_t parse_get_fast(const uint8_t *p, size_t len, const uint8_t 
 }
 
 static void process_conn_buffer(CbtreeDB *db, Conn *c, WorkerBatch *wb) {
+    const uint8_t *base = c->rbuf.data;
+    const uint8_t *end = base + c->rbuf.len;
     size_t pos = c->rpos;
     while (pos < c->rbuf.len) {
+        const uint8_t *p = base + pos;
         const uint8_t *fkey;
         size_t fklen;
-        size_t fn = parse_get_fast(c->rbuf.data + pos, c->rbuf.len - pos, &fkey, &fklen);
+        size_t fn = parse_get_fast(p, (size_t)(end - p), &fkey, &fklen);
         if (fn > 0) {
             pos += fn;
             if (wb->cnt > 0) worker_batch_flush(db, wb);
@@ -718,8 +763,29 @@ static void process_conn_buffer(CbtreeDB *db, Conn *c, WorkerBatch *wb) {
             if (wb->gcnt == WB_CAP) worker_get_flush(db, wb);
             continue;
         }
+        /* Fast path for pipelined SET (*3\r\n$3\r\nSET\r\n...): avoids 32 KiB RespCmd frame & 4x memchr. */
+        if (p + 13 <= end && memcmp(p, "*3\r\n$3\r\n", 8) == 0 &&
+            (p[8] | 0x20) == 's' && (p[9] | 0x20) == 'e' && (p[10] | 0x20) == 't' &&
+            p[11] == '\r' && p[12] == '\n') {
+            const uint8_t *kp = NULL, *vp = NULL;
+            size_t kl = 0, vl = 0;
+            const uint8_t *q = fast_parse_bulk(p + 13, end, &kp, &kl);
+            if (q) q = fast_parse_bulk(q, end, &vp, &vl);
+            if (q) {
+                pos = (size_t)(q - base);
+                if (wb->gcnt > 0) worker_get_flush(db, wb);
+                wb->keys[wb->cnt] = kp;
+                wb->klens[wb->cnt] = kl;
+                wb->vals[wb->cnt] = vp;
+                wb->vlens[wb->cnt] = vl;
+                wb->conns[wb->cnt] = c;
+                wb->cnt++;
+                if (wb->cnt == WB_CAP) worker_batch_flush(db, wb);
+                continue;
+            }
+        }
         RespCmd cmd;
-        ssize_t n = parse_resp_cmd(c->rbuf.data + pos, c->rbuf.len - pos, &cmd);
+        ssize_t n = parse_resp_cmd(p, (size_t)(end - p), &cmd);
         if (n == 0) break; /* Need more bytes */
         if (n < 0) {
             worker_batch_flush(db, wb);

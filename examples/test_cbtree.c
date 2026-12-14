@@ -5174,6 +5174,169 @@ static void test_combined_logical_puts_and_sync(void) {
     tests_run++;
 }
 
+/* Verifies that header bytes 24..27 carry the used_len hint on LEAF/INTERNAL pages and that
+ * legacy pages with bytes 24..27 == 0 still verify cleanly via page_verify_ex() fallback. */
+static void test_page_verify_legacy_zero_hint_and_used_hint(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "usedhint");
+    CbtreeOptions opts = cbtree_options_default();
+    opts.page_size = 4096;
+    opts.cache_size = 64;
+    opts.disable_sync = true;
+
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    for (int i = 0; i < 600; i++) {
+        char k[24], v[48];
+        snprintf(k, sizeof(k), "key:%08d", i);
+        snprintf(v, sizeof(v), "value-payload-%08d", i);
+        ASSERT_OK(cbtree_put(db, k, strlen(k), v, strlen(v)));
+    }
+    ASSERT_OK(cbtree_checkpoint(db));
+    ASSERT_OK(cbtree_close(db));
+
+    /* Inspect on-disk LEAF/INTERNAL pages: non-zero used hint must be present, then zero it out
+     * and recompute the full-page CRC32 to simulate a legacy pre-hint DB file. */
+    int fd = open(path, O_RDWR);
+    ASSERT_TRUE(fd >= 0);
+    struct stat st;
+    ASSERT_TRUE(fstat(fd, &st) == 0);
+    size_t npages = (size_t)st.st_size / 4096U;
+    uint8_t page[4096];
+    int hinted_pages = 0;
+    for (size_t pid = 1; pid < npages; pid++) {
+        ASSERT_TRUE(pread(fd, page, 4096, (off_t)(pid * 4096U)) == 4096);
+        if (page[0] == 1 || page[0] == 2) { /* LEAF or INTERNAL */
+            uint32_t hint = (uint32_t)page[24] | ((uint32_t)page[25] << 8) |
+                            ((uint32_t)page[26] << 16) | ((uint32_t)page[27] << 24);
+            ASSERT_TRUE(hint >= 32U && hint <= 4096U);
+            hinted_pages++;
+            page[24] = page[25] = page[26] = page[27] = 0;
+            page[4] = page[5] = page[6] = page[7] = 0;
+            uint32_t crc = cbtree_crc32(page, 4096);
+            page[4] = (uint8_t)(crc & 0xFFU);
+            page[5] = (uint8_t)((crc >> 8) & 0xFFU);
+            page[6] = (uint8_t)((crc >> 16) & 0xFFU);
+            page[7] = (uint8_t)((crc >> 24) & 0xFFU);
+            ASSERT_TRUE(pwrite(fd, page, 4096, (off_t)(pid * 4096U)) == 4096);
+        }
+    }
+    ASSERT_TRUE(hinted_pages >= 4);
+    close(fd);
+
+    /* Reopen with tiny cache so both read-through and cached paths read the zero-hint legacy pages. */
+    CbtreeOptions ropts = cbtree_options_default();
+    ropts.cache_size = 4;
+    ropts.disable_sync = true;
+    ASSERT_OK(cbtree_open(path, &ropts, &db));
+    for (int i = 0; i < 600; i++) {
+        char k[24], want[48], got[64];
+        snprintf(k, sizeof(k), "key:%08d", i);
+        snprintf(want, sizeof(want), "value-payload-%08d", i);
+        size_t gl = 0;
+        ASSERT_OK(cbtree_get_into(db, k, strlen(k), got, sizeof(got), &gl));
+        ASSERT_TRUE(gl == strlen(want) && memcmp(got, want, gl) == 0);
+    }
+    verify_db(db, "legacy zero-hint pages");
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
+typedef struct {
+    CbtreeDB *db;
+    _Atomic int *stop;
+    _Atomic int *bad;
+} OvfMmapReaderArg;
+
+static void *ovf_mmap_reader_fn(void *arg) {
+    OvfMmapReaderArg *a = (OvfMmapReaderArg *)arg;
+    uint8_t *buf = malloc(12288);
+    ASSERT_TRUE(buf != NULL);
+    for (int iter = 0; !atomic_load_explicit(a->stop, memory_order_acquire); iter++) {
+        int id = (iter * 13) % 64;
+        char k[24];
+        snprintf(k, sizeof(k), "ovfm:%04d", id);
+        size_t vl = 0;
+        CbtreeStatus st = cbtree_get_into(a->db, k, strlen(k), buf, 12288, &vl);
+        if (st != CBTREE_OK || vl < 4096 || vl > 12288) {
+            atomic_fetch_add(a->bad, 1);
+            break;
+        }
+        /* Every byte of one written value shares the same fill pattern. */
+        uint8_t fill = buf[0];
+        if (buf[vl - 1] != fill || buf[vl / 2] != fill) {
+            atomic_fetch_add(a->bad, 1);
+            break;
+        }
+    }
+    free(buf);
+    return NULL;
+}
+
+/* Exercises lock-free optimistic mmap overflow runs/pages, FREE-page LRU bypass, and zero-copy
+ * borrowed overflow batches under concurrent reads, overwrites, checkpoints, and compaction. */
+static void test_overflow_mmap_optimistic_and_free_reuse(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "ovfmmap");
+    CbtreeOptions opts = cbtree_options_default();
+    opts.page_size = 4096;
+    opts.cache_size = 64;
+    opts.auto_checkpoint_frames = 80;
+    opts.disable_sync = true;
+
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+    uint8_t *val = malloc(10000);
+    ASSERT_TRUE(val != NULL);
+    for (int i = 0; i < 64; i++) {
+        char k[24];
+        snprintf(k, sizeof(k), "ovfm:%04d", i);
+        size_t len = (i % 2 == 0) ? 4096 : 9000;
+        memset(val, (uint8_t)(0x20 + (i % 60)), len);
+        ASSERT_OK(cbtree_put(db, k, strlen(k), val, len));
+    }
+    ASSERT_OK(cbtree_checkpoint(db));
+
+    _Atomic int stop = 0, bad = 0;
+    OvfMmapReaderArg ra = {.db = db, .stop = &stop, .bad = &bad};
+    pthread_t th[4];
+    for (int t = 0; t < 4; t++) ASSERT_TRUE(pthread_create(&th[t], NULL, ovf_mmap_reader_fn, &ra) == 0);
+
+    /* Batch overwrite overflow keys (triggers borrow_overflow_vals + FREE reuse + checkpoints). */
+    const void *kp[16], *vp[16];
+    size_t kl[16], vl[16];
+    char ks[16][24];
+    uint8_t *vbufs[16];
+    for (int j = 0; j < 16; j++) vbufs[j] = malloc(9000);
+    for (int round = 0; round < 12; round++) {
+        for (int j = 0; j < 16; j++) {
+            int id = (round * 7 + j) % 64;
+            snprintf(ks[j], sizeof(ks[j]), "ovfm:%04d", id);
+            size_t len = ((round + j) % 2 == 0) ? 4096 : 8500;
+            memset(vbufs[j], (uint8_t)(0x30 + ((round + j) % 50)), len);
+            kp[j] = ks[j];
+            kl[j] = strlen(ks[j]);
+            vp[j] = vbufs[j];
+            vl[j] = len;
+        }
+        ASSERT_OK(cbtree_put_batch(db, kp, kl, vp, vl, 16));
+        if (round == 5) ASSERT_OK(cbtree_compact(db));
+        if (round == 9) ASSERT_OK(cbtree_checkpoint(db));
+    }
+
+    atomic_store_explicit(&stop, 1, memory_order_release);
+    for (int t = 0; t < 4; t++) pthread_join(th[t], NULL);
+    ASSERT_TRUE(atomic_load(&bad) == 0);
+
+    for (int j = 0; j < 16; j++) free(vbufs[j]);
+    free(val);
+    verify_db(db, "overflow mmap optimistic");
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
 int main(void) {
     test_crc32_pclmul_matches_reference();
     test_basic_crud_and_validation();
@@ -5243,6 +5406,8 @@ int main(void) {
     test_get_batch_phase_c_no_evicted_swizzle();
     test_stats_concurrent_cache_fill_no_race();
     test_combined_logical_puts_and_sync();
+    test_page_verify_legacy_zero_hint_and_used_hint();
+    test_overflow_mmap_optimistic_and_free_reuse();
 
     printf("ALL %d CBTREE LIBRARY TESTS PASSED!\n", tests_run);
     return 0;
