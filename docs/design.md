@@ -17,7 +17,7 @@ cbtree/
 ├── examples/
 │   ├── redis_server.c       # Multi-threaded RESP2 server (cbtree-redis)
 │   ├── bench_cbtree.c       # Parameterized micro & durability benchmark
-│   ├── test_cbtree.c        # 70 unit, crash, concurrency & API tests
+│   ├── test_cbtree.c        # 72 unit, crash, concurrency & API tests
 │   └── chaos_cbtree.c       # 5 chaos fault-injection suites
 └── proofs/
     └── CbtreeProofs.lean    # Lean 4.33.1 machine-checked safety proofs
@@ -287,13 +287,18 @@ Background checkpoint (checkpointer thread; write_mu only for rotation):
      d. [cache_mu] Mark every logical-dirty page frozen, swap the two files' state (fd, salt, index,
         frame bookkeeping) so p->wal stays the active handle, and set p->wal_frozen.
      e. renameat2(RENAME_EXCHANGE) so <db>.wal names the active file (cosmetic: recovery goes by salt).
-  2. Encode every page image into <db>.dw (when logical pages exist) + fdatasync, then leave the EBR
-     guard. Writers may replace frozen nodes from here on.
-  3. Flush the pages to <db> (from the doublewrite image or the frozen WAL) via io_uring + fdatasync.
-  4. Write the Meta Page (rotation-time meta, checkpoint_epoch = frozen salt) + RWF_DSYNC.
-  5. [cache_mu] Publish: checkpoint epoch/LSN, remap db_mmap, drop logical-dirty pages still marked
+  2. Encode ONLY the logical-dirty pages L plus the new meta into job.dw_buf in memory (when L is
+     non-empty), then leave the EBR guard. Writers may replace frozen nodes from here on.
+  3. 4-phase crash-safe flush (logical-only doublewrite):
+     a. Flush WALF-backed dirty pages W (disjoint from L) to <db> via io_uring + fdatasync (no <db>.dw
+        exists yet; WALF frames cover any torn page of W while L and Page 0 remain untouched).
+     b. Persist job.dw_buf (ONLY L + new meta, stamped with db_id) to <db>.dw + RWF_DSYNC.
+     c. Flush logical-dirty pages L from job.dw_buf to <db> via io_uring + fdatasync (on crash, <db>.dw
+        heals L + new meta while W is already durable from step 3a).
+     d. Write the Meta Page (rotation-time meta, checkpoint_epoch = frozen salt) + RWF_DSYNC.
+  4. [cache_mu] Publish: checkpoint epoch/LSN, remap db_mmap, drop logical-dirty pages still marked
      frozen (pages dirtied again since stay dirty), clear the frozen WAL (p->wal_frozen = NULL).
-  6. unlink(<db>.dw); truncate the frozen file, which becomes the spare.
+  5. unlink(<db>.dw); truncate the frozen file, which becomes the spare.
   Readers resolve pages to the cache, then the active WAL, then the frozen WAL, then <db>. A frozen
   page never resolves to <db> while it is overwritten. While frozen logical-dirty pages exist,
   physical writes stay on the logical path, so WALF never follows WALL in a later epoch either.
@@ -316,12 +321,15 @@ write_mu; cache_mu only in steps 1 and 5):
 Fail-stop: any failed fsync / RWF_DSYNC write (WAL, DB, DW, meta, `cbtree_sync()`, or post-compaction WAL reset) or DB page write poisons the handle (`wal->io_failed`). Every mutating API and checkpoint then returns CBTREE_ERR_IO before touching state, because a later fsync could falsely succeed after the kernel dropped dirty pages. Reads keep working; reopen to recover from the WAL. A rotation that fails after writing the spare header is fail-stop too: otherwise a later in-place reset could give both files the same salt.
 
 Recovery on cbtree_open():
-  1. If <db>.dw exists and has valid magic/checksum -> replay <db>.dw into <db> + fdatasync, unlink <db>.dw.
-  2. Read Meta Page -> obtain checkpoint_epoch E, checkpoint_lsn.
-  3. Classify the two WAL files by header salt, regardless of name: salt E+1 is the live WAL. A
+  1. If <db>.dw exists and has valid magic/checksum, matching db_id (or legacy 0), and dw_epoch > db_epoch
+     -> replay <db>.dw into <db> + fdatasync, unlink <db>.dw. (Foreign or stale .dw is unlinked.)
+  2. Read Meta Page -> obtain checkpoint_epoch E, checkpoint_lsn, and random 32-bit db_id.
+  3. Ignore (and on read-write open, truncate) any WAL file whose non-zero db_id differs from db_meta.db_id
+     (protects restored cbtree_backup() copies from leftover uncheckpointed WALs).
+  4. Classify matching WAL files by header salt, regardless of name: salt E+1 is the live WAL. A
      crash during a background checkpoint also leaves salt E+2 (the active file) next to it; then
-     E+1 is the frozen WAL and both are replayed, E+1 first. An E+2 file without the E+1 file is
-     CBTREE_ERR_CORRUPT_WAL. Files with other salts are stale.
+     E+1 is the frozen WAL and both are replayed, E+1 first. Any non-empty WAL at salt >= E+2 without
+     a matching frozen E+1 file is CBTREE_ERR_CORRUPT_WAL. Files with salt <= E are stale.
   4. Scan each live WAL with its salt:
      - WALF frames: validate CRC32 & commit boundary; index latest physical page offsets (lookups
        try the E+2 index first).
@@ -397,7 +405,7 @@ Application developers integrating `cbtree` should be aware of the following rem
 
 ### 8.4 Process, File, Recovery & Platform Constraints
 - **Single-writer process exclusivity (`flock`):** `cbtree_open()` acquires a non-blocking `flock()` lock (`LOCK_EX` for read-write, `LOCK_SH` for `read_only = true`) and returns `CBTREE_ERR_LOCKED` on conflict. Multi-process concurrent read-write sharing of the same file is not supported (and `flock()` semantics are unreliable on remote network filesystems such as NFS); multiple processes may share read-only access concurrently on local filesystems.
-- **Manual backup restore caveat ([issue #31](https://github.com/c4pt0r/cbtree/issues/31)):** If you restore an older `<db>` file over a path that previously had uncheckpointed writes, you **must** delete any leftover `<db>.wal`, `<db>.wal-old`, and `<db>.dw` files before opening. Otherwise recovery sees a non-checkpointed WAL with a newer salt than the restored DB meta and overlays mismatched frames onto the older tree. (`cbtree_backup()` removes stale sidecars at `dst_path` automatically, and a checkpointed WAL from another timeline is truncated on open.)
+- **Backup restore & database identity binding (`db_id`):** Every database receives a random non-zero 32-bit `db_id` stored in Page 0 (bytes `84..91`, CRC32-protected), WAL headers (bytes `24..27`), and `<db>.dw` headers (bytes `24..27`); `cbtree_backup()` stamps a fresh `db_id` onto standalone read-write copies. Restoring a `cbtree_backup()` file next to leftover uncheckpointed `.wal`/`.wal-old`/`.dw` files therefore detects the `db_id` mismatch and safely ignores/truncates the foreign sidecars rather than overlaying them. If you manually restore a raw OS `cp` of `<db>` (same `db_id`), still delete any leftover `.wal`/`.wal-old`/`.dw` files before opening — any non-empty WAL `>= 2` epochs ahead without a matching frozen `E+1` WAL is deterministically rejected with `CBTREE_ERR_CORRUPT_WAL` instead of corrupting the tree. (Legacy files with `db_id == 0` remain backward compatible.)
 - **Read-only recovery limitation:** `read_only = true` overlays up to two live WAL files in memory (including after a crash during background checkpointing), but refuses to open with `CBTREE_ERR_READ_ONLY` if a valid `<db>.dw` Doublewrite file newer than the meta page is present (indicating possible torn pages in `<db>`). Open read-write once to complete Doublewrite recovery.
 - **Disk footprint & space reclamation:** On Linux, WAL preallocation defaults to `4 MiB` chunks per WAL file (`<db>.wal` and `<db>.wal-old` with background checkpointing enabled = up to ~8 MiB on disk even for small databases); opt out with `CBTREE_WAL_PREALLOC_NONE` or `disable_background_checkpoint`. Deleting keys returns pages to the internal free list for reuse rather than truncating `<db>` automatically; call `cbtree_compact()` to shrink the file on disk (temporarily requires free disk space for a rewritten copy of the live database).
 - **Live thread limit, immutable page size & path length:** Within a single process, up to `CBTREE_EBR_MAX_SLOTS = 256` *simultaneously live* threads get private EBR slots (exiting threads automatically recycle their slot via `pthread_key_t`, and nested EBR entries such as `cbtree_get` inside a `cbtree_scan` callback are supported). Additional live threads remain safe, but while any of them is inside a read, memory reclamation pauses. `page_size` is fixed at database creation (reopening with a mismatched non-zero `page_size` returns `CBTREE_ERR_PAGE_SIZE_MISMATCH`; pass `0` or use `cbtree_options_default()` to auto-detect). `db_path` length is capped at **507 bytes** (`<db>.wal` must fit in 512 bytes).

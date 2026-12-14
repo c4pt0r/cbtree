@@ -948,10 +948,45 @@ typedef struct {
     CbtreePageID *heap_pages;
 } BtWALTxnEntry;
 
+static uint32_t bt_gen_db_id(uint32_t avoid) {
+    static _Atomic uint64_t g_id_seq = 0;
+    for (;;) {
+        uint32_t v = 0;
+#if defined(__linux__) && defined(SYS_getrandom)
+        if (syscall(SYS_getrandom, &v, sizeof(v), 0) != (long)sizeof(v)) v = 0;
+#endif
+        if (v == 0) {
+            int fd = open("/dev/urandom", O_RDONLY);
+            if (fd >= 0) {
+                ssize_t r = read(fd, &v, sizeof(v));
+                close(fd);
+                if (r != (ssize_t)sizeof(v)) v = 0;
+            }
+        }
+        if (v == 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            uint64_t x = ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec ^
+                         ((uint64_t)getpid() << 16) ^
+                         atomic_fetch_add_explicit(&g_id_seq, 1, memory_order_relaxed);
+            x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+            v = (uint32_t)(x ^ (x >> 31));
+        }
+        if (v != 0 && v != avoid) return v;
+    }
+}
+
+/* Matches when either side is a legacy file (db_id == 0) or both carry the same identity. */
+static inline bool bt_db_id_matches(uint32_t db_id, uint32_t other_id) {
+    return db_id == 0 || other_id == 0 || db_id == other_id;
+}
+
 typedef struct {
     char path[512];
     int fd;
     uint32_t page_size;
+    uint32_t db_id;
     uint64_t salt;
     int64_t valid_end;
     uint64_t last_lsn;
@@ -996,10 +1031,10 @@ static CbtreeStatus bt_wal_open(const char *path, bool read_only, BtWAL **out_wa
 static void bt_wal_close(BtWAL *w);
 
 /* Scans and recovers committed transactions. Sets *out_has_header. */
-static CbtreeStatus bt_wal_recover(BtWAL *w, uint32_t expected_page_size, bool *out_has_header);
+static CbtreeStatus bt_wal_recover(BtWAL *w, uint32_t expected_page_size, uint32_t expected_db_id, bool *out_has_header);
 
 /* Rewrites WAL header with new salt and truncates all frames. */
-static CbtreeStatus bt_wal_reset(BtWAL *w, uint32_t page_size, uint64_t new_salt, bool do_sync);
+static CbtreeStatus bt_wal_reset(BtWAL *w, uint32_t page_size, uint64_t new_salt, uint32_t db_id, bool do_sync);
 
 /* Appends all dirty pages of one transaction atomically to WAL. */
 
@@ -1224,19 +1259,20 @@ static void wal_drop_last_txn_summary(BtWAL *w) {
     free(w->txns[w->txn_count].heap_pages);
 }
 
-static void encode_wal_header(uint8_t out[CBTREE_WAL_HEADER_SIZE], uint32_t page_size, uint64_t salt) {
+static void encode_wal_header(uint8_t out[CBTREE_WAL_HEADER_SIZE], uint32_t page_size,
+                              uint64_t salt, uint32_t db_id) {
     memset(out, 0, CBTREE_WAL_HEADER_SIZE);
     memcpy(out, WAL_MAGIC, 8);
     bt_put_u32(out + 8, CBTREE_FORMAT_VERSION);
     bt_put_u32(out + 12, page_size);
     bt_put_u64(out + 16, salt);
-    bt_put_u32(out + 24, 0);
+    bt_put_u32(out + 24, db_id);
     uint32_t sum = cbtree_crc32(out, 28);
     bt_put_u32(out + 28, sum);
 }
 
 static bool decode_wal_header(const uint8_t buf[CBTREE_WAL_HEADER_SIZE],
-                              uint32_t *out_page_size, uint64_t *out_salt) {
+                              uint32_t *out_page_size, uint64_t *out_salt, uint32_t *out_db_id) {
     if (memcmp(buf, WAL_MAGIC, 8) != 0) return false;
     uint32_t want = bt_get_u32(buf + 28);
     uint32_t got = cbtree_crc32(buf, 28);
@@ -1247,6 +1283,7 @@ static bool decode_wal_header(const uint8_t buf[CBTREE_WAL_HEADER_SIZE],
     if (ps < CBTREE_MIN_PAGE_SIZE || ps > CBTREE_MAX_PAGE_SIZE) return false;
     *out_page_size = ps;
     *out_salt = bt_get_u64(buf + 16);
+    if (out_db_id) *out_db_id = bt_get_u32(buf + 24);
     return true;
 }
 
@@ -1373,11 +1410,13 @@ static CbtreeStatus bt_wal_wait_durable(BtWAL *w, uint64_t target_lsn) {
     return CBTREE_OK;
 }
 
-static CbtreeStatus bt_wal_recover(BtWAL *w, uint32_t expected_page_size, bool *out_has_header) {
+static CbtreeStatus bt_wal_recover(BtWAL *w, uint32_t expected_page_size, uint32_t expected_db_id, bool *out_has_header) {
     *out_has_header = false;
     wal_clear_mem(w);
     w->last_lsn = 0;
     w->valid_end = 0;
+    w->stale_tail = false;
+    w->db_id = 0;
     if (w->fd < 0) return CBTREE_OK;
 
     struct stat st;
@@ -1395,7 +1434,14 @@ static CbtreeStatus bt_wal_recover(BtWAL *w, uint32_t expected_page_size, bool *
 
     uint32_t ps = 0;
     uint64_t salt = 0;
-    if (!decode_wal_header(hdr, &ps, &salt)) {
+    uint32_t hdr_db_id = 0;
+    if (!decode_wal_header(hdr, &ps, &salt, &hdr_db_id)) {
+        return CBTREE_OK;
+    }
+    w->db_id = hdr_db_id;
+    /* A WAL carrying a different database identity belongs to another DB / backup timeline:
+     * ignore its frames completely (caller truncates it on read-write open). */
+    if (!bt_db_id_matches(expected_db_id, hdr_db_id)) {
         return CBTREE_OK;
     }
     if (expected_page_size != 0 && ps != expected_page_size) {
@@ -1687,10 +1733,11 @@ static void wal_ensure_prealloc(BtWAL *w, int64_t need_end) {
 }
 
 /* In-memory half of a WAL reset: forget every frame (readers stop resolving pages to the WAL). */
-static void wal_reset_mem(BtWAL *w, uint32_t page_size, uint64_t new_salt) {
+static void wal_reset_mem(BtWAL *w, uint32_t page_size, uint64_t new_salt, uint32_t db_id) {
     if (new_salt != w->salt) w->stale_tail = false; /* old-salt frames are never replayed */
     wal_clear_mem(w);
     w->page_size = page_size;
+    w->db_id = db_id;
     w->salt = new_salt;
     w->valid_end = (int64_t)CBTREE_WAL_HEADER_SIZE;
 }
@@ -1698,9 +1745,9 @@ static void wal_reset_mem(BtWAL *w, uint32_t page_size, uint64_t new_salt) {
 /* On-disk half of a WAL reset: new header with `new_salt`, then truncate (or keep the
  * preallocated extent) and sync. Touches only writer-side state, so it can run without cache_mu
  * once wal_reset_mem() has run under it. */
-static CbtreeStatus wal_reset_file(BtWAL *w, uint32_t page_size, uint64_t new_salt, bool do_sync) {
+static CbtreeStatus wal_reset_file(BtWAL *w, uint32_t page_size, uint64_t new_salt, uint32_t db_id, bool do_sync) {
     uint8_t hdr[CBTREE_WAL_HEADER_SIZE];
-    encode_wal_header(hdr, page_size, new_salt);
+    encode_wal_header(hdr, page_size, new_salt, db_id);
     if (bt_pwrite_full(w->fd, hdr, CBTREE_WAL_HEADER_SIZE, 0) != 0) return CBTREE_ERR_IO;
     if (w->prealloc_chunk > 0 && !w->prealloc_failed) {
         wal_ensure_prealloc(w, (int64_t)w->prealloc_chunk);
@@ -1729,10 +1776,10 @@ static CbtreeStatus wal_reset_file(BtWAL *w, uint32_t page_size, uint64_t new_sa
     return CBTREE_OK;
 }
 
-static CbtreeStatus bt_wal_reset(BtWAL *w, uint32_t page_size, uint64_t new_salt, bool do_sync) {
-    CbtreeStatus st = wal_reset_file(w, page_size, new_salt, do_sync);
+static CbtreeStatus bt_wal_reset(BtWAL *w, uint32_t page_size, uint64_t new_salt, uint32_t db_id, bool do_sync) {
+    CbtreeStatus st = wal_reset_file(w, page_size, new_salt, db_id, do_sync);
     if (st != CBTREE_OK) return st;
-    wal_reset_mem(w, page_size, new_salt);
+    wal_reset_mem(w, page_size, new_salt, db_id);
     return CBTREE_OK;
 }
 
@@ -1747,6 +1794,7 @@ static void wal_swap_files(BtWAL *a, BtWAL *b) {
     memcpy(b->path, tpath, sizeof(tpath));
     { int tfd = a->fd; __atomic_store_n(&a->fd, b->fd, __ATOMIC_RELEASE); __atomic_store_n(&b->fd, tfd, __ATOMIC_RELEASE); }
     WAL_SWAP_FIELD(page_size);
+    WAL_SWAP_FIELD(db_id);
     WAL_SWAP_FIELD(salt);
     WAL_SWAP_FIELD(valid_end);
     WAL_SWAP_FIELD(last_lsn);
@@ -2133,7 +2181,8 @@ static CbtreeStatus bt_wal_get_info(const BtWAL *w, CbtreeWALInfo *out_info) {
 
 
 
-#define CBTREE_META_ENCODED_SIZE 84U
+#define CBTREE_META_LEGACY_SIZE  84U
+#define CBTREE_META_ENCODED_SIZE 92U
 #define CBTREE_LEAF_REC_HDR_SIZE 4U
 #define CBTREE_INT_REC_HDR_SIZE 10U
 #define CBTREE_VAL_OVERFLOW_FLAG 0x8000U
@@ -2167,6 +2216,7 @@ typedef struct {
     uint64_t last_lsn;
     uint64_t checkpoint_lsn;
     uint64_t checkpoint_epoch;
+    uint32_t db_id; /* non-zero random DB identity (0 = legacy format) */
 } BtMetaPage;
 
 /*
@@ -2836,6 +2886,13 @@ static void bt_meta_encode_compact(const BtMetaPage *m, uint8_t out_buf[CBTREE_M
     bt_put_u64(out_buf + 72, m->checkpoint_epoch);
     uint32_t sum = cbtree_crc32(out_buf, 80);
     bt_put_u32(out_buf + 80, sum);
+    if (m->db_id != 0) {
+        bt_put_u32(out_buf + 84, m->db_id);
+        bt_put_u32(out_buf + 88, cbtree_crc32(out_buf + 84, 4));
+    } else {
+        bt_put_u32(out_buf + 84, 0);
+        bt_put_u32(out_buf + 88, 0);
+    }
 }
 
 static void bt_meta_encode(const BtMetaPage *m, uint32_t page_size, uint8_t *out_buf) {
@@ -2846,13 +2903,14 @@ static void bt_meta_encode(const BtMetaPage *m, uint32_t page_size, uint8_t *out
 }
 
 static CbtreeStatus bt_meta_decode(const uint8_t *buf, size_t len, BtMetaPage *out_meta) {
-    if (len < CBTREE_META_ENCODED_SIZE) return CBTREE_ERR_CORRUPT_META;
+    if (len < CBTREE_META_LEGACY_SIZE) return CBTREE_ERR_CORRUPT_META;
     if (memcmp(buf, META_MAGIC, 8) != 0) return CBTREE_ERR_CORRUPT_META;
     uint32_t want = bt_get_u32(buf + 80);
     uint32_t got = cbtree_crc32(buf, 80);
     if (want != got) return CBTREE_ERR_CORRUPT_META;
 
     BtMetaPage m;
+    memset(&m, 0, sizeof(m));
     m.version = bt_get_u32(buf + 8);
     m.page_size = bt_get_u32(buf + 12);
     m.root_page_id = bt_get_u64(buf + 16);
@@ -2863,6 +2921,15 @@ static CbtreeStatus bt_meta_decode(const uint8_t *buf, size_t len, BtMetaPage *o
     m.last_lsn = bt_get_u64(buf + 56);
     m.checkpoint_lsn = bt_get_u64(buf + 64);
     m.checkpoint_epoch = bt_get_u64(buf + 72);
+    if (len >= CBTREE_META_ENCODED_SIZE) {
+        uint32_t did = bt_get_u32(buf + 84);
+        uint32_t dsum = bt_get_u32(buf + 88);
+        if (did != 0 && dsum == cbtree_crc32(buf + 84, 4)) {
+            m.db_id = did;
+        } else if (did != 0 || dsum != 0) {
+            return CBTREE_ERR_CORRUPT_META;
+        }
+    }
 
     if (m.version != CBTREE_FORMAT_VERSION) return CBTREE_ERR_CORRUPT_META;
     if (m.page_size < CBTREE_MIN_PAGE_SIZE || m.page_size > CBTREE_MAX_PAGE_SIZE) return CBTREE_ERR_CORRUPT_META;
@@ -4624,12 +4691,24 @@ static CbtreeStatus pager_recover_wal_pair(BtPager *p, const BtMetaPage *db_meta
     uint8_t hdr[CBTREE_WAL_HEADER_SIZE];
     uint32_t ps = 0;
     uint64_t salt = 0;
+    uint32_t alt_db_id = 0;
     if (bt_pread_full(b->fd, hdr, CBTREE_WAL_HEADER_SIZE, 0) != (ssize_t)CBTREE_WAL_HEADER_SIZE ||
-        !decode_wal_header(hdr, &ps, &salt) || (salt != e + 1 && salt != e + 2)) {
+        !decode_wal_header(hdr, &ps, &salt, &alt_db_id)) {
+        return CBTREE_OK; /* the spare, or a WAL of a completed checkpoint */
+    }
+    if (!bt_db_id_matches(db_meta->db_id, alt_db_id)) {
+        /* Foreign <db>.wal-old from another DB / backup timeline: ignore and truncate on RW open. */
+        if (!p->opts.read_only && ftruncate(b->fd, 0) == 0) {
+            b->prealloc_end = 0;
+            b->valid_end = 0;
+        }
+        return CBTREE_OK;
+    }
+    if (salt != e + 1 && salt != e + 2) {
         return CBTREE_OK; /* the spare, or a WAL of a completed checkpoint */
     }
     bool alt_ok = false;
-    CbtreeStatus st = bt_wal_recover(b, expected_ps, &alt_ok);
+    CbtreeStatus st = bt_wal_recover(b, expected_ps, db_meta->db_id, &alt_ok);
     if (st != CBTREE_OK) return st;
     bool a1 = *has_wal && p->wal->salt == e + 1;
     bool a2 = *has_wal && p->wal->salt == e + 2;
@@ -4652,19 +4731,18 @@ static CbtreeStatus pager_recover_wal_pair(BtPager *p, const BtMetaPage *db_meta
 }
 
 /* bt_wal_reset() at open, after recovery decided the WAL is not live. A preallocated WAL keeps its
- * body across a reset, which is only safe if no frame in it can carry `new_salt` or a later salt:
- * true when its header's salt is below `new_salt` (a database's salts only grow), not when the
- * header is unreadable or the file belongs to another timeline (a deleted database's WAL, a backup
- * restored next to a newer WAL). Recovery would chain new frames into those, so the body goes. */
+ * body across a reset, which is only safe if no frame in it can carry `new_salt` or a later salt
+ * for this database: true when it matches `db_id` and its header's salt is below `new_salt`, not
+ * when the header is unreadable, belongs to another `db_id`, or has `salt >= new_salt`. */
 static CbtreeStatus pager_reset_wal_on_open(BtPager *p, uint32_t page_size, uint64_t new_salt, bool had_header) {
     BtWAL *w = p->wal;
-    if (w->prealloc_chunk > 0 && (!had_header || w->salt >= new_salt)) {
+    if (!had_header || w->salt >= new_salt || !bt_db_id_matches(p->meta.db_id, w->db_id)) {
         if (ftruncate(w->fd, 0) != 0) return CBTREE_ERR_IO;
         w->prealloc_end = 0;
         w->valid_end = 0;
         w->stale_tail = false;
     }
-    return bt_wal_reset(w, page_size, new_salt, !p->opts.disable_sync);
+    return bt_wal_reset(w, page_size, new_salt, p->meta.db_id, !p->opts.disable_sync);
 }
 
 static CbtreeStatus pager_init_or_recover(BtPager *p, uint32_t explicit_page_size) {
@@ -4678,7 +4756,7 @@ static CbtreeStatus pager_init_or_recover(BtPager *p, uint32_t explicit_page_siz
             return CBTREE_ERR_IO;
         }
         bool has_wal = false;
-        CbtreeStatus wst = bt_wal_recover(p->wal, explicit_page_size, &has_wal);
+        CbtreeStatus wst = bt_wal_recover(p->wal, explicit_page_size, 0, &has_wal);
         if (wst != CBTREE_OK) return wst;
 
         if (has_wal && p->wal->index_count > 0) {
@@ -4707,6 +4785,7 @@ static CbtreeStatus pager_init_or_recover(BtPager *p, uint32_t explicit_page_siz
         p->meta.page_size = ps;
         p->meta.root_page_id = 0;
         p->meta.page_count = 1;
+        p->meta.db_id = bt_gen_db_id(0);
 
         uint8_t *raw = bt_alloc_aligned64(ps);
         if (!raw) return CBTREE_ERR_NOMEM;
@@ -4728,23 +4807,28 @@ static CbtreeStatus pager_init_or_recover(BtPager *p, uint32_t explicit_page_siz
     ssize_t rn = bt_pread_full(p->db_fd, meta_buf, CBTREE_META_ENCODED_SIZE, 0);
     BtMetaPage db_meta;
     bool db_meta_ok = false;
-    if (rn >= (ssize_t)CBTREE_META_ENCODED_SIZE) {
+    if (rn >= (ssize_t)CBTREE_META_LEGACY_SIZE) {
         if (bt_meta_decode(meta_buf, (size_t)rn, &db_meta) == CBTREE_OK) {
             db_meta_ok = true;
         }
     }
 
     uint32_t expected_ps = db_meta_ok ? db_meta.page_size : 0;
+    uint32_t expected_db_id = db_meta_ok ? db_meta.db_id : 0;
     bool has_wal = false;
-    CbtreeStatus wst = bt_wal_recover(p->wal, expected_ps, &has_wal);
+    CbtreeStatus wst = bt_wal_recover(p->wal, expected_ps, expected_db_id, &has_wal);
     if (wst != CBTREE_OK) return wst;
     wst = pager_recover_wal_pair(p, db_meta_ok ? &db_meta : NULL, expected_ps, &has_wal);
     if (wst != CBTREE_OK) return wst;
     const BtWAL *fz = p->wal_frozen;
-    /* An active WAL two epochs ahead without the frozen one in between: its writes depend on lost
-     * frames (the other WAL file is missing or damaged). */
-    if (db_meta_ok && has_wal && !fz && p->wal->salt == db_meta.checkpoint_epoch + 2) {
-        return CBTREE_ERR_CORRUPT_WAL;
+    bool wal_has_frames = has_wal && (p->wal->index_count > 0 || p->wal->logical_batch_count > 0 ||
+                                      (fz && (fz->index_count > 0 || fz->logical_batch_count > 0)));
+    /* An active WAL >= 2 epochs ahead without the frozen E+1 WAL in between (e.g., lost frozen WAL
+     * during background checkpoint, or a raw-copied older db file next to a later non-checkpointed
+     * WAL of the same db_id): refuse to overlay mismatched frames onto the older DB! */
+    if (db_meta_ok && has_wal && !fz && p->wal->salt >= db_meta.checkpoint_epoch + 2) {
+        if (wal_has_frames) return CBTREE_ERR_CORRUPT_WAL;
+        /* Empty WAL from another checkpointed epoch (salt >= E+2): fall through to reset/truncate. */
     }
 
     if (has_wal && (p->wal->index_count > 0 || (fz && fz->index_count > 0))) {
@@ -4778,6 +4862,7 @@ static CbtreeStatus pager_init_or_recover(BtPager *p, uint32_t explicit_page_siz
                      * background checkpoint ran): the db file's is authoritative. */
                     p->meta.checkpoint_epoch = db_meta.checkpoint_epoch;
                     p->meta.checkpoint_lsn = db_meta.checkpoint_lsn;
+                    if (p->meta.db_id == 0) p->meta.db_id = db_meta.db_id;
                 }
             } else {
                 free(buf);
@@ -4937,6 +5022,7 @@ static CbtreeStatus pager_recover_doublewrite(BtPager *p, bool read_only) {
     uint32_t ps = bt_get_u32(hdr + 8);
     uint32_t count = bt_get_u32(hdr + 12);
     uint64_t dw_epoch = bt_get_u64(hdr + 16);
+    uint32_t dw_db_id = bt_get_u32(hdr + 24);
     size_t entry_sz = 8U + (size_t)ps;
     size_t body_sz = (size_t)count * entry_sz;
     if (ps < CBTREE_MIN_PAGE_SIZE || ps > CBTREE_MAX_PAGE_SIZE ||
@@ -4946,12 +5032,13 @@ static CbtreeStatus pager_recover_doublewrite(BtPager *p, bool read_only) {
         return CBTREE_OK;
     }
 
-    /* Check epoch monotonicity: never replay a stale .dw from an already-completed checkpoint! */
+    /* Check DB identity and epoch monotonicity: never replay a foreign or stale .dw! */
     uint8_t meta_buf[CBTREE_META_ENCODED_SIZE];
     BtMetaPage db_meta;
-    if (bt_pread_full(p->db_fd, meta_buf, CBTREE_META_ENCODED_SIZE, 0) >= (ssize_t)CBTREE_META_ENCODED_SIZE &&
-        bt_meta_decode(meta_buf, CBTREE_META_ENCODED_SIZE, &db_meta) == CBTREE_OK &&
-        dw_epoch <= db_meta.checkpoint_epoch) {
+    ssize_t mrn = bt_pread_full(p->db_fd, meta_buf, CBTREE_META_ENCODED_SIZE, 0);
+    if (mrn >= (ssize_t)CBTREE_META_LEGACY_SIZE &&
+        bt_meta_decode(meta_buf, (size_t)mrn, &db_meta) == CBTREE_OK &&
+        (!bt_db_id_matches(db_meta.db_id, dw_db_id) || dw_epoch <= db_meta.checkpoint_epoch)) {
         close(dw_fd);
         if (!read_only) unlink(dw_path);
         if (!read_only) sync_parent_dir(dw_path);
@@ -6295,13 +6382,17 @@ typedef struct {
     int64_t packed;
 } CkptSrc;
 
-/* One checkpoint: the pages it flushes, then the meta page it writes. */
+/* One checkpoint: WALF-backed pages srcs[0..walf_count-1] followed by logical-dirty pages
+ * srcs[walf_count..count-1] (each sorted by page ID), then the meta page. */
 typedef struct {
     CkptSrc *srcs;
     size_t count;
+    size_t walf_count;
+    size_t logical_count;
     bool has_logical;
     BtMetaPage meta;
-    uint8_t *dw_buf; /* doublewrite file image (built when has_logical): also the source of the db writes */
+    uint8_t *dw_buf; /* logical-only doublewrite image (logical_count + 1 pages: L + new meta) */
+    size_t dw_size;
     bool wrote_dw;
     bool background;
 } CkptJob;
@@ -6373,11 +6464,13 @@ static CbtreeStatus checkpoint_collect_locked(BtPager *p, CkptJob *job) {
         srcs[u++] = srcs[k];
     }
     n = u;
+    size_t lcnt = 0;
     for (size_t k = 0; k < n; k++) {
         BtCacheNode *cn = logical_dirty_has(p, srcs[k].id) ? cache_find(&p->cache, srcs[k].id) : NULL;
         if (cn && cn->node) {
             srcs[k].node = cn->node;
             job->has_logical = true;
+            lcnt++;
             continue;
         }
         const BtWAL *w = pager_wal_lookup(p, srcs[k].id, &srcs[k].packed);
@@ -6387,8 +6480,27 @@ static CbtreeStatus checkpoint_collect_locked(BtPager *p, CkptJob *job) {
         }
         srcs[k].fd = w->fd;
     }
+    size_t wcnt = n - lcnt;
+    /* Partition stably into [WALF-backed W (sorted) | logical-dirty L (sorted)] so Phase 1 can
+     * flush W before Phase 2 persists the logical-only <db>.dw (Issue #24). */
+    if (wcnt > 0 && lcnt > 0) {
+        CkptSrc *part = malloc(n * sizeof(CkptSrc));
+        if (!part) {
+            free(srcs);
+            return CBTREE_ERR_NOMEM;
+        }
+        size_t wi = 0, li = wcnt;
+        for (size_t k = 0; k < n; k++) {
+            if (srcs[k].node) part[li++] = srcs[k];
+            else part[wi++] = srcs[k];
+        }
+        free(srcs);
+        srcs = part;
+    }
     job->srcs = srcs;
     job->count = n;
+    job->walf_count = wcnt;
+    job->logical_count = lcnt;
     return CBTREE_OK;
 }
 
@@ -6396,29 +6508,28 @@ static void checkpoint_dw_path(const BtPager *p, char *out, size_t cap) {
     snprintf(out, cap, "%s.dw", p->db_path);
 }
 
-/* Doublewrite protection whenever logical dirty pages exist (eliminates mid-checkpoint torn pages):
- * writes every page image plus the new meta to <db>.dw. Encodes cached nodes, so the caller keeps
- * them alive (write_mu or an EBR guard); the db writes then copy images from job->dw_buf. */
-static CbtreeStatus checkpoint_write_dw(BtPager *p, CkptJob *job) {
-    if (!job->has_logical || job->count == 0) return CBTREE_OK;
-    char dw_path[520];
-    checkpoint_dw_path(p, dw_path, sizeof(dw_path));
-    uint32_t total_dw_pages = (uint32_t)(job->count + 1);
+/* Encodes ONLY the logical-dirty pages (srcs[walf_count..count-1]) plus the new meta into
+ * job->dw_buf while caller pins the cached nodes (write_mu or EBR guard). Persisting <db>.dw
+ * happens later in checkpoint_flush() AFTER WALF-backed pages W are durable in <db> (Issue #24). */
+static CbtreeStatus checkpoint_build_dw_buf(BtPager *p, CkptJob *job) {
+    if (!job->has_logical || job->logical_count == 0) return CBTREE_OK;
+    uint32_t total_dw_pages = (uint32_t)(job->logical_count + 1);
     size_t entry_sz = 8U + (size_t)p->page_size;
     size_t body_sz = (size_t)total_dw_pages * entry_sz;
     uint8_t *dw_buf = malloc(32U + body_sz + 4U);
     if (!dw_buf) return CBTREE_ERR_NOMEM;
     uint8_t *body = dw_buf + 32U;
-    for (size_t k = 0; k < job->count; k++) {
+    const CkptSrc *lsrcs = job->srcs + job->walf_count;
+    for (size_t k = 0; k < job->logical_count; k++) {
         uint8_t *rec = body + k * entry_sz;
-        bt_put_u64(rec, job->srcs[k].id);
-        CbtreeStatus st = checkpoint_image(p, &job->srcs[k], rec + 8);
+        bt_put_u64(rec, lsrcs[k].id);
+        CbtreeStatus st = checkpoint_image(p, &lsrcs[k], rec + 8);
         if (st != CBTREE_OK) {
             free(dw_buf);
             return st;
         }
     }
-    uint8_t *meta_rec = body + job->count * entry_sz;
+    uint8_t *meta_rec = body + job->logical_count * entry_sz;
     bt_put_u64(meta_rec, CBTREE_META_PAGE_ID);
     bt_meta_encode(&job->meta, p->page_size, meta_rec + 8);
 
@@ -6427,15 +6538,23 @@ static CbtreeStatus checkpoint_write_dw(BtPager *p, CkptJob *job) {
     bt_put_u32(dw_buf + 8, p->page_size);
     bt_put_u32(dw_buf + 12, total_dw_pages);
     bt_put_u64(dw_buf + 16, job->meta.checkpoint_epoch);
+    bt_put_u32(dw_buf + 24, job->meta.db_id);
     bt_put_u32(dw_buf + 28, cbtree_crc32(dw_buf, 28));
     bt_put_u32(body + body_sz, cbtree_crc32(body, body_sz));
     job->dw_buf = dw_buf;
+    job->dw_size = 32U + body_sz + 4U;
+    return CBTREE_OK;
+}
 
+static CbtreeStatus checkpoint_persist_dw(BtPager *p, CkptJob *job) {
+    if (!job->dw_buf || job->dw_size == 0) return CBTREE_OK;
+    char dw_path[520];
+    checkpoint_dw_path(p, dw_path, sizeof(dw_path));
     int dw_fd = open(dw_path, O_CREAT | O_RDWR | O_TRUNC, 0644);
     if (dw_fd < 0) return CBTREE_ERR_IO;
     int dw_err = p->opts.disable_sync
-                     ? bt_pwrite_full(dw_fd, dw_buf, 32U + body_sz + 4U, 0)
-                     : bt_pwrite_dsync(dw_fd, dw_buf, 32U + body_sz + 4U, 0);
+                     ? bt_pwrite_full(dw_fd, job->dw_buf, job->dw_size, 0)
+                     : bt_pwrite_dsync(dw_fd, job->dw_buf, job->dw_size, 0);
     close(dw_fd);
     if (dw_err != 0) {
         if (!p->opts.disable_sync) wal_poison(p->wal);
@@ -6447,27 +6566,22 @@ static CbtreeStatus checkpoint_write_dw(BtPager *p, CkptJob *job) {
     return CBTREE_OK;
 }
 
-static CbtreeStatus checkpoint_page(const BtPager *p, const CkptJob *job, size_t k, uint8_t *out_buf) {
-    if (job->dw_buf) {
-        memcpy(out_buf, job->dw_buf + 32U + k * (8U + (size_t)p->page_size) + 8U, p->page_size);
+static CbtreeStatus checkpoint_range_page(const BtPager *p, const CkptJob *job, const CkptSrc *srcs,
+                                          size_t idx, bool from_dw, uint8_t *out_buf) {
+    if (from_dw) {
+        memcpy(out_buf, job->dw_buf + 32U + idx * (8U + (size_t)p->page_size) + 8U, p->page_size);
         return CBTREE_OK;
     }
-    return checkpoint_image(p, &job->srcs[k], out_buf);
+    return checkpoint_image(p, &srcs[idx], out_buf);
 }
 
-/* Writes the job's pages and then its meta page to the db file, without cache_mu: lock-free
- * readers keep loading pages meanwhile, and none of them can observe a page being overwritten,
- * since every page written here is served from a WAL index or pinned in the cache (logical-dirty)
- * until the job is published. */
-static CbtreeStatus checkpoint_flush(BtPager *p, const CkptJob *job) {
+/* Flushes one sorted slice `srcs[0..id_count-1]` to `p->db_fd` via io_uring or coalesced pwrite,
+ * then fdatasyncs `p->db_fd`. */
+static CbtreeStatus checkpoint_flush_range(BtPager *p, const CkptJob *job, const CkptSrc *srcs,
+                                           size_t id_count, bool from_dw, uint8_t *page_buf) {
+    if (id_count == 0) return CBTREE_OK;
     CbtreeStatus st = CBTREE_OK;
-    atomic_fetch_add_explicit(&p->src_seq, 1, memory_order_seq_cst); /* db pages get overwritten */
-    const CkptSrc *srcs = job->srcs;
-    size_t id_count = job->count;
-    uint8_t *page_buf = bt_alloc_aligned64(p->page_size);
-    if (!page_buf) return CBTREE_ERR_NOMEM;
 
-    /* Flush dirty pages via high-QD Linux io_uring when available, else coalesced pwrite. */
 #if CBTREE_HAVE_LINUX_NVME
     if (p->uring.ready && id_count >= 4) {
         const size_t max_batch = p->uring.entries > 2 ? (size_t)(p->uring.entries - 1) : 1;
@@ -6486,8 +6600,8 @@ static CbtreeStatus checkpoint_flush(BtPager *p, const CkptJob *job) {
                     size_t run = 0;
                     while (i + run < id_count && stage_idx + run < max_batch &&
                            srcs[i + run].id == start_id + run) {
-                        st = checkpoint_page(p, job, i + run,
-                                             stage + (stage_idx + run) * (size_t)p->page_size);
+                        st = checkpoint_range_page(p, job, srcs, i + run, from_dw,
+                                                   stage + (stage_idx + run) * (size_t)p->page_size);
                         if (st != CBTREE_OK) {
                             ok = false;
                             break;
@@ -6523,14 +6637,13 @@ static CbtreeStatus checkpoint_flush(BtPager *p, const CkptJob *job) {
                     wal_poison(p->wal); /* DB write failed (not a page-load error) */
                     st = CBTREE_ERR_IO;
                 }
-                goto out;
+                return st;
             }
-            goto checkpoint_data_written;
+            goto range_written;
         }
     }
 #endif
 
-    /* Coalesce contiguous dirty pages into large sequential writes for NVMe throughput. */
     {
         const size_t max_run = 64;
         uint8_t *batch_buf = bt_alloc_aligned64(max_run * (size_t)p->page_size);
@@ -6541,10 +6654,10 @@ static CbtreeStatus checkpoint_flush(BtPager *p, const CkptJob *job) {
             uint8_t *buf = batch_buf ? batch_buf : page_buf;
             size_t lim = batch_buf ? max_run : 1;
             while (i + run < id_count && run < lim && srcs[i + run].id == start_id + run) {
-                st = checkpoint_page(p, job, i + run, buf + run * (size_t)p->page_size);
+                st = checkpoint_range_page(p, job, srcs, i + run, from_dw, buf + run * (size_t)p->page_size);
                 if (st != CBTREE_OK) {
                     free(batch_buf);
-                    goto out;
+                    return st;
                 }
                 run++;
             }
@@ -6552,8 +6665,7 @@ static CbtreeStatus checkpoint_flush(BtPager *p, const CkptJob *job) {
             if (bt_pwrite_full(p->db_fd, buf, run * (size_t)p->page_size, offset) != 0) {
                 wal_poison(p->wal);
                 free(batch_buf);
-                st = CBTREE_ERR_IO;
-                goto out;
+                return CBTREE_ERR_IO;
             }
             i += run;
         }
@@ -6561,14 +6673,41 @@ static CbtreeStatus checkpoint_flush(BtPager *p, const CkptJob *job) {
     }
 
 #if CBTREE_HAVE_LINUX_NVME
-checkpoint_data_written:
+range_written:
 #endif
     if (!p->opts.disable_sync) {
         if (fdatasync(p->db_fd) != 0) {
             wal_poison(p->wal);
-            st = CBTREE_ERR_IO;
-            goto out;
+            return CBTREE_ERR_IO;
         }
+    }
+    return CBTREE_OK;
+}
+
+/* 4-phase crash-safe checkpoint flush (Issue #24 logical-only doublewrite):
+ *   Phase 1: Flush WALF-backed pages W to <db> + fdatasync (no <db>.dw exists yet; WALF frames
+ *            cover every page of W if a crash tears one, and L is untouched in <db>).
+ *   Phase 2: Persist logical-only <db>.dw (ONLY L + new meta) + fdatasync.
+ *   Phase 3: Flush logical-dirty pages L from job->dw_buf to <db> + fdatasync (on crash, <db>.dw
+ *            heals L + new meta while W is already durable from Phase 1).
+ *   Phase 4: Write new Meta Page to Page 0 (RWF_DSYNC). */
+static CbtreeStatus checkpoint_flush(BtPager *p, CkptJob *job) {
+    CbtreeStatus st = CBTREE_OK;
+    atomic_fetch_add_explicit(&p->src_seq, 1, memory_order_seq_cst); /* db pages get overwritten */
+    uint8_t *page_buf = bt_alloc_aligned64(p->page_size);
+    if (!page_buf) return CBTREE_ERR_NOMEM;
+
+    if (job->walf_count > 0) {
+        st = checkpoint_flush_range(p, job, job->srcs, job->walf_count, false, page_buf);
+        if (st != CBTREE_OK) goto out;
+        ckpt_test_hook(4); /* after Phase 1 (W durable in <db>, no <db>.dw yet) */
+    }
+    if (job->dw_buf) {
+        st = checkpoint_persist_dw(p, job);
+        if (st != CBTREE_OK) goto out;
+        ckpt_test_hook(5); /* after Phase 2 (logical-only <db>.dw durable, L not flushed yet) */
+        st = checkpoint_flush_range(p, job, job->srcs + job->walf_count, job->logical_count, true, page_buf);
+        if (st != CBTREE_OK) goto out;
     }
 
     if (job->background) ckpt_test_hook(2);
@@ -6670,7 +6809,7 @@ static CbtreeStatus bt_pager_checkpoint(BtPager *p) {
                                                                         : p->meta.checkpoint_epoch + 1;
     job.meta.checkpoint_lsn = job.meta.last_lsn;
 
-    st = checkpoint_write_dw(p, &job);
+    st = checkpoint_build_dw_buf(p, &job);
     if (st == CBTREE_OK) st = checkpoint_flush(p, &job);
     if (st != CBTREE_OK) goto out;
 
@@ -6683,14 +6822,14 @@ static CbtreeStatus bt_pager_checkpoint(BtPager *p) {
     logical_dirty_clear(p);
     cache_shrink_locked(p, NULL); /* all pages are clean now: drop any No-Steal over-commit */
     atomic_fetch_add_explicit(&p->src_seq, 1, memory_order_seq_cst); /* WAL offsets get reused */
-    wal_reset_mem(p->wal, p->page_size, job.meta.checkpoint_epoch + 1);
+    wal_reset_mem(p->wal, p->page_size, job.meta.checkpoint_epoch + 1, job.meta.db_id);
     if (fz) {
         wal_clear_mem(fz);
         __atomic_store_n(&p->wal_frozen, (BtWAL *)NULL, __ATOMIC_RELEASE);
     }
     cache_unlock(p);
 
-    st = wal_reset_file(p->wal, p->page_size, job.meta.checkpoint_epoch + 1, !p->opts.disable_sync);
+    st = wal_reset_file(p->wal, p->page_size, job.meta.checkpoint_epoch + 1, job.meta.db_id, !p->opts.disable_sync);
     if (st != CBTREE_OK) wal_poison(p->wal); /* in-memory WAL already reset: fail-stop */
     checkpoint_finish(p, &job);
     if (fz) pager_recycle_spare(p);
@@ -6722,7 +6861,7 @@ static CbtreeStatus pager_rotate_wal_locked(BtPager *p, CkptJob *job) {
     /* A spare header with the next salt must not outlive a failed rotation (a later in-place reset
      * would give two files the same salt): any failure from here on is fail-stop. */
     uint8_t hdr[CBTREE_WAL_HEADER_SIZE];
-    encode_wal_header(hdr, p->page_size, new_salt);
+    encode_wal_header(hdr, p->page_size, new_salt, p->meta.db_id);
     if (bt_pwrite_full(b->fd, hdr, CBTREE_WAL_HEADER_SIZE, 0) != 0 ||
         (!p->opts.disable_sync && fdatasync(b->fd) != 0)) {
         wal_poison(a);
@@ -6746,7 +6885,7 @@ static CbtreeStatus pager_rotate_wal_locked(BtPager *p, CkptJob *job) {
         cache_lock(p);
         logical_dirty_freeze(p);
         wal_swap_files(a, b);
-        wal_reset_mem(a, p->page_size, new_salt);
+        wal_reset_mem(a, p->page_size, new_salt, p->meta.db_id);
         a->last_lsn = b->last_lsn;
         __atomic_store_n(&p->wal_frozen, b, __ATOMIC_RELEASE);
         cache_unlock(p);
@@ -6831,8 +6970,9 @@ static CbtreeStatus bt_pager_checkpoint_background(BtPager *p) {
 
     ckpt_test_hook(1);
     /* Frozen logical-dirty nodes may be replaced (and retired) by writers from now on: encode
-     * them into the doublewrite image while the guard keeps them alive. */
-    st = checkpoint_write_dw(p, &job);
+     * ONLY those logical-dirty nodes into job.dw_buf while the guard keeps them alive, then exit
+     * EBR immediately; checkpoint_flush() flushes WALF pages first before persisting <db>.dw. */
+    st = checkpoint_build_dw_buf(p, &job);
     bt_ebr_exit(&p->ebr, ebr_slot);
     if (st == CBTREE_OK) st = checkpoint_flush(p, &job);
     if (st == CBTREE_OK) {
@@ -13805,7 +13945,8 @@ CbtreeStatus cbtree_iter_prev(CbtreeIter *it) {
 /* ==================== Online Backup & Compaction ==================== */
 
 /* Copies `len` bytes of `src_fd` into a fresh `dst_path` (via `<dst_path>.tmp` + fdatasync + rename). */
-static CbtreeStatus backup_copy_file(int src_fd, size_t len, const char *dst_path) {
+static CbtreeStatus backup_copy_file_meta(int src_fd, size_t len, const char *dst_path,
+                                          const BtMetaPage *override_meta, uint32_t page_size) {
     char tmp_path[560];
     int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", dst_path);
     if (n < 0 || (size_t)n >= sizeof(tmp_path)) return CBTREE_ERR_INVALID_ARG;
@@ -13825,8 +13966,16 @@ static CbtreeStatus backup_copy_file(int src_fd, size_t len, const char *dst_pat
     size_t off = 0;
     while (off < len) {
         size_t take = (len - off) < chunk ? (len - off) : chunk;
-        if (bt_pread_full(src_fd, buf, take, (off_t)off) != (ssize_t)take ||
-            bt_pwrite_full(out_fd, buf, take, (off_t)off) != 0) {
+        if (bt_pread_full(src_fd, buf, take, (off_t)off) != (ssize_t)take) {
+            st = CBTREE_ERR_IO;
+            break;
+        }
+        if (off == 0 && override_meta && take >= (size_t)page_size) {
+            /* Stamp a fresh DB identity into Page 0 so restoring this backup next to a later
+             * non-checkpointed WAL from the original DB can never overlay mismatched frames. */
+            bt_meta_encode(override_meta, page_size, buf);
+        }
+        if (bt_pwrite_full(out_fd, buf, take, (off_t)off) != 0) {
             st = CBTREE_ERR_IO;
             break;
         }
@@ -13839,6 +13988,10 @@ static CbtreeStatus backup_copy_file(int src_fd, size_t len, const char *dst_pat
     if (st == CBTREE_OK && rename(tmp_path, dst_path) != 0) st = CBTREE_ERR_IO;
     if (st != CBTREE_OK) unlink(tmp_path);
     return st;
+}
+
+static CbtreeStatus backup_copy_file(int src_fd, size_t len, const char *dst_path) {
+    return backup_copy_file_meta(src_fd, len, dst_path, NULL, 0);
 }
 
 CbtreeStatus cbtree_backup(CbtreeDB *db, const char *dst_path) {
@@ -13869,7 +14022,14 @@ CbtreeStatus cbtree_backup(CbtreeDB *db, const char *dst_path) {
     unlink(dst_dw);
 
     size_t total = (size_t)(p->meta.page_count * (uint64_t)p->page_size);
-    CbtreeStatus st = backup_copy_file(p->db_fd, total, dst_path);
+    CbtreeStatus st;
+    if (!p->opts.read_only) {
+        BtMetaPage bak_meta = p->meta;
+        bak_meta.db_id = bt_gen_db_id(p->meta.db_id);
+        st = backup_copy_file_meta(p->db_fd, total, dst_path, &bak_meta, p->page_size);
+    } else {
+        st = backup_copy_file(p->db_fd, total, dst_path);
+    }
 
     /* A read-only handle cannot checkpoint: committed data may live only in the WAL (shared flock
      * excludes writers, so DB file + WAL form a consistent pair). Copy the WAL alongside. */
@@ -14045,7 +14205,7 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
     atomic_store_explicit(&p->ckpt_lsn, new_meta.checkpoint_lsn, memory_order_relaxed);
     pager_remap_db_locked(p);
     atomic_fetch_add_explicit(&p->src_seq, 1, memory_order_seq_cst); /* new file, reset WAL */
-    st = bt_wal_reset(p->wal, p->page_size, p->meta.checkpoint_epoch + 1, !p->opts.disable_sync);
+    st = bt_wal_reset(p->wal, p->page_size, p->meta.checkpoint_epoch + 1, p->meta.db_id, !p->opts.disable_sync);
     if (st != CBTREE_OK) wal_poison(p->wal); /* compacted DB already replaced db_path: fail-stop */
     /* Readers that hit a stale generation detect it under cache_mu, i.e. after this bump, so they
      * re-descend from the new root instead of reporting corruption. */
