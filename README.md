@@ -82,13 +82,13 @@ Comparison against [`XiangpengHao/bbtree`](https://github.com/XiangpengHao/bbtre
 ## Key Features
 
 - **Single-File Amalgamated C11 Library:** Drop `cbtree.h` and `cbtree.c` into any C/C++ project, or link `libcbtree.a` / `libcbtree.so` (53 exported `cbtree_*` symbols, zero third-party dependencies).
-- **Rich Ergonomic KV API:** Pull-based bidirectional iterators (`CbtreeIter`: `Seek`/`Next`/`Prev`), mixed atomic `CbtreeWriteBatch` (`PUT` + `DELETE` in one compact Logical WAL frame), `cbtree_get_batch()` (optimistic read-through with `mmap`, or QD=64 Linux `io_uring` cold-read waves with `disable_mmap`), cross-process `flock()` safety + `read_only` mode, `cbtree_exists()`, `cbtree_sync()`, `cbtree_try_begin()`, online `cbtree_backup()`, and online `cbtree_compact()`.
-- **Cache-Conscious & SIMD-Accelerated:** 128B (2-cacheline) `BtNode`, 4B per-node prefix-stripped `key_prefixes[]` (16 keys/cacheline), slot-only flat leaf slabs (`BtLeafSlot` over interleaved `[key][val]` arenas with single-`memcpy` encode/decode), AVX2 8-way scan (`n <= 64`), and branchless `cmov` binary search (`n > 64`).
+- **Rich Ergonomic KV API:** Pull-based bidirectional iterators (`CbtreeIter`: `Seek`/`Next`/`Prev`), mixed atomic `CbtreeWriteBatch` (`PUT` + `DELETE` in one compact Logical WAL frame), `cbtree_get_batch()` (optimistic read-through with `mmap`, or QD=64 Linux `io_uring` cold-read waves with `disable_mmap`), `cbtree_get_batch_visit()` (16-cursor interleaved zero-copy batch read), cross-process `flock()` safety + `read_only` mode, `cbtree_exists()`, `cbtree_sync()`, `cbtree_try_begin()`, online `cbtree_backup()`, and online `cbtree_compact()`.
+- **Cache-Conscious & SIMD-Accelerated:** 128B (2-cacheline) `BtNode`, 4B per-node prefix-stripped `key_prefixes[]` (16 keys/cacheline), slot-only flat leaf slabs (`BtLeafSlot` over interleaved `[key][val]` arenas with single-`memcpy` encode/decode), AVX2 8-way scan (`n <= 64`), and two-level branch-free AVX2 search (`n > 64`).
 - **Lock-Free Multi-Core Reads & Optimistic Read-Through:** Atomic pointer swizzling (internal children + leaf `swizzled_next`), high-water 3-Epoch Memory Reclamation (`BtEbr`), TinyLFU admission filter + `cache_seq` seqlock optimistic misses (point reads, internal descents, scans, bidirectional iterators, and batch gets read through uncached pages without locking `cache_mu` or thrashing the cache), and lock-free contiguous overflow runs (up to 64 pages per `pread`, values up to 1 GiB).
 - **Zero-Data-Loss NVMe Persistence & Flat-Combining Writes:** Physical (`WALF`) + compact 59B/entry Logical (`WALL`) WAL, Doublewrite (`<db>.dw`) torn-page guard, flat-combining of contended `cbtree_put()` calls (durable and `--no-sync`, across both physical and logical WAL modes), adaptive Group Commit, `pwritev2(RWF_DSYNC)`, compact used-byte CRC32 with PCLMULQDQ / table-driven GF(2) zero-extension and derived WAL frame CRCs, and native Linux `io_uring` (QD=64) checkpointing & cold reads.
 - **Preallocated WAL by Default:** On Linux, the WAL grows in zero-filled 4 MiB chunks via `fallocate`, so durable `fdatasync` flushes data only with no ext4 `jbd2` `i_size` journal commit (~4x durable write throughput over an appending WAL). Pass `CBTREE_WAL_PREALLOC_NONE` to opt out.
 - **Background Checkpointer:** Automatic checkpoints run on a per-handle background thread. The WAL rotates between `<db>.wal` and `<db>.wal-old` (distinguished on recovery by salt), so writers keep committing while the frozen WAL flushes; `write_mu` is held only for the rotation itself. `cbtree_checkpoint()` remains synchronous, and `disable_background_checkpoint` restores inline auto-checkpoints.
-- **Verified Correctness:** 68 unit/crash/concurrency tests (ASan+UBSan & TSan), 5 chaos fault-injection suites (real `SIGKILL` storm, WAL bit-flip/truncation, Doublewrite crash, 13-thread eviction storm, 5,000-step differential fuzz), and 19 Lean 4 machine-checked theorems (0 `sorry`).
+- **Verified Correctness:** 70 unit/crash/concurrency tests (ASan+UBSan & TSan), 5 chaos fault-injection suites (real `SIGKILL` storm, WAL bit-flip/truncation, Doublewrite crash, 13-thread eviction storm, 5,000-step differential fuzz), and 19 Lean 4 machine-checked theorems (0 `sorry`).
 
 ---
 
@@ -97,8 +97,8 @@ Comparison against [`XiangpengHao/bbtree`](https://github.com/XiangpengHao/bbtre
 ```bash
 make             # builds libcbtree.a and libcbtree.so
 make server      # builds cbtree-redis (RESP2 server example)
-make test        # 68 unit/crash/concurrency tests under ASan + UBSan
-make test-tsan   # 68 tests under ThreadSanitizer (0 data races)
+make test        # 70 unit/crash/concurrency tests under ASan + UBSan
+make test-tsan   # 70 tests under ThreadSanitizer (0 data races)
 make chaos       # 5 chaos fault-injection suites under ASan + UBSan
 make chaos-tsan  # 5 chaos suites under ThreadSanitizer (0 data races)
 make bench       # builds and runs bench_cbtree

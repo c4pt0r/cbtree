@@ -11864,7 +11864,8 @@ enum {
     GV_PENDING = 0,
     GV_FOUND,
     GV_ABSENT,
-    GV_FALLBACK, /* off the cached fast path: answered by cbtree_get */
+    GV_OVERFLOW, /* cached leaf hit an overflow stub: read chain directly under existing EBR guard */
+    GV_FALLBACK, /* off the cached fast path: answered by cbtree_get_into / cbtree_get */
 };
 
 enum {
@@ -11914,7 +11915,7 @@ static inline void gv_prefetch_node(const BtNode *n) {
 /* Advances one lookup by one stage. Returns true when the key's result is final. Mirrors the
  * cached path of descend_point_read() + bt_node_find_leaf_slot(), split at each dependent load. */
 static inline bool gv_step(BtGvCursor *c, const uint8_t *key, size_t kl,
-                           const uint8_t **out_val, uint32_t *out_len, uint8_t *out_state) {
+                           const uint8_t **out_val, const BtNode **out_leaf, uint32_t *out_len, uint8_t *out_state) {
     const BtNode *n = c->n;
     switch (c->stage) {
     case GV_ST_NODE: {
@@ -11975,7 +11976,9 @@ static inline bool gv_step(BtGvCursor *c, const uint8_t *key, size_t kl,
                 return true;
             }
             if (CBTREE_UNLIKELY(bt_val_is_overflow(sl.raw_vlen))) {
-                *out_state = GV_FALLBACK;
+                *out_val = n->arena + sl.v_off;
+                *out_leaf = n;
+                *out_state = GV_OVERFLOW;
                 return true;
             }
             *out_val = n->arena + sl.v_off;
@@ -12008,7 +12011,9 @@ static inline bool gv_step(BtGvCursor *c, const uint8_t *key, size_t kl,
             return true;
         }
         if (CBTREE_UNLIKELY(bt_val_is_overflow(sl.raw_vlen))) {
-            *out_state = GV_FALLBACK;
+            *out_val = n->arena + sl.v_off;
+            *out_leaf = n;
+            *out_state = GV_OVERFLOW;
             return true;
         }
         *out_val = n->arena + sl.v_off;
@@ -12032,26 +12037,51 @@ static inline bool gv_start(BtPager *p, BtGvCursor *c, const void *const *keys, 
     return true;
 }
 
+/* Cold path of gv_emit(): reads overflow chains directly from the already-pinned leaf into a
+ * 4 KiB stack buffer (zero second descent, zero malloc/free for <= 4 KiB values), and handles
+ * uncached/retry fallbacks via cbtree_get_into / cbtree_get. */
+static CBTREE_NOINLINE void gv_emit_slow(CbtreeDB *db, const void *key, size_t klen, size_t out_idx,
+                                         const uint8_t *stub, const BtNode *leaf, uint8_t st_code,
+                                         CbtreeGetVisitFn fn, void *ud) {
+    alignas(64) uint8_t stack_buf[4096];
+    if (st_code == GV_OVERFLOW) {
+        ReadCtx rctx = {.pager = db->pager, .ts = NULL};
+        size_t vl = 0;
+        CbtreeStatus st = read_overflow_into(&rctx, stub, leaf, stack_buf, sizeof(stack_buf), &vl);
+        if (CBTREE_LIKELY(st == CBTREE_OK)) {
+            fn(ud, out_idx, CBTREE_OK, stack_buf, vl);
+            return;
+        }
+    }
+    size_t vl = 0;
+    CbtreeStatus st = cbtree_get_into(db, key, klen, stack_buf, sizeof(stack_buf), &vl);
+    if (CBTREE_LIKELY(st != CBTREE_ERR_BUFFER_TOO_SMALL)) {
+        fn(ud, out_idx, st, st == CBTREE_OK ? stack_buf : NULL, st == CBTREE_OK ? vl : 0);
+        return;
+    }
+    uint8_t *v = NULL;
+    st = cbtree_get(db, key, klen, &v, &vl);
+    fn(ud, out_idx, st, st == CBTREE_OK ? v : NULL, st == CBTREE_OK ? vl : 0);
+    free(v);
+}
+
 /* Hands key `i`'s answer to `fn`; the caller's EBR guard pins the node `vals[i]` points into. */
 static inline void gv_emit(CbtreeDB *db, const void *const *keys, const size_t *key_lens, size_t base, size_t i,
-                           const uint8_t *const *vals, const uint32_t *lens, const uint8_t *state,
-                           CbtreeGetVisitFn fn, void *ud) {
+                           const uint8_t *const *vals, const BtNode *const *leaves, const uint32_t *lens,
+                           const uint8_t *state, CbtreeGetVisitFn fn, void *ud) {
     if (CBTREE_LIKELY(state[i] == GV_FOUND)) {
         fn(ud, base + i, CBTREE_OK, vals[i], lens[i]);
     } else if (state[i] == GV_ABSENT) {
         fn(ud, base + i, CBTREE_ERR_NOT_FOUND, NULL, 0);
     } else {
-        uint8_t *v = NULL;
-        size_t vl = 0;
-        CbtreeStatus st = cbtree_get(db, keys[i], key_lens[i], &v, &vl);
-        fn(ud, base + i, st, st == CBTREE_OK ? v : NULL, st == CBTREE_OK ? vl : 0);
-        free(v);
+        gv_emit_slow(db, keys[i], key_lens[i], base + i, vals[i], leaves[i], state[i], fn, ud);
     }
 }
 
 static void get_visit_chunk(CbtreeDB *db, const void *const *keys, const size_t *key_lens,
                             size_t base, size_t count, CbtreeGetVisitFn fn, void *ud) {
     const uint8_t *vals[CBTREE_GV_CHUNK];
+    const BtNode *leaves[CBTREE_GV_CHUNK];
     uint32_t lens[CBTREE_GV_CHUNK];
     uint8_t state[CBTREE_GV_CHUNK];
     BtGvCursor win[CBTREE_GV_WINDOW];
@@ -12062,6 +12092,8 @@ static void get_visit_chunk(CbtreeDB *db, const void *const *keys, const size_t 
     size_t next = 0, active = 0, emitted = 0;
     for (size_t i = 0; i < count; i++) {
         state[i] = (!keys[i] || key_lens[i] == 0) ? GV_FALLBACK : GV_PENDING;
+        vals[i] = NULL;
+        leaves[i] = NULL;
     }
     /* Fill the window. Each lookup loads the current root when it starts, like a point read. */
     while (active < CBTREE_GV_WINDOW && next < count) {
@@ -12072,13 +12104,14 @@ static void get_visit_chunk(CbtreeDB *db, const void *const *keys, const size_t 
         for (size_t w = 0; w < active;) {
             BtGvCursor *c = &win[w];
             size_t ki = c->key_idx;
-            if (!gv_step(c, (const uint8_t *)keys[ki], key_lens[ki], &vals[ki], &lens[ki], &state[ki])) {
+            if (!gv_step(c, (const uint8_t *)keys[ki], key_lens[ki],
+                         &vals[ki], &leaves[ki], &lens[ki], &state[ki])) {
                 w++;
                 continue;
             }
             /* Answer the completed prefix now, while its value lines are still in L1. */
             while (emitted < next && state[emitted] != GV_PENDING) {
-                gv_emit(db, keys, key_lens, base, emitted++, vals, lens, state, fn, ud);
+                gv_emit(db, keys, key_lens, base, emitted++, vals, leaves, lens, state, fn, ud);
             }
             /* Done: refill this window slot with the next pending key, or shrink the window. */
             bool refilled = false;
@@ -12092,7 +12125,7 @@ static void get_visit_chunk(CbtreeDB *db, const void *const *keys, const size_t 
     }
 
     /* Whatever is left (all answered by now) in key order. */
-    while (emitted < count) gv_emit(db, keys, key_lens, base, emitted++, vals, lens, state, fn, ud);
+    while (emitted < count) gv_emit(db, keys, key_lens, base, emitted++, vals, leaves, lens, state, fn, ud);
     bt_ebr_exit(&p->ebr, slot);
 }
 
