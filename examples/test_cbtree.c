@@ -5656,6 +5656,125 @@ static void test_issue24_logical_only_doublewrite_and_crash_points(void) {
     tests_run++;
 }
 
+static int64_t test_wal_end(CbtreeDB *db) {
+    CbtreeWALInfo wi;
+    ASSERT_OK(cbtree_wal_info(db, &wi));
+    int64_t end = wi.valid_end_offset;
+    cbtree_wal_info_free(&wi);
+    return end;
+}
+
+/* Reject val == NULL with val_len > 0 across all write APIs (batch_put, put, put_batch, tx_put)
+ * with no state or WAL change, while keeping (NULL, 0) valid for empty values. */
+static void test_null_value_nonzero_len_rejected(void) {
+    char path[512];
+    make_temp_db_path(path, sizeof(path), "null_val_nonzero_len");
+
+    CbtreeOptions o = cbtree_options_default();
+    o.disable_background_checkpoint = true;
+    o.auto_checkpoint_frames = -1;
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &o, &db));
+    ASSERT_OK(cbtree_put(db, "seed", 4, "keep", 4));
+
+    uint8_t *v = NULL;
+    size_t n = 0;
+
+    /* 1. batch_put: must reject (NULL, >0) without aliasing the following op's bytes. */
+    CbtreeWriteBatch *b = cbtree_batch_new();
+    ASSERT_TRUE(b != NULL);
+    CbtreeStatus st = cbtree_batch_put(b, "k1", 2, NULL, 5);
+    size_t bcnt = cbtree_batch_count(b);
+    ASSERT_OK(cbtree_batch_put(b, "k2", 2, "SECRET", 6));
+    ASSERT_OK(cbtree_batch_commit(db, b));
+    cbtree_batch_free(b);
+    CbtreeStatus g = cbtree_get(db, "k1", 2, &v, &n);
+    if (g == CBTREE_OK) {
+        fprintf(stderr, "batch_put leaked k1=\"%.*s\"\n", (int)n, (char *)v);
+        free(v);
+    }
+    ASSERT_TRUE(st == CBTREE_ERR_INVALID_ARG && bcnt == 0 && g == CBTREE_ERR_NOT_FOUND);
+    ASSERT_OK(cbtree_get(db, "k2", 2, &v, &n));
+    ASSERT_TRUE(n == 6 && memcmp(v, "SECRET", 6) == 0);
+    free(v);
+
+    /* 2. All four write APIs reject (NULL, >0) atomically and write no WAL. */
+    ASSERT_OK(cbtree_checkpoint(db));
+    CbtreeStats s0, s1;
+    ASSERT_OK(cbtree_stats(db, &s0));
+    int64_t w0 = test_wal_end(db);
+
+    b = cbtree_batch_new();
+    ASSERT_TRUE(b != NULL);
+    ASSERT_TRUE(cbtree_batch_put(b, "k1", 2, NULL, 5) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_batch_count(b) == 0);
+    ASSERT_OK(cbtree_batch_commit(db, b));
+    cbtree_batch_free(b);
+
+    ASSERT_TRUE(cbtree_put(db, "k1", 2, NULL, 5) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_put(db, "seed", 4, NULL, 5) == CBTREE_ERR_INVALID_ARG);
+
+    const void *bk[] = {"ok0", "ok1", "k1", "ok3"}, *bv[] = {"v0", "v1", NULL, "v3"};
+    size_t bkl[] = {3, 3, 2, 3}, bvl[] = {2, 2, 5, 2};
+    ASSERT_TRUE(cbtree_put_batch(db, bk, bkl, bv, bvl, 4) == CBTREE_ERR_INVALID_ARG);
+
+    CbtreeTx *tx = NULL;
+    ASSERT_OK(cbtree_begin(db, &tx));
+    ASSERT_TRUE(cbtree_tx_put(tx, "k1", 2, NULL, 5) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_OK(cbtree_tx_commit(tx));
+
+    ASSERT_OK(cbtree_stats(db, &s1));
+    ASSERT_TRUE(s1.entry_count == s0.entry_count && s1.last_lsn == s0.last_lsn &&
+                test_wal_end(db) == w0);
+    ASSERT_TRUE(cbtree_get(db, "k1", 2, &v, &n) == CBTREE_ERR_NOT_FOUND);
+    ASSERT_TRUE(cbtree_get(db, "ok0", 3, &v, &n) == CBTREE_ERR_NOT_FOUND);
+    ASSERT_OK(cbtree_get(db, "seed", 4, &v, &n));
+    ASSERT_TRUE(n == 4 && memcmp(v, "keep", 4) == 0);
+    free(v);
+
+    /* 3. Rejected tx_put leaves the transaction usable for surrounding writes. */
+    ASSERT_OK(cbtree_begin(db, &tx));
+    ASSERT_OK(cbtree_tx_put(tx, "before", 6, "1", 1));
+    ASSERT_TRUE(cbtree_tx_put(tx, "k1", 2, NULL, 5) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_OK(cbtree_tx_put(tx, "after", 5, "2", 1));
+    ASSERT_OK(cbtree_tx_commit(tx));
+    ASSERT_TRUE(cbtree_get(db, "k1", 2, &v, &n) == CBTREE_ERR_NOT_FOUND);
+    ASSERT_OK(cbtree_get(db, "before", 6, &v, &n));
+    ASSERT_TRUE(n == 1 && v[0] == '1');
+    free(v);
+    ASSERT_OK(cbtree_get(db, "after", 5, &v, &n));
+    ASSERT_TRUE(n == 1 && v[0] == '2');
+    free(v);
+
+    /* 4. (NULL, 0) remains valid for empty values across all four write APIs. */
+    ASSERT_OK(cbtree_put(db, "e_put", 5, NULL, 0));
+    const void *ek[] = {"e_pb0", "e_pb1", "e_pb2", "e_pb3"}, *ev[] = {NULL, "x", NULL, "y"};
+    size_t ekl[] = {5, 5, 5, 5}, evl[] = {0, 1, 0, 1};
+    ASSERT_OK(cbtree_put_batch(db, ek, ekl, ev, evl, 4));
+    ASSERT_OK(cbtree_begin(db, &tx));
+    ASSERT_OK(cbtree_tx_put(tx, "e_tx", 4, NULL, 0));
+    ASSERT_OK(cbtree_tx_commit(tx));
+    b = cbtree_batch_new();
+    ASSERT_TRUE(b != NULL);
+    ASSERT_OK(cbtree_batch_put(b, "e_bp", 4, NULL, 0));
+    ASSERT_OK(cbtree_batch_commit(db, b));
+    cbtree_batch_free(b);
+
+    verify_db(db, "null_val");
+    ASSERT_OK(cbtree_close(db));
+    ASSERT_OK(cbtree_open(path, &o, &db));
+    ASSERT_TRUE(cbtree_get(db, "k1", 2, &v, &n) == CBTREE_ERR_NOT_FOUND);
+    static const char *empty_keys[] = {"e_put", "e_pb0", "e_pb2", "e_tx", "e_bp"};
+    for (size_t i = 0; i < sizeof(empty_keys) / sizeof(empty_keys[0]); i++) {
+        ASSERT_OK(cbtree_get(db, empty_keys[i], strlen(empty_keys[i]), &v, &n));
+        ASSERT_TRUE(v != NULL && n == 0 && v[0] == '\0');
+        free(v);
+    }
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
 int main(void) {
     test_crc32_pclmul_matches_reference();
     test_basic_crud_and_validation();
@@ -5729,6 +5848,7 @@ int main(void) {
     test_overflow_mmap_optimistic_and_free_reuse();
     test_issue31_restore_backup_next_to_uncheckpointed_wal();
     test_issue24_logical_only_doublewrite_and_crash_points();
+    test_null_value_nonzero_len_rejected();
 
     printf("ALL %d CBTREE LIBRARY TESTS PASSED!\n", tests_run);
     return 0;
