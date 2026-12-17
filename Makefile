@@ -12,18 +12,24 @@ endif
 ifeq ($(UNAME_S),Linux)
 TSAN_RUN  := setarch $$(uname -m) -R
 SHARED_FL := -shared
-else
+PLAT_DEFS := -D_POSIX_C_SOURCE=200809L
+else ifeq ($(UNAME_S),Darwin)
 TSAN_RUN  :=
 SHARED_FL := -dynamiclib
+PLAT_DEFS := -D_DARWIN_C_SOURCE -D_POSIX_C_SOURCE=200809L
+else
+TSAN_RUN  :=
+SHARED_FL := -shared
+PLAT_DEFS := -D_POSIX_C_SOURCE=200809L
 endif
 
-CFLAGS    := -std=c11 -Wall -Wextra -Werror -O3 -march=native -pthread -fPIC -D_POSIX_C_SOURCE=200809L -I.
-SANFLAGS  := -std=c11 -Wall -Wextra -Werror -g -O1 $(SIMD_SAN) -pthread -fsanitize=address,undefined -D_POSIX_C_SOURCE=200809L -I.
-TSANFLAGS := -std=c11 -Wall -Wextra -Werror -g -O1 $(SIMD_SAN) -pthread -fsanitize=thread -D_POSIX_C_SOURCE=200809L -I.
-FAULTFLAGS:= -std=c11 -Wall -Wextra -Werror -g -O1 $(SIMD_SAN) -pthread -D_POSIX_C_SOURCE=200809L -I. \
+CFLAGS    := -std=c11 -Wall -Wextra -Werror -O3 -march=native -pthread -fPIC $(PLAT_DEFS) -I.
+SANFLAGS  := -std=c11 -Wall -Wextra -Werror -g -O1 $(SIMD_SAN) -pthread -fsanitize=address,undefined $(PLAT_DEFS) -I.
+TSANFLAGS := -std=c11 -Wall -Wextra -Werror -g -O1 $(SIMD_SAN) -pthread -fsanitize=thread $(PLAT_DEFS) -I.
+FAULTFLAGS:= -std=c11 -Wall -Wextra -Werror -g -O1 $(SIMD_SAN) -pthread $(PLAT_DEFS) -I. \
              -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=posix_memalign \
              -Wl,--wrap=pwrite -Wl,--wrap=pwritev2 -Wl,--wrap=fdatasync -Wl,--wrap=fsync
-FUZZFLAGS := -std=c11 -Wall -Wextra -Werror -g -O1 $(SIMD_SAN) -pthread -fsanitize=fuzzer,address,undefined -D_POSIX_C_SOURCE=200809L -I.
+FUZZFLAGS := -std=c11 -Wall -Wextra -Werror -g -O1 $(SIMD_SAN) -pthread -fsanitize=fuzzer,address,undefined $(PLAT_DEFS) -I.
 FUZZ_SECONDS ?= 15
 
 STATIC_LIB := libcbtree.a
@@ -83,18 +89,23 @@ $(REDIS_BIN): $(STATIC_LIB) cbtree.h examples/redis_server.c
 	$(CC) $(CFLAGS) examples/redis_server.c $(STATIC_LIB) -o $(REDIS_BIN)
 
 test: $(TEST_BIN)
+	mkdir -p /tmp/opencode
 	./$(TEST_BIN)
 
 test-tsan: $(TSAN_BIN)
+	mkdir -p /tmp/opencode
 	$(TSAN_RUN) ./$(TSAN_BIN)
 
 chaos: $(CHAOS_BIN)
+	mkdir -p /tmp/opencode
 	./$(CHAOS_BIN)
 
 chaos-tsan: $(CHAOS_TSAN)
+	mkdir -p /tmp/opencode
 	$(TSAN_RUN) ./$(CHAOS_TSAN)
 
 fault: $(FAULT_BIN)
+	mkdir -p /tmp/opencode
 	./$(FAULT_BIN)
 
 fuzz: $(FUZZ_DEC) $(FUZZ_API)
@@ -105,6 +116,7 @@ fuzz-smoke: $(FUZZ_DEC) $(FUZZ_API)
 	./$(FUZZ_API) -max_total_time=$(FUZZ_SECONDS) -max_len=512
 
 bench: $(BENCH_BIN)
+	mkdir -p /tmp/opencode
 	./$(BENCH_BIN)
 
 proof:

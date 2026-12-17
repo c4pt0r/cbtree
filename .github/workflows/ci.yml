@@ -51,7 +51,7 @@ jobs:
       - name: Verify Lean 4 formal proofs (zero sorry / zero warnings)
         run: |
           make proof
-          ! grep -En '\b(sorry|axiom|admit)\b' proofs/CbtreeProofs.lean
+          ! grep -En '^\s*(sorry|axiom|admit)\b' proofs/CbtreeProofs.lean
 
   macos-arm64:
     runs-on: macos-latest

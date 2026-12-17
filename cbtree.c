@@ -19,6 +19,9 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -11706,6 +11709,7 @@ static CbtreeStatus get_batch_chunk(CbtreeDB *db,
 
                 /* Issue disk/WAL reads in parallel via thread-local Linux io_uring QD=64 when >= 2 I/O misses! */
                 bool did_uring = false;
+                (void)uring_cnt;
 #if CBTREE_HAVE_LINUX_NVME
                 if (uring_cnt >= 2 && tls) {
                     if (!tls->ring_tried) {

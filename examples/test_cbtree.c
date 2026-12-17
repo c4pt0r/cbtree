@@ -74,6 +74,7 @@ static void verify_db(CbtreeDB *db, const char *ctx) {
 }
 
 static void make_temp_db_path(char *out, size_t out_len, const char *name) {
+    (void)mkdir("/tmp/opencode", 0755);
     snprintf(out, out_len, "/tmp/opencode/c_btree_test_%d_%s.db", (int)getpid(), name);
     unlink(out);
     char wal[600];
