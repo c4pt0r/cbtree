@@ -10,15 +10,19 @@ This document describes the internal data structures, on-disk file formats, conc
 cbtree/
 ├── cbtree.h                 # Single public C/C++ header (53 exported cbtree_* symbols)
 ├── cbtree.c                 # Amalgamated C11 implementation (zero third-party deps)
-├── Makefile                 # Targets: lib, server, test, test-tsan, chaos, chaos-tsan, bench, proof
+├── Makefile                 # Targets: lib, server, test, test-tsan, chaos, chaos-tsan, fault, fuzz-smoke, bench, proof
+├── .github/workflows/ci.yml # CI matrix: Linux GCC/Clang (ASan/TSan/Chaos/Fault/libFuzzer), Lean 4, macOS ARM64
 ├── docs/
 │   ├── design.md            # This engineering design specification
 │   └── paper.md             # Architecture & experimental evaluation paper
 ├── examples/
 │   ├── redis_server.c       # Multi-threaded RESP2 server (cbtree-redis)
 │   ├── bench_cbtree.c       # Parameterized micro & durability benchmark
-│   ├── test_cbtree.c        # 73 unit, crash, concurrency & API tests
-│   └── chaos_cbtree.c       # 5 chaos fault-injection suites
+│   ├── test_cbtree.c        # 74 unit, crash, concurrency & 53-API boundary tests
+│   ├── chaos_cbtree.c       # 5 chaos fault-injection suites
+│   ├── fault_cbtree.c       # Deterministic OOM/EIO sweep & out-of-order 512B-sector power-loss simulator
+│   ├── fuzz_cbtree_decode.c # libFuzzer byte-level parser harness (meta/page/WAL/DW)
+│   └── fuzz_cbtree_api.c    # libFuzzer stateful differential harness across all 53 public APIs
 └── proofs/
     └── CbtreeProofs.lean    # Lean 4.33.1 machine-checked safety proofs
 ```

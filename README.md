@@ -88,7 +88,7 @@ Comparison against [`XiangpengHao/bbtree`](https://github.com/XiangpengHao/bbtre
 - **Zero-Data-Loss NVMe Persistence & Flat-Combining Writes:** Physical (`WALF`) + compact 59B/entry Logical (`WALL`) WAL, Doublewrite (`<db>.dw`) torn-page guard, flat-combining of contended `cbtree_put()` calls (durable and `--no-sync`, across both physical and logical WAL modes), adaptive Group Commit, `pwritev2(RWF_DSYNC)`, compact used-byte CRC32 with PCLMULQDQ / table-driven GF(2) zero-extension and derived WAL frame CRCs, and native Linux `io_uring` (QD=64) checkpointing & cold reads.
 - **Preallocated WAL by Default:** On Linux, the WAL grows in zero-filled 4 MiB chunks via `fallocate`, so durable `fdatasync` flushes data only with no ext4 `jbd2` `i_size` journal commit (~4x durable write throughput over an appending WAL). Pass `CBTREE_WAL_PREALLOC_NONE` to opt out.
 - **Background Checkpointer:** Automatic checkpoints run on a per-handle background thread. The WAL rotates between `<db>.wal` and `<db>.wal-old` (distinguished on recovery by salt), so writers keep committing while the frozen WAL flushes; `write_mu` is held only for the rotation itself. `cbtree_checkpoint()` remains synchronous, and `disable_background_checkpoint` restores inline auto-checkpoints.
-- **Verified Correctness:** 73 unit/crash/concurrency tests (ASan+UBSan & TSan), 5 chaos fault-injection suites (real `SIGKILL` storm, WAL bit-flip/truncation, Doublewrite crash, 13-thread eviction storm, 5,000-step differential fuzz), and 23 Lean 4 machine-checked theorems (0 `sorry`).
+- **Verified Correctness:** 74 unit/crash/concurrency/API-boundary tests (ASan+UBSan & TSan), 5 chaos fault-injection suites (real `SIGKILL` storm, WAL bit-flip/truncation, Doublewrite crash, 13-thread eviction storm, 5,000-step differential fuzz), 3 deterministic OOM/EIO & out-of-order 512B-sector power-loss suites (`make fault`), 2 libFuzzer harnesses (`make fuzz-smoke`), 23 Lean 4 machine-checked theorems (0 `sorry`), and GitHub Actions CI (Linux x86-64 GCC/Clang + Lean 4 + macOS ARM64).
 
 ---
 
@@ -97,10 +97,12 @@ Comparison against [`XiangpengHao/bbtree`](https://github.com/XiangpengHao/bbtre
 ```bash
 make             # builds libcbtree.a and libcbtree.so
 make server      # builds cbtree-redis (RESP2 server example)
-make test        # 73 unit/crash/concurrency tests under ASan + UBSan
-make test-tsan   # 73 tests under ThreadSanitizer (0 data races)
+make test        # 74 unit/crash/concurrency/API-boundary tests under ASan + UBSan
+make test-tsan   # 74 tests under ThreadSanitizer (0 data races)
 make chaos       # 5 chaos fault-injection suites under ASan + UBSan
 make chaos-tsan  # 5 chaos suites under ThreadSanitizer (0 data races)
+make fault       # deterministic OOM sweep, EIO/fail-stop sweep & 512B-sector power-loss simulator
+make fuzz-smoke  # libFuzzer byte-level decoder + 53-API differential smoke run (Clang)
 make bench       # builds and runs bench_cbtree
 make proof       # checks proofs/CbtreeProofs.lean with Lean 4
 ```

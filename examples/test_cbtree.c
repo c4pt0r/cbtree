@@ -5775,6 +5775,213 @@ static void test_null_value_nonzero_len_rejected(void) {
     tests_run++;
 }
 
+static bool boundary_noop_scan(const uint8_t *k, size_t kl, const uint8_t *v, size_t vl, void *ud) {
+    (void)k; (void)kl; (void)v; (void)vl;
+    if (ud) (*(size_t *)ud)++;
+    return true;
+}
+
+static void boundary_noop_visit(void *ud, size_t idx, CbtreeStatus st, const void *val, size_t vlen) {
+    (void)idx; (void)st; (void)val; (void)vlen;
+    if (ud) (*(size_t *)ud)++;
+}
+
+/* Comprehensive boundary & malformed-argument coverage for all 53 exported cbtree_* symbols. */
+static void test_all_53_api_boundaries(void) {
+    /* 1-5: Utility & default helpers (no DB needed) */
+    ASSERT_TRUE(cbtree_status_str(CBTREE_OK) != NULL);
+    ASSERT_TRUE(cbtree_status_str((CbtreeStatus)999) != NULL);
+    ASSERT_TRUE(cbtree_op_str(CBTREE_OP_PUT) != NULL);
+    ASSERT_TRUE(cbtree_op_str((CbtreeOpType)999) != NULL);
+    CbtreeOptions def = cbtree_options_default();
+    ASSERT_TRUE(def.page_size == 0 && def.cache_size == CBTREE_DEFAULT_CACHE_SIZE);
+    ASSERT_TRUE(cbtree_max_key_size(0) == 0);
+    ASSERT_TRUE(cbtree_max_key_size(32) == 0);
+    ASSERT_TRUE(cbtree_max_key_size(4096) == 512);
+    ASSERT_TRUE(cbtree_max_leaf_record_size(0) == 0);
+    ASSERT_TRUE(cbtree_max_leaf_record_size(32) == 0);
+    ASSERT_TRUE(cbtree_max_leaf_record_size(4096) == (4096 - 32) / 2);
+    ASSERT_TRUE(cbtree_crc32(NULL, 0) == 0);
+    ASSERT_TRUE(cbtree_crc32(NULL, 16) == 0);
+    ASSERT_TRUE(cbtree_crc32("abc", 0) == 0);
+    ASSERT_TRUE(cbtree_crc32("abc", 3) != 0);
+
+    /* 6-7: Lifecycle NULL / invalid args */
+    CbtreeDB *db = NULL;
+    ASSERT_TRUE(cbtree_open(NULL, &def, &db) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_open("", &def, &db) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_open("/tmp/opencode/unused.db", &def, NULL) == CBTREE_ERR_INVALID_ARG);
+    char over_path[520];
+    memset(over_path, 'a', 515);
+    over_path[515] = '\0';
+    ASSERT_TRUE(cbtree_open(over_path, &def, &db) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_OK(cbtree_close(NULL));
+
+    /* NULL handle checks across remaining APIs */
+    uint8_t *gv = NULL;
+    size_t gl = 0;
+    bool ex = false, del = false;
+    CbtreeStats st_out;
+    CbtreeWALInfo wi_out;
+    CbtreeTx *tx = NULL;
+    ASSERT_TRUE(cbtree_put(NULL, "k", 1, "v", 1) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_put_batch(NULL, NULL, NULL, NULL, NULL, 1) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_get(NULL, "k", 1, &gv, &gl) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_get_into(NULL, "k", 1, NULL, 0, &gl) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_get_batch(NULL, NULL, NULL, 1, NULL, NULL, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_get_batch_visit(NULL, NULL, NULL, 1, boundary_noop_visit, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_exists(NULL, "k", 1, &ex) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_delete(NULL, "k", 1, &del) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_scan(NULL, NULL, 0, NULL, 0, 0, boundary_noop_scan, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_prefix_scan(NULL, NULL, 0, 0, boundary_noop_scan, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_checkpoint(NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_sync(NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_backup(NULL, "/tmp/opencode/x") == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_compact(NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_stats(NULL, &st_out) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_wal_info(NULL, &wi_out) == CBTREE_ERR_INVALID_ARG);
+    cbtree_wal_info_free(NULL);
+    ASSERT_TRUE(cbtree_dump_tree(NULL, stdout) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_verify(NULL, NULL, 0) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_begin(NULL, &tx) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_try_begin(NULL, &tx) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_tx_put(NULL, "k", 1, "v", 1) == CBTREE_ERR_TX_ACTIVE);
+    ASSERT_TRUE(cbtree_tx_get(NULL, "k", 1, &gv, &gl) == CBTREE_ERR_TX_ACTIVE);
+    ASSERT_TRUE(cbtree_tx_delete(NULL, "k", 1, &del) == CBTREE_ERR_TX_ACTIVE);
+    ASSERT_TRUE(cbtree_tx_scan(NULL, NULL, 0, NULL, 0, 0, boundary_noop_scan, NULL) == CBTREE_ERR_TX_ACTIVE);
+    ASSERT_TRUE(cbtree_tx_prefix_scan(NULL, NULL, 0, 0, boundary_noop_scan, NULL) == CBTREE_ERR_TX_ACTIVE);
+    ASSERT_TRUE(cbtree_tx_commit(NULL) == CBTREE_ERR_TX_ACTIVE);
+    cbtree_tx_rollback(NULL);
+
+    /* WriteBatch & Iterator NULL checks */
+    cbtree_batch_clear(NULL);
+    cbtree_batch_free(NULL);
+    ASSERT_TRUE(cbtree_batch_count(NULL) == 0);
+    ASSERT_TRUE(cbtree_batch_put(NULL, "k", 1, "v", 1) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_batch_delete(NULL, "k", 1) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_batch_commit(NULL, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_iter_new(NULL) == NULL);
+    cbtree_iter_free(NULL);
+    ASSERT_TRUE(!cbtree_iter_valid(NULL));
+    ASSERT_TRUE(cbtree_iter_key(NULL, &gl) == NULL && gl == 0);
+    ASSERT_TRUE(cbtree_iter_val(NULL, &gl) == NULL && gl == 0);
+    ASSERT_TRUE(cbtree_iter_seek_first(NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_iter_seek_last(NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_iter_seek(NULL, "k", 1) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_iter_next(NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_iter_prev(NULL) == CBTREE_ERR_INVALID_ARG);
+
+    /* Open a live DB and test every per-API boundary condition */
+    char path[256], bak[300];
+    make_temp_db_path(path, sizeof(path), "api53");
+    snprintf(bak, sizeof(bak), "%s.bak", path);
+    unlink(bak);
+    CbtreeOptions o = cbtree_options_default();
+    o.disable_sync = true;
+    o.disable_background_checkpoint = true;
+    ASSERT_OK(cbtree_open(path, &o, &db));
+    ASSERT_OK(cbtree_put(db, "a", 1, "valA", 4));
+    ASSERT_OK(cbtree_put(db, "b", 1, "valB", 4));
+
+    /* Point read / write / batch boundaries */
+    ASSERT_TRUE(cbtree_get(db, "a", 1, NULL, &gl) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_get(db, NULL, 1, &gv, &gl) == CBTREE_ERR_KEY_EMPTY);
+    ASSERT_TRUE(cbtree_get(db, "a", 0, &gv, &gl) == CBTREE_ERR_KEY_EMPTY);
+    ASSERT_TRUE(cbtree_get_into(db, "a", 1, NULL, 4, &gl) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_get_into(db, "a", 1, NULL, 0, &gl) == CBTREE_ERR_BUFFER_TOO_SMALL && gl == 4);
+    ASSERT_TRUE(cbtree_get_into(db, NULL, 1, NULL, 0, &gl) == CBTREE_ERR_KEY_EMPTY);
+    ASSERT_TRUE(cbtree_exists(db, "a", 1, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_exists(db, NULL, 1, &ex) == CBTREE_ERR_KEY_EMPTY);
+    ASSERT_TRUE(cbtree_delete(db, NULL, 1, &del) == CBTREE_ERR_KEY_EMPTY && !del);
+    ASSERT_TRUE(cbtree_delete(db, "a", 0, &del) == CBTREE_ERR_KEY_EMPTY && !del);
+
+    const void *bk[2] = {NULL, "a"};
+    size_t bkl[2] = {1, 1};
+    uint8_t *bv_out[2] = {NULL, NULL};
+    size_t bl_out[2] = {0, 0};
+    CbtreeStatus bst[2] = {CBTREE_OK, CBTREE_OK};
+    ASSERT_TRUE(cbtree_get_batch(db, NULL, bkl, 1, bv_out, bl_out, bst) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_OK(cbtree_get_batch(db, NULL, NULL, 0, bv_out, bl_out, bst));
+    ASSERT_OK(cbtree_get_batch(db, bk, bkl, 2, bv_out, bl_out, bst));
+    ASSERT_TRUE(bst[0] == CBTREE_ERR_KEY_EMPTY && bv_out[0] == NULL);
+    ASSERT_OK(bst[1]);
+    free(bv_out[1]);
+
+    size_t visits = 0;
+    ASSERT_TRUE(cbtree_get_batch_visit(db, bk, bkl, 2, NULL, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_OK(cbtree_get_batch_visit(db, NULL, NULL, 0, boundary_noop_visit, &visits));
+    ASSERT_TRUE(visits == 0);
+    ASSERT_OK(cbtree_get_batch_visit(db, bk, bkl, 2, boundary_noop_visit, &visits));
+    ASSERT_TRUE(visits == 2);
+
+    /* Scan / prefix_scan NULL+nonzero-len boundaries */
+    ASSERT_TRUE(cbtree_scan(db, NULL, 0, NULL, 0, 0, NULL, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_scan(db, NULL, 3, NULL, 0, 0, boundary_noop_scan, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_scan(db, NULL, 0, NULL, 3, 0, boundary_noop_scan, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_prefix_scan(db, NULL, 3, 0, boundary_noop_scan, NULL) == CBTREE_ERR_INVALID_ARG);
+    size_t scnt = 0;
+    ASSERT_OK(cbtree_prefix_scan(db, NULL, 0, 0, boundary_noop_scan, &scnt));
+    ASSERT_TRUE(scnt == 2);
+
+    /* Iterator seek / next / prev boundaries */
+    CbtreeIter *it = cbtree_iter_new(db);
+    ASSERT_TRUE(it != NULL);
+    ASSERT_TRUE(cbtree_iter_seek(it, NULL, 4) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_OK(cbtree_iter_seek(it, NULL, 0));
+    ASSERT_TRUE(cbtree_iter_valid(it));
+    ASSERT_OK(cbtree_iter_seek_last(it));
+    ASSERT_TRUE(cbtree_iter_valid(it));
+    ASSERT_OK(cbtree_iter_prev(it));
+    ASSERT_TRUE(cbtree_iter_valid(it));
+    ASSERT_OK(cbtree_iter_next(it));
+    ASSERT_TRUE(cbtree_iter_valid(it));
+    cbtree_iter_free(it);
+
+    /* WriteBatch boundaries */
+    CbtreeWriteBatch *wb = cbtree_batch_new();
+    ASSERT_TRUE(wb != NULL);
+    ASSERT_TRUE(cbtree_batch_put(wb, NULL, 1, "v", 1) == CBTREE_ERR_KEY_EMPTY);
+    ASSERT_TRUE(cbtree_batch_delete(wb, NULL, 1) == CBTREE_ERR_KEY_EMPTY);
+    ASSERT_OK(cbtree_batch_put(wb, "c", 1, "v", 1));
+    cbtree_batch_clear(wb);
+    ASSERT_TRUE(cbtree_batch_count(wb) == 0);
+    ASSERT_TRUE(cbtree_batch_commit(db, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_OK(cbtree_batch_commit(db, wb));
+    cbtree_batch_free(wb);
+
+    /* Transaction boundaries (try_begin, tx_scan/prefix_scan invalid args & active-tx guards) */
+    ASSERT_TRUE(cbtree_begin(db, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_try_begin(db, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_OK(cbtree_try_begin(db, &tx));
+    ASSERT_TRUE(cbtree_tx_scan(tx, NULL, 2, NULL, 0, 0, boundary_noop_scan, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_tx_scan(tx, NULL, 0, NULL, 2, 0, boundary_noop_scan, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_tx_prefix_scan(tx, NULL, 2, 0, boundary_noop_scan, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_tx_get(tx, NULL, 1, &gv, &gl) == CBTREE_ERR_KEY_EMPTY);
+    ASSERT_TRUE(cbtree_tx_delete(tx, NULL, 1, &del) == CBTREE_ERR_KEY_EMPTY);
+    ASSERT_TRUE(cbtree_close(db) == CBTREE_ERR_TX_ACTIVE);
+    ASSERT_OK(cbtree_tx_commit(tx));
+
+    /* Maintenance boundaries */
+    ASSERT_TRUE(cbtree_stats(db, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_wal_info(db, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_dump_tree(db, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_backup(db, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_backup(db, "") == CBTREE_ERR_INVALID_ARG);
+    ASSERT_OK(cbtree_sync(db));
+    ASSERT_OK(cbtree_backup(db, bak));
+    ASSERT_OK(cbtree_compact(db));
+    FILE *devnull = fopen("/dev/null", "w");
+    if (devnull) {
+        ASSERT_OK(cbtree_dump_tree(db, devnull));
+        fclose(devnull);
+    }
+    ASSERT_OK(cbtree_verify(db, NULL, 0));
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    unlink(bak);
+    tests_run++;
+}
+
 int main(void) {
     test_crc32_pclmul_matches_reference();
     test_basic_crud_and_validation();
@@ -5849,6 +6056,7 @@ int main(void) {
     test_issue31_restore_backup_next_to_uncheckpointed_wal();
     test_issue24_logical_only_doublewrite_and_crash_points();
     test_null_value_nonzero_len_rejected();
+    test_all_53_api_boundaries();
 
     printf("ALL %d CBTREE LIBRARY TESTS PASSED!\n", tests_run);
     return 0;
