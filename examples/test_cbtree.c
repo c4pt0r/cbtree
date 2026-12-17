@@ -13,6 +13,45 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__APPLE__)
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    unsigned count;
+    unsigned waiting;
+    unsigned gen;
+} pthread_barrier_t;
+static int pthread_barrier_init(pthread_barrier_t *b, const void *attr, unsigned count) {
+    (void)attr;
+    if (count == 0) return -1;
+    pthread_mutex_init(&b->mu, NULL);
+    pthread_cond_init(&b->cv, NULL);
+    b->count = count;
+    b->waiting = 0;
+    b->gen = 0;
+    return 0;
+}
+static int pthread_barrier_wait(pthread_barrier_t *b) {
+    pthread_mutex_lock(&b->mu);
+    unsigned g = b->gen;
+    if (++b->waiting == b->count) {
+        b->waiting = 0;
+        b->gen++;
+        pthread_cond_broadcast(&b->cv);
+        pthread_mutex_unlock(&b->mu);
+        return 1;
+    }
+    while (b->gen == g) pthread_cond_wait(&b->cv, &b->mu);
+    pthread_mutex_unlock(&b->mu);
+    return 0;
+}
+static int pthread_barrier_destroy(pthread_barrier_t *b) {
+    pthread_cond_destroy(&b->cv);
+    pthread_mutex_destroy(&b->mu);
+    return 0;
+}
+#endif
+
 static void test_put_u32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFU); p[1] = (uint8_t)((v >> 8) & 0xFFU);
     p[2] = (uint8_t)((v >> 16) & 0xFFU); p[3] = (uint8_t)((v >> 24) & 0xFFU);
