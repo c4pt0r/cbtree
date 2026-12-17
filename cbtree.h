@@ -151,7 +151,9 @@ CbtreeOptions cbtree_options_default(void);
 CbtreeStatus cbtree_open(const char *db_path, const CbtreeOptions *opts, CbtreeDB **out_db);
 CbtreeStatus cbtree_close(CbtreeDB *db);
 
-/* Auto-commit thread-safe KV operations */
+/* Auto-commit thread-safe KV operations.
+ * For all put APIs (put, put_batch, batch_put, tx_put), val may be NULL only when val_len == 0
+ * (empty value); val == NULL with val_len > 0 returns CBTREE_ERR_INVALID_ARG with no effect. */
 CbtreeStatus cbtree_put(CbtreeDB *db, const void *key, size_t key_len,
                         const void *val, size_t val_len);
 
@@ -260,7 +262,8 @@ CbtreeStatus cbtree_verify(CbtreeDB *db, char *err_buf, size_t err_buf_len);
 /* Explicit atomic read-write transactions. If cbtree_tx_put/cbtree_tx_delete fail after their
  * arguments were accepted (I/O error, out of memory, corrupt page), the transaction may be
  * partly applied and is aborted: later calls return that error, and cbtree_tx_commit rolls it
- * back and returns it. Argument errors (empty or oversized key/value) leave it usable. */
+ * back and returns it. Argument errors (empty/oversized key or value, or NULL val with
+ * val_len > 0) leave it usable. */
 CbtreeStatus cbtree_begin(CbtreeDB *db, CbtreeTx **out_tx);
 CbtreeStatus cbtree_try_begin(CbtreeDB *db, CbtreeTx **out_tx);
 CbtreeStatus cbtree_tx_put(CbtreeTx *tx, const void *key, size_t key_len,
