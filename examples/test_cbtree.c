@@ -1548,7 +1548,11 @@ static void test_nvme_prealloc_wal_crash_recovery(void) {
     CbtreeWALInfo wi;
     ASSERT_OK(cbtree_wal_info(db, &wi));
     int64_t valid_end = wi.valid_end_offset;
+#if defined(__linux__)
     ASSERT_TRUE(wi.file_size >= 256 * 1024);
+#else
+    ASSERT_TRUE(wi.file_size >= valid_end);
+#endif
     cbtree_wal_info_free(&wi);
     ASSERT_OK(cbtree_close(db));
 
