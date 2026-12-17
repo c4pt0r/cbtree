@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  linux-gcc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build library, server, and benchmark (GCC)
+        run: make clean && make && make server && make bench_cbtree
+      - name: Run unit/crash/concurrency tests (ASan + UBSan)
+        run: make test
+      - name: Run unit/crash/concurrency tests (ThreadSanitizer)
+        run: make test-tsan
+      - name: Run chaos fault-injection suites (ASan + UBSan)
+        run: make chaos
+      - name: Run chaos fault-injection suites (ThreadSanitizer)
+        run: make chaos-tsan
+      - name: Run deterministic OOM, EIO, and out-of-order power-loss suites
+        run: make fault
+
+  linux-clang-fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Build and test with Clang (ASan + UBSan & TSan)
+        run: |
+          make clean
+          make CC=clang
+          make server CC=clang
+          make test CC=clang
+          make test-tsan CC=clang
+      - name: Run libFuzzer smoke tests (byte-level decoders + 53-API differential)
+        run: make fuzz-smoke FUZZ_SECONDS=15
+
+  lean-proofs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lean 4 via elan
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:stable
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Verify Lean 4 formal proofs (zero sorry / zero warnings)
+        run: |
+          make proof
+          ! grep -En '^\s*(sorry|axiom|admit)\b' proofs/CbtreeProofs.lean
+
+  macos-arm64:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build library and run unit tests on macOS ARM64 (ASan + UBSan)
+        run: |
+          mkdir -p /tmp/opencode
+          make clean && make CC=clang && make test CC=clang

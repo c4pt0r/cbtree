@@ -19,6 +19,9 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -57,6 +60,13 @@
 #else
 #define CBTREE_HAVE_LINUX_NVME 0
 #define CBTREE_HAVE_MEMBARRIER 0
+#endif
+
+#if defined(__APPLE__)
+static inline int bt_macos_fdatasync(int fd) {
+    return fsync(fd);
+}
+#define fdatasync(fd) bt_macos_fdatasync(fd)
 #endif
 
 #if defined(__AVX2__)
@@ -333,6 +343,7 @@ typedef struct {
 static bool bt_uring_init(BtIoUring *u, uint32_t entries) {
     memset(u, 0, sizeof(*u));
     u->ring_fd = -1;
+    if (getenv("CBTREE_DISABLE_URING")) return false;
     struct io_uring_params params;
     memset(&params, 0, sizeof(params));
     int fd = (int)syscall(__NR_io_uring_setup, entries, &params);
@@ -624,6 +635,7 @@ static uint32_t bt_crc32_final(uint32_t crc) {
 }
 
 uint32_t cbtree_crc32(const void *data, size_t len) {
+    if (!data || len == 0) return 0;
     uint32_t c = bt_crc32_init();
     c = bt_crc32_update(c, data, len);
     return bt_crc32_final(c);
@@ -5153,7 +5165,9 @@ static CbtreeStatus bt_pager_open(const char *db_path, const CbtreeOptions *raw_
         return (e == EWOULDBLOCK || e == EAGAIN) ? CBTREE_ERR_LOCKED : CBTREE_ERR_IO;
     }
     /* NVMe hint: disable OS sequential readahead to eliminate random B+Tree read amplification. */
+#if defined(POSIX_FADV_RANDOM)
     (void)posix_fadvise(p->db_fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
 
     pthread_mutex_init(&p->ckpt_mu, NULL);
     pthread_cond_init(&p->ckpt_cv, NULL);
@@ -7720,7 +7734,7 @@ typedef struct PutReq {
 struct CbtreeDB {
     BtPager *pager;
     pthread_mutex_t write_mu;
-    bool tx_active;
+    _Atomic bool tx_active;
     _Atomic(PutReq *) put_q; /* durable puts queued for combining (LIFO stack) */
     pthread_mutex_t put_mu;  /* parks waiters of queued puts (never held with write_mu waits) */
     pthread_cond_t put_cv;   /* broadcast after each combining round and unlock */
@@ -7815,6 +7829,7 @@ const char *cbtree_op_str(CbtreeOpType op) {
 }
 
 uint32_t cbtree_max_key_size(uint32_t page_size) {
+    if (page_size <= CBTREE_PAGE_HEADER_SIZE) return 0;
     uint32_t p = page_size - CBTREE_PAGE_HEADER_SIZE;
     uint32_t limit = p / 4U;
     limit = limit > 16U ? limit - 16U : 1U;
@@ -7823,6 +7838,7 @@ uint32_t cbtree_max_key_size(uint32_t page_size) {
 }
 
 uint32_t cbtree_max_leaf_record_size(uint32_t page_size) {
+    if (page_size <= CBTREE_PAGE_HEADER_SIZE) return 0;
     return (page_size - CBTREE_PAGE_HEADER_SIZE) / 2U;
 }
 
@@ -10101,8 +10117,13 @@ static void db_stop_checkpointer(CbtreeDB *db) {
 
 CbtreeStatus cbtree_close(CbtreeDB *db) {
     if (!db) return CBTREE_OK;
+    /* Check atomically before locking write_mu so calling cbtree_close() on the thread that holds
+     * an active CbtreeTx returns CBTREE_ERR_TX_ACTIVE instead of self-deadlocking on write_mu. */
+    if (atomic_load_explicit(&db->tx_active, memory_order_acquire)) {
+        return CBTREE_ERR_TX_ACTIVE;
+    }
     pthread_mutex_lock(&db->write_mu);
-    if (db->tx_active) {
+    if (atomic_load_explicit(&db->tx_active, memory_order_relaxed)) {
         pthread_mutex_unlock(&db->write_mu);
         return CBTREE_ERR_TX_ACTIVE;
     }
@@ -11182,8 +11203,8 @@ CbtreeStatus cbtree_get(CbtreeDB *db, const void *key, size_t key_len, uint8_t *
 
 /* Lock-free, zero-malloc concurrent read protected by EBR. */
 CbtreeStatus cbtree_get_into(CbtreeDB *db, const void *key, size_t key_len, void *buf, size_t buf_cap, size_t *out_len) {
-    if (!db) return CBTREE_ERR_INVALID_ARG;
-    if (!key || key_len == 0) return CBTREE_ERR_KEY_EMPTY;
+    if (CBTREE_UNLIKELY(!db || (!buf && buf_cap > 0))) return CBTREE_ERR_INVALID_ARG;
+    if (CBTREE_UNLIKELY(!key || key_len == 0)) return CBTREE_ERR_KEY_EMPTY;
 
     for (;;) {
         uint64_t seq0 = read_attempt_begin(db->pager);
@@ -11688,6 +11709,7 @@ static CbtreeStatus get_batch_chunk(CbtreeDB *db,
 
                 /* Issue disk/WAL reads in parallel via thread-local Linux io_uring QD=64 when >= 2 I/O misses! */
                 bool did_uring = false;
+                (void)uring_cnt;
 #if CBTREE_HAVE_LINUX_NVME
                 if (uring_cnt >= 2 && tls) {
                     if (!tls->ring_tried) {
@@ -12286,9 +12308,11 @@ CbtreeStatus cbtree_get_batch_visit(CbtreeDB *db, const void *const *keys, const
 }
 
 CbtreeStatus cbtree_delete(CbtreeDB *db, const void *key, size_t key_len, bool *out_deleted) {
+    if (out_deleted) *out_deleted = false;
     if (!db) return CBTREE_ERR_INVALID_ARG;
     CbtreeStatus wck = db_check_writable(db);
     if (wck != CBTREE_OK) return wck;
+    if (!key || key_len == 0) return CBTREE_ERR_KEY_EMPTY;
 
     db_write_lock(db);
     if (db->tx_active) {
@@ -12365,6 +12389,7 @@ CbtreeStatus cbtree_scan(CbtreeDB *db, const void *start, size_t start_len,
                  const void *end, size_t end_len, size_t limit,
                  CbtreeScanCallback cb, void *user_data) {
     if (!db || !cb) return CBTREE_ERR_INVALID_ARG;
+    if ((!start && start_len > 0) || (!end && end_len > 0)) return CBTREE_ERR_INVALID_ARG;
     return scan_lockfree(db, (const uint8_t *)start, start_len, (const uint8_t *)end, end_len,
                          NULL, 0, limit, cb, user_data);
 }
@@ -12372,6 +12397,7 @@ CbtreeStatus cbtree_scan(CbtreeDB *db, const void *start, size_t start_len,
 CbtreeStatus cbtree_prefix_scan(CbtreeDB *db, const void *prefix, size_t prefix_len, size_t limit,
                         CbtreeScanCallback cb, void *user_data) {
     if (!db || !cb) return CBTREE_ERR_INVALID_ARG;
+    if (!prefix && prefix_len > 0) return CBTREE_ERR_INVALID_ARG;
     if (!prefix || prefix_len == 0) {
         return scan_lockfree(db, NULL, 0, NULL, 0, NULL, 0, limit, cb, user_data);
     }
@@ -12724,7 +12750,8 @@ CbtreeStatus cbtree_tx_scan(CbtreeTx *tx, const void *start, size_t start_len,
                     const void *end, size_t end_len, size_t limit,
                     CbtreeScanCallback cb, void *user_data) {
     if (!tx || tx->finished) return CBTREE_ERR_TX_ACTIVE;
-    if (!cb) return CBTREE_ERR_INVALID_ARG;
+    if (tx->failed != CBTREE_OK) return tx->failed;
+    if (!cb || (!start && start_len > 0) || (!end && end_len > 0)) return CBTREE_ERR_INVALID_ARG;
 
     ReadCtx ctx = {.pager = tx->db->pager, .ts = &tx->ts};
     int slot = bt_ebr_enter(&ctx.pager->ebr);
@@ -12738,7 +12765,8 @@ CbtreeStatus cbtree_tx_scan(CbtreeTx *tx, const void *start, size_t start_len,
 CbtreeStatus cbtree_tx_prefix_scan(CbtreeTx *tx, const void *prefix, size_t prefix_len, size_t limit,
                            CbtreeScanCallback cb, void *user_data) {
     if (!tx || tx->finished) return CBTREE_ERR_TX_ACTIVE;
-    if (!cb) return CBTREE_ERR_INVALID_ARG;
+    if (tx->failed != CBTREE_OK) return tx->failed;
+    if (!cb || (!prefix && prefix_len > 0)) return CBTREE_ERR_INVALID_ARG;
 
     ReadCtx ctx = {.pager = tx->db->pager, .ts = &tx->ts};
     int slot = bt_ebr_enter(&ctx.pager->ebr);
@@ -13941,6 +13969,7 @@ CbtreeStatus cbtree_iter_seek_last(CbtreeIter *it) {
 }
 
 CbtreeStatus cbtree_iter_seek(CbtreeIter *it, const void *key, size_t key_len) {
+    if (!key && key_len > 0) return CBTREE_ERR_INVALID_ARG;
     return iter_step(it, ITER_OP_SEEK, key, key_len);
 }
 
@@ -14173,7 +14202,9 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
         pthread_mutex_unlock(&db->write_mu);
         return CBTREE_ERR_IO;
     }
+#if defined(POSIX_FADV_RANDOM)
     (void)posix_fadvise(new_fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
 
     /* Swap compacted DB file into place under cache_mu, retiring all old cached nodes via EBR. */
     cache_lock(p);
