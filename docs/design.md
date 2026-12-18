@@ -325,8 +325,15 @@ write_mu; cache_mu only in steps 1 and 5):
 Fail-stop: any failed fsync / RWF_DSYNC write (WAL, DB, DW, meta, `cbtree_sync()`, or post-compaction WAL reset) or DB page write poisons the handle (`wal->io_failed`). Every mutating API and checkpoint then returns CBTREE_ERR_IO before touching state, because a later fsync could falsely succeed after the kernel dropped dirty pages. Reads keep working; reopen to recover from the WAL. A rotation that fails after writing the spare header is fail-stop too: otherwise a later in-place reset could give both files the same salt.
 
 Recovery on cbtree_open():
-  1. If <db>.dw exists and has valid magic/checksum, matching db_id (or legacy 0), and dw_epoch > db_epoch
-     -> replay <db>.dw into <db> + fdatasync, unlink <db>.dw. (Foreign or stale .dw is unlinked.)
+  1. Validate <db>.dw (magic, size and checksums). If Page 0 decodes, also check db_id
+     (legacy 0 matches) and compare epochs.
+     - Read-write: unlink invalid, foreign or older (dw_epoch < db_epoch) files without replay.
+       Otherwise replay data pages + fdatasync, then Page 0 + fdatasync. Replay even on equal
+       epochs: a failed fdatasync can leave the new Page 0 in the OS page cache.
+       A replay write or fdatasync failure returns CBTREE_ERR_IO and keeps <db>.dw for retry.
+       On success, unlink <db>.dw + fsync(parent dir). disable_sync skips the syncs.
+     - Read-only: write nothing. Ignore invalid or foreign files and dw_epoch <= db_epoch;
+       otherwise return CBTREE_ERR_READ_ONLY.
   2. Read Meta Page -> obtain checkpoint_epoch E, checkpoint_lsn, and random 32-bit db_id.
   3. Ignore (and on read-write open, truncate) any WAL file whose non-zero db_id differs from db_meta.db_id
      (protects restored cbtree_backup() copies from leftover uncheckpointed WALs).

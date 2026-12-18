@@ -5044,16 +5044,21 @@ static CbtreeStatus pager_recover_doublewrite(BtPager *p, bool read_only) {
         return CBTREE_OK;
     }
 
-    /* Check DB identity and epoch monotonicity: never replay a foreign or stale .dw! */
+    /* Check DB identity and epoch monotonicity: never replay a foreign or strictly older .dw!
+     * On read-write recovery, an equal-epoch matching .dw may remain after a failed post-Page-0
+     * fdatasync (with Page 0 already updated in the OS page cache), so replay and sync it before
+     * unlinking; read-only opens still treat dw_epoch == checkpoint_epoch as complete. */
     uint8_t meta_buf[CBTREE_META_ENCODED_SIZE];
     BtMetaPage db_meta;
     ssize_t mrn = bt_pread_full(p->db_fd, meta_buf, CBTREE_META_ENCODED_SIZE, 0);
     if (mrn >= (ssize_t)CBTREE_META_LEGACY_SIZE &&
         bt_meta_decode(meta_buf, (size_t)mrn, &db_meta) == CBTREE_OK &&
-        (!bt_db_id_matches(db_meta.db_id, dw_db_id) || dw_epoch <= db_meta.checkpoint_epoch)) {
+        (!bt_db_id_matches(db_meta.db_id, dw_db_id) ||
+         dw_epoch < db_meta.checkpoint_epoch ||
+         (read_only && dw_epoch == db_meta.checkpoint_epoch))) {
         close(dw_fd);
         if (!read_only) unlink(dw_path);
-        if (!read_only) sync_parent_dir(dw_path);
+        if (!read_only && !p->opts.disable_sync) sync_parent_dir(dw_path);
         return CBTREE_OK;
     }
 
@@ -5082,22 +5087,35 @@ static CbtreeStatus pager_recover_doublewrite(BtPager *p, bool read_only) {
         return CBTREE_ERR_READ_ONLY;
     }
 
-    /* Doublewrite file is 100% intact: idempotently replay all pages into main DB file. */
+    /* Sync data pages before updating Page 0 so Page 0 never advances past unpersisted data. */
+    const uint8_t *meta_page = NULL;
+    bool wrote_data = false;
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *rec = body + (size_t)i * entry_sz;
         CbtreePageID pid = bt_get_u64(rec);
         const uint8_t *pdata = rec + 8;
-        if (bt_pwrite_full(p->db_fd, pdata, ps, (off_t)(pid * (uint64_t)ps)) != 0) {
-            free(body);
-            close(dw_fd);
-            return CBTREE_ERR_IO;
+        if (pid == CBTREE_META_PAGE_ID) {
+            meta_page = pdata;
+            continue;
         }
+        if (bt_pwrite_full(p->db_fd, pdata, ps, (off_t)(pid * (uint64_t)ps)) != 0) goto io_error;
+        wrote_data = true;
     }
-    (void)fdatasync(p->db_fd);
+    if (wrote_data && !p->opts.disable_sync && fdatasync(p->db_fd) != 0) goto io_error;
+    if (meta_page) {
+        if (bt_pwrite_full(p->db_fd, meta_page, ps, 0) != 0) goto io_error;
+        if (!p->opts.disable_sync && fdatasync(p->db_fd) != 0) goto io_error;
+    }
     free(body);
     close(dw_fd);
     unlink(dw_path);
+    if (!p->opts.disable_sync) sync_parent_dir(dw_path);
     return CBTREE_OK;
+
+io_error:
+    free(body);
+    close(dw_fd);
+    return CBTREE_ERR_IO;
 }
 
 /* Unpublishes the current mapping (caller holds cache_mu); it is unmapped after an EBR grace. */
