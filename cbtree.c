@@ -14214,15 +14214,67 @@ CbtreeStatus cbtree_backup(CbtreeDB *db, const char *dst_path) {
     return st;
 }
 
+/* Compaction copies the sorted scan output into the new file in chunks through
+ * cbtree_put_batch instead of one commit per key. A chunk without overflow values is one logical
+ * WAL record; a chunk with any goes through cbtree_begin and commits as one physical transaction,
+ * after a checkpoint if logical-dirty pages exist (most chunks when values overflow often). Scan
+ * pointers are only valid inside the callback, so each pair is copied into `buf`. */
+#define COMPACT_CHUNK_KEYS 4096u
+#define COMPACT_CHUNK_BYTES (4u * 1024u * 1024u)
+
 typedef struct {
     CbtreeDB *dst;
     CbtreeStatus err;
+    uint8_t *buf;
+    size_t buf_len, buf_cap;
+    size_t n;
+    size_t k_off[COMPACT_CHUNK_KEYS], v_off[COMPACT_CHUNK_KEYS];
+    size_t k_len[COMPACT_CHUNK_KEYS], v_len[COMPACT_CHUNK_KEYS];
+    const void *kp[COMPACT_CHUNK_KEYS], *vp[COMPACT_CHUNK_KEYS];
 } CompactCtx;
+
+static CbtreeStatus compact_flush(CompactCtx *cc) {
+    if (cc->n == 0) return CBTREE_OK;
+    for (size_t i = 0; i < cc->n; i++) {
+        cc->kp[i] = cc->buf + cc->k_off[i];
+        cc->vp[i] = cc->buf + cc->v_off[i];
+    }
+    CbtreeStatus st = cbtree_put_batch(cc->dst, cc->kp, cc->k_len, cc->vp, cc->v_len, cc->n);
+    cc->n = 0;
+    cc->buf_len = 0;
+    return st;
+}
 
 static bool compact_scan_cb(const uint8_t *k, size_t kl, const uint8_t *v, size_t vl, void *ud) {
     CompactCtx *cc = (CompactCtx *)ud;
-    cc->err = cbtree_put(cc->dst, k, kl, v, vl);
-    return cc->err == CBTREE_OK;
+    if (kl + vl > COMPACT_CHUNK_BYTES) {
+        /* Large (overflow) value: flush what is buffered, then copy this pair on its own. */
+        cc->err = compact_flush(cc);
+        if (cc->err == CBTREE_OK) cc->err = cbtree_put(cc->dst, k, kl, v, vl);
+        return cc->err == CBTREE_OK;
+    }
+    if (cc->n == COMPACT_CHUNK_KEYS || cc->buf_len + kl + vl > COMPACT_CHUNK_BYTES) {
+        cc->err = compact_flush(cc);
+        if (cc->err != CBTREE_OK) return false;
+    }
+    if (!cc->buf) {
+        cc->buf = malloc(COMPACT_CHUNK_BYTES);
+        if (!cc->buf) {
+            cc->err = CBTREE_ERR_NOMEM;
+            return false;
+        }
+        cc->buf_cap = COMPACT_CHUNK_BYTES;
+    }
+    cc->k_off[cc->n] = cc->buf_len;
+    cc->k_len[cc->n] = kl;
+    if (kl) memcpy(cc->buf + cc->buf_len, k, kl);
+    cc->buf_len += kl;
+    cc->v_off[cc->n] = cc->buf_len;
+    cc->v_len[cc->n] = vl;
+    if (vl) memcpy(cc->buf + cc->buf_len, v, vl);
+    cc->buf_len += vl;
+    cc->n++;
+    return true;
 }
 
 CbtreeStatus cbtree_compact(CbtreeDB *db) {
@@ -14252,6 +14304,13 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
     snprintf(tmp_wal_path, sizeof(tmp_wal_path), "%s.wal", tmp_db_path);
     unlink(tmp_db_path);
     unlink(tmp_wal_path);
+    {
+        /* A crashed earlier compaction may have left the temp DB's doublewrite file: replaying it
+         * into the fresh temp DB would restore that old copy's contents. */
+        char tmp_dw_path[550];
+        snprintf(tmp_dw_path, sizeof(tmp_dw_path), "%s.dw", tmp_db_path);
+        unlink(tmp_dw_path);
+    }
 
     CbtreeOptions copts = p->opts;
     copts.page_size = p->page_size;
@@ -14268,13 +14327,25 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
     }
 
     /* Stream all live KV pairs into compact temporary DB. */
-    CompactCtx cctx = {.dst = tmp_db, .err = CBTREE_OK};
+    CompactCtx *cctx = calloc(1, sizeof(*cctx));
+    if (!cctx) {
+        cbtree_close(tmp_db);
+        unlink(tmp_wal_path);
+        unlink(tmp_db_path);
+        pthread_mutex_unlock(&db->write_mu);
+        return CBTREE_ERR_NOMEM;
+    }
+    cctx->dst = tmp_db;
+    cctx->err = CBTREE_OK;
     int ebr_slot = bt_ebr_enter(&p->ebr);
     ReadCtx rctx = {.pager = p, .ts = NULL};
     /* write_mu is held: no concurrent commit can free pages, so no resume state is needed. */
-    st = tree_scan_impl(&rctx, NULL, 0, NULL, 0, NULL, 0, 0, compact_scan_cb, &cctx, NULL);
+    st = tree_scan_impl(&rctx, NULL, 0, NULL, 0, NULL, 0, 0, compact_scan_cb, cctx, NULL);
     bt_ebr_exit(&p->ebr, ebr_slot);
-    if (st == CBTREE_OK) st = cctx.err;
+    if (st == CBTREE_OK) st = cctx->err;
+    if (st == CBTREE_OK) st = compact_flush(cctx);
+    free(cctx->buf);
+    free(cctx);
 
     if (st == CBTREE_OK) {
         tmp_db->pager->opts.disable_sync = p->opts.disable_sync;
