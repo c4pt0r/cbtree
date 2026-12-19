@@ -7797,9 +7797,12 @@ typedef struct PutReq {
 
 struct CbtreeDB {
     BtPager *pager;
-    pthread_mutex_t write_mu;
     _Atomic bool tx_active;
-    _Atomic(PutReq *) put_q; /* durable puts queued for combining (LIFO stack) */
+    /* write_mu and put_q get cache lines of their own: waiting writers retry trylock / CAS on
+     * them, which must not evict the fields the lock holder reads on every put. */
+    alignas(64) pthread_mutex_t write_mu;
+    alignas(64) _Atomic(PutReq *) put_q; /* durable puts queued for combining (LIFO stack) */
+    alignas(64) char put_q_pad_end_;
     pthread_mutex_t put_mu;  /* parks waiters of queued puts (never held with write_mu waits) */
     pthread_cond_t put_cv;   /* broadcast after each combining round and unlock */
 };
@@ -10161,7 +10164,7 @@ CbtreeStatus cbtree_open(const char *db_path, const CbtreeOptions *opts, CbtreeD
         }
     }
 
-    CbtreeDB *db = calloc(1, sizeof(CbtreeDB));
+    CbtreeDB *db = bt_calloc_aligned64(sizeof(CbtreeDB));
     if (!db) {
         bt_pager_close(pager);
         return CBTREE_ERR_NOMEM;
