@@ -4762,34 +4762,13 @@ static CbtreeStatus pager_init_or_recover(BtPager *p, uint32_t explicit_page_siz
     if (fstat(p->db_fd, &st) != 0) return CBTREE_ERR_IO;
 
     if (st.st_size == 0) {
-        /* A new database: a second WAL file left by a deleted one must never be replayed. */
-        if (p->wal_alt && p->wal_alt->fd >= 0 && !p->opts.read_only &&
-            ftruncate(p->wal_alt->fd, 0) != 0) {
+        /* A new database. Its Meta Page is written below before its WAL is ever used, so a WAL
+         * next to an empty file was left by a deleted database (and with no Meta Page there is
+         * no db_id to check it against): never replay it. */
+        if (p->opts.read_only) return CBTREE_ERR_CORRUPT_META;
+        if (p->wal_alt && p->wal_alt->fd >= 0 && ftruncate(p->wal_alt->fd, 0) != 0) {
             return CBTREE_ERR_IO;
         }
-        bool has_wal = false;
-        CbtreeStatus wst = bt_wal_recover(p->wal, explicit_page_size, 0, &has_wal);
-        if (wst != CBTREE_OK) return wst;
-
-        if (has_wal && p->wal->index_count > 0) {
-            uint8_t *buf = bt_alloc_aligned64(p->wal->page_size);
-            if (!buf) return CBTREE_ERR_NOMEM;
-            bool found_meta = false;
-            wst = bt_wal_read_page(p->wal, CBTREE_META_PAGE_ID, buf, &found_meta);
-            if (wst == CBTREE_OK && found_meta) {
-                BtMetaPage wm;
-                wst = bt_meta_decode(buf, p->wal->page_size, &wm);
-                free(buf);
-                if (wst != CBTREE_OK) return wst;
-                p->meta = wm;
-                p->page_size = wm.page_size;
-                return CBTREE_OK;
-            }
-            free(buf);
-            if (wst != CBTREE_OK) return wst;
-        }
-
-        if (p->opts.read_only) return CBTREE_ERR_CORRUPT_META;
         uint32_t ps = p->opts.page_size;
         p->page_size = ps;
         memset(&p->meta, 0, sizeof(p->meta));
@@ -4808,7 +4787,7 @@ static CbtreeStatus pager_init_or_recover(BtPager *p, uint32_t explicit_page_siz
         if (!p->opts.disable_sync) {
             if (fsync(p->db_fd) != 0) return CBTREE_ERR_IO;
         }
-        CbtreeStatus rst = pager_reset_wal_on_open(p, ps, p->meta.checkpoint_epoch + 1, has_wal);
+        CbtreeStatus rst = pager_reset_wal_on_open(p, ps, p->meta.checkpoint_epoch + 1, false);
         if (rst == CBTREE_OK && !p->opts.disable_sync) {
             sync_parent_dir(p->db_path);
         }

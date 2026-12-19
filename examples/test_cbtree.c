@@ -4620,6 +4620,51 @@ static void test_prealloc_wal_from_other_timeline(void) {
     tests_run++;
 }
 
+/* An empty db file was opened as a database whose Meta Page might still be in the WAL: recovery
+ * replayed <db>.wal without a db_id check. A database deleted without its WAL (not checkpointed
+ * since its last writes) then came back at that path: its records reappeared in the new database,
+ * or, when part of its tree had been checkpointed into the deleted file, the new database adopted
+ * a tree it does not hold and every write failed with CBTREE_ERR_CORRUPT_PAGE. */
+static void test_new_db_ignores_deleted_dbs_wal(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "deleted_db_wal");
+    CbtreeOptions o = cbtree_options_default();
+    o.auto_checkpoint_frames = -1;
+    o.disable_background_checkpoint = true;
+    for (int mode = 0; mode < 2; mode++) { /* 1: half of the old tree checkpointed into <db> */
+        CbtreeDB *db = NULL;
+        ASSERT_OK(cbtree_open(path, &o, &db));
+        for (int i = 0; i < 1000; i++) {
+            if (mode == 1 && i == 500) ASSERT_OK(cbtree_checkpoint(db));
+            tl_put(db, "old", i);
+        }
+        ASSERT_OK(cbtree_close(db)); /* the WAL still holds the old database's last writes */
+        ASSERT_TRUE(unlink(path) == 0);
+
+        ASSERT_OK(cbtree_open(path, &o, &db));
+        ASSERT_TRUE(tl_count(db, "old", 1000) == 0);
+        for (int i = 0; i < 300; i++) tl_put(db, "new", i);
+        verify_db(db, "new db next to a deleted db's WAL");
+        ASSERT_OK(cbtree_close(db));
+        ASSERT_OK(cbtree_open(path, &o, &db));
+        ASSERT_TRUE(tl_count(db, "old", 1000) == 0);
+        ASSERT_TRUE(tl_count(db, "new", 300) == 300);
+        verify_db(db, "reopened new db");
+        ASSERT_OK(cbtree_close(db));
+
+        /* A read-only open of an empty file finds no database, whatever WAL lies next to it. */
+        ASSERT_TRUE(unlink(path) == 0);
+        int fd = open(path, O_CREAT | O_RDWR, 0644);
+        ASSERT_TRUE(fd >= 0);
+        close(fd);
+        CbtreeOptions ro = o;
+        ro.read_only = true;
+        ASSERT_TRUE(cbtree_open(path, &ro, &db) == CBTREE_ERR_CORRUPT_META);
+        cleanup_db_files(path);
+    }
+    tests_run++;
+}
+
 /* Durable puts from many threads are combined: whichever writer holds write_mu runs the queued
  * puts. Interleaved logical batches (which route queued puts through cbtree_put_batch) and
  * explicit transactions (which hold write_mu) must not lose or reorder any of them. */
@@ -6088,6 +6133,7 @@ int main(void) {
     test_large_batch_stays_on_logical_wal();
     test_issue24_background_checkpoint_crash_points();
     test_prealloc_wal_from_other_timeline();
+    test_new_db_ignores_deleted_dbs_wal();
     test_combined_durable_puts();
     test_combined_put_returns_while_write_mu_held();
     test_overflow_chain_free_and_runs();
