@@ -5958,8 +5958,9 @@ static CbtreeStatus bt_pager_peek_next(BtPager *p, const BtNode *leaf, CbtreePag
         if (leaf) return pin_next_leaf_locked(p, leaf, out_next); /* caches and swizzles */
         BtNode *n = NULL;
         CbtreeStatus st = pager_pin_node_locked(p, next_id, NULL, &n);
-        /* A cold load may drop cache_mu: the link must still be current afterwards. */
-        if (st == CBTREE_OK && atomic_load_explicit(&p->publish_seq, memory_order_relaxed) != src_pub) {
+        /* A cold load may drop cache_mu: the link must still be current afterwards.
+         * Even a failed pin can be a stale page ID after compaction shrank the file. */
+        if (atomic_load_explicit(&p->publish_seq, memory_order_relaxed) != src_pub) {
             st = (CbtreeStatus)CBTREE_INTERNAL_RETRY;
         }
         if (st == CBTREE_OK && n->type == CBTREE_PAGE_FREE) st = (CbtreeStatus)CBTREE_INTERNAL_RETRY;
