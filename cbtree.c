@@ -6204,7 +6204,16 @@ static inline uint64_t read_attempt_begin(BtPager *p) {
  * WAL index update + publish + seq bump share one cache_mu section, so a freed page observed while
  * publish_seq is unchanged means the published tree itself references a FREE page (corruption). */
 static inline bool read_attempt_should_retry(BtPager *p, uint64_t seq0) {
-    if (atomic_load_explicit(&p->publish_seq, memory_order_acquire) != seq0) {
+    /* A reader can encounter INTERNAL_RETRY while a cache publish is still in progress,
+     * before publish_seq is bumped at the end. Treat an unstable cache seqlock as transient too. */
+    uint64_t cache0 = atomic_load_explicit(&p->cache_seq, memory_order_acquire);
+    if (cache0 & 1) {
+        sched_yield();
+        return true;
+    }
+    uint64_t pub = atomic_load_explicit(&p->publish_seq, memory_order_acquire);
+    uint64_t cache1 = atomic_load_explicit(&p->cache_seq, memory_order_acquire);
+    if (cache0 != cache1 || (cache1 & 1) || pub != seq0) {
         sched_yield();
         return true;
     }
