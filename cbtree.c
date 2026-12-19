@@ -7775,6 +7775,10 @@ struct CbtreeTx {
     CbtreeDB *db;
     BtTxState ts;
     bool finished;
+    /* Logical-dirty pages existed at begin: the tx records its puts/deletes in `log` so commit can
+     * append them as one logical WALL record instead of a checkpoint (physical WALF must not follow
+     * WALL in one epoch). NULL otherwise, or once recording failed / was bypassed. */
+    struct CbtreeWriteBatch *log;
     /* First error of a put/delete that may have changed the tx's staged pages partway (e.g. an
      * old overflow chain freed before an allocation failed): the tx can no longer commit. */
     CbtreeStatus failed;
@@ -10771,6 +10775,8 @@ static CbtreeStatus tx_unflatten_node(BtTxState *ts, BtNode *leaf) {
     return tx_slot_put(ts, leaf->id, mut, true);
 }
 
+static void tx_log_drop(CbtreeTx *tx);
+
 CbtreeStatus cbtree_put_batch(CbtreeDB *db,
                               const void *const *keys, const size_t *key_lens,
                               const void *const *vals, const size_t *val_lens,
@@ -10798,6 +10804,7 @@ CbtreeStatus cbtree_put_batch(CbtreeDB *db,
         CbtreeTx *tx = NULL;
         CbtreeStatus st = cbtree_begin(db, &tx);
         if (st != CBTREE_OK) return st;
+        tx_log_drop(tx); /* staged below without recording: overflow values commit physically */
         tx->ts.borrow_overflow_vals = true; /* caller's vals[] remain valid until commit returns */
         /* One EBR guard for the whole loop (cbtree_tx_put() would take one per key). */
         int ebr_slot = bt_ebr_enter(&db->pager->ebr);
@@ -12678,6 +12685,35 @@ CbtreeStatus cbtree_verify(CbtreeDB *db, char *err_buf, size_t err_buf_len) {
 
 /* ==================== Explicit Transactions ==================== */
 
+struct CbtreeWriteBatch;
+CbtreeWriteBatch *cbtree_batch_new(void);
+static CbtreeStatus batch_append_op(CbtreeWriteBatch *b, uint8_t op, const void *key, size_t klen,
+                                    const void *val, size_t vlen);
+static CbtreeStatus bt_wal_append_write_batch(BtWAL *w, uint64_t lsn, const CbtreeWriteBatch *b);
+
+/* Caller holds write_mu. Like batch_commit_locked: checkpoint up front only when the logical
+ * dirty set is close to the No-Steal budget, so a logical tx commit still has room. */
+static CbtreeStatus tx_begin_prepare_locked(CbtreeDB *db) {
+    BtPager *p = db->pager;
+    if (p->logical_dirty_count > 0 && p->logical_dirty_count * 4 >= (size_t)p->cache.cap * 3) {
+        return bt_pager_checkpoint(p);
+    }
+    return CBTREE_OK;
+}
+
+#define CBTREE_TX_LOG_MAX_BYTES (64U * 1024U * 1024U)
+
+/* Stops recording: commit then takes the checkpoint + physical path. */
+static void tx_log_drop(CbtreeTx *tx) {
+    if (tx->log) {
+        cbtree_batch_free(tx->log);
+        tx->log = NULL;
+    }
+}
+
+static void tx_log_op(CbtreeTx *tx, uint8_t op, const void *key, size_t klen, const void *val, size_t vlen);
+static CbtreeStatus tx_commit_locked(CbtreeTx *tx, uint64_t *out_sync_lsn);
+
 CbtreeStatus cbtree_begin(CbtreeDB *db, CbtreeTx **out_tx) {
     if (!db || !out_tx) return CBTREE_ERR_INVALID_ARG;
     CbtreeStatus wck = db_check_writable(db);
@@ -12687,13 +12723,13 @@ CbtreeStatus cbtree_begin(CbtreeDB *db, CbtreeTx **out_tx) {
         pthread_mutex_unlock(&db->write_mu);
         return CBTREE_ERR_TX_ACTIVE;
     }
-    /* Preserve WAL recovery invariant: never emit physical WALF after logical WALL in the same epoch. */
-    if (db->pager->logical_dirty_count > 0) {
-        CbtreeStatus cst = bt_pager_checkpoint(db->pager);
-        if (cst != CBTREE_OK) {
-            pthread_mutex_unlock(&db->write_mu);
-            return cst;
-        }
+    /* Preserve WAL recovery invariant: never emit physical WALF after logical WALL in the same epoch.
+     * With logical-dirty pages the tx records its ops and commits them logically (tx_commit_locked);
+     * only a nearly full No-Steal budget still checkpoints here. */
+    CbtreeStatus cst = tx_begin_prepare_locked(db);
+    if (cst != CBTREE_OK) {
+        pthread_mutex_unlock(&db->write_mu);
+        return cst;
     }
 
     CbtreeTx *tx = calloc(1, sizeof(CbtreeTx));
@@ -12701,8 +12737,11 @@ CbtreeStatus cbtree_begin(CbtreeDB *db, CbtreeTx **out_tx) {
         pthread_mutex_unlock(&db->write_mu);
         return CBTREE_ERR_NOMEM;
     }
+    /* Optional: without the log (allocation failed), commit checkpoints first as it used to. */
+    if (db->pager->logical_dirty_count > 0) tx->log = cbtree_batch_new();
     CbtreeStatus st = bt_tx_state_init(&tx->ts, db->pager);
     if (st != CBTREE_OK) {
+        tx_log_drop(tx);
         free(tx);
         pthread_mutex_unlock(&db->write_mu);
         return st;
@@ -12725,6 +12764,7 @@ CbtreeStatus cbtree_tx_put(CbtreeTx *tx, const void *key, size_t key_len, const 
     st = tree_put(&tx->ts, (const uint8_t *)key, key_len, (const uint8_t *)val, val_len);
     bt_ebr_exit(ebr, slot);
     if (st != CBTREE_OK) tx->failed = st;
+    else tx_log_op(tx, 1, key, key_len, val, val_len);
     return st;
 }
 
@@ -12752,6 +12792,7 @@ CbtreeStatus cbtree_tx_delete(CbtreeTx *tx, const void *key, size_t key_len, boo
     CbtreeStatus st = tree_delete(&tx->ts, (const uint8_t *)key, key_len, &deleted);
     bt_ebr_exit(ebr, slot);
     if (st != CBTREE_OK) tx->failed = st;
+    else if (deleted) tx_log_op(tx, 2, key, key_len, NULL, 0);
     if (out_deleted) *out_deleted = deleted;
     return st;
 }
@@ -12800,9 +12841,10 @@ CbtreeStatus cbtree_tx_commit(CbtreeTx *tx) {
     uint64_t sync_lsn = 0;
     /* No EBR guard: the commit only publishes tx-owned nodes and looks up cached ones under
      * cache_mu, and a guard here would stall reclamation for the whole publish. */
-    CbtreeStatus st = bt_tx_state_commit(&tx->ts, CBTREE_OP_BATCH, &sync_lsn);
+    CbtreeStatus st = tx_commit_locked(tx, &sync_lsn);
     db->tx_active = false;
     bt_tx_state_destroy(&tx->ts);
+    tx_log_drop(tx);
     free(tx);
     pthread_mutex_unlock(&db->write_mu);
     if (st == CBTREE_OK && sync_lsn > 0) {
@@ -12820,6 +12862,7 @@ void cbtree_tx_rollback(CbtreeTx *tx) {
         bt_tx_state_destroy(&tx->ts);
         pthread_mutex_unlock(&db->write_mu);
     }
+    tx_log_drop(tx);
     free(tx);
 }
 
@@ -12836,20 +12879,21 @@ CbtreeStatus cbtree_try_begin(CbtreeDB *db, CbtreeTx **out_tx) {
         pthread_mutex_unlock(&db->write_mu);
         return CBTREE_ERR_TX_ACTIVE;
     }
-    if (db->pager->logical_dirty_count > 0) {
-        CbtreeStatus cst = bt_pager_checkpoint(db->pager);
-        if (cst != CBTREE_OK) {
-            pthread_mutex_unlock(&db->write_mu);
-            return cst;
-        }
+    CbtreeStatus cst = tx_begin_prepare_locked(db);
+    if (cst != CBTREE_OK) {
+        pthread_mutex_unlock(&db->write_mu);
+        return cst;
     }
     CbtreeTx *tx = calloc(1, sizeof(CbtreeTx));
     if (!tx) {
         pthread_mutex_unlock(&db->write_mu);
         return CBTREE_ERR_NOMEM;
     }
+    /* Optional: without the log (allocation failed), commit checkpoints first as it used to. */
+    if (db->pager->logical_dirty_count > 0) tx->log = cbtree_batch_new();
     CbtreeStatus st = bt_tx_state_init(&tx->ts, db->pager);
     if (st != CBTREE_OK) {
+        tx_log_drop(tx);
         free(tx);
         pthread_mutex_unlock(&db->write_mu);
         return st;
@@ -13113,6 +13157,69 @@ static CbtreeStatus bt_wal_append_write_batch(BtWAL *w, uint64_t lsn, const Cbtr
     return CBTREE_OK;
 }
 
+/* Records one tx op for a logical commit; anything the WALL record cannot carry drops the log.
+ * The cap counts the key and value bytes, the op array at its capacity after this op (it grows
+ * like batch_append_op's) and the WALL record's 7-byte header per op. A tx that has staged as
+ * many pages as the cache holds drops the log too: its commit takes the checkpoint path. */
+static void tx_log_op(CbtreeTx *tx, uint8_t op, const void *key, size_t klen, const void *val, size_t vlen) {
+    CbtreeWriteBatch *b = tx->log;
+    if (!b) return;
+    BtPager *p = tx->db->pager;
+    size_t ops = b->count + 1;
+    size_t ops_cap = ops <= b->cap ? b->cap : (b->cap == 0 ? 32 : b->cap * 2);
+    size_t bytes = b->buf_len + klen + vlen + ops_cap * sizeof(BtBatchOp) + ops * 7U;
+    if ((op == 1 && needs_overflow(p->page_size, klen, vlen)) || bytes > CBTREE_TX_LOG_MAX_BYTES ||
+        tx->ts.slot_count >= (size_t)p->cache.cap ||
+        batch_append_op(b, op, key, klen, val, vlen) != CBTREE_OK) {
+        tx_log_drop(tx);
+    }
+}
+
+/* Caller holds write_mu with tx->ts staged. Commits the tx; when logical-dirty pages exist it must
+ * not write physical frames after their WALL records, so it either appends the recorded ops as one
+ * logical record (replayed in order with the other logical batches) or checkpoints first. */
+static CbtreeStatus tx_commit_locked(CbtreeTx *tx, uint64_t *out_sync_lsn) {
+    BtPager *p = tx->db->pager;
+    BtTxState *ts = &tx->ts;
+    *out_sync_lsn = 0;
+    if (p->logical_dirty_count == 0) return bt_tx_state_commit(ts, CBTREE_OP_BATCH, out_sync_lsn);
+    if (!ts->has_op) return CBTREE_OK;
+
+    bool logical = tx->log != NULL && tx->log->count > 0;
+    if (logical) {
+        size_t new_dirty = 0, total_dirty = 0;
+        cache_lock(p);
+        for (size_t k = 0; k < ts->slot_count; k++) {
+            BtTxSlot *sl = &ts->slots[ts->used_pos[k]];
+            if (sl->node && sl->node->is_dirty) {
+                total_dirty++;
+                if (!logical_dirty_has(p, sl->id)) new_dirty++;
+            }
+        }
+        cache_unlock(p);
+        if (total_dirty >= (size_t)p->cache.cap || p->logical_dirty_count + new_dirty >= (size_t)p->cache.cap) {
+            logical = false;
+        }
+    }
+    if (logical) {
+        uint64_t next_lsn = p->meta.last_lsn + 1;
+        CbtreeStatus st = bt_tx_state_prepare_logical(ts);
+        if (st == CBTREE_OK) st = bt_wal_append_write_batch(p->wal, next_lsn, tx->log);
+        if (st == CBTREE_OK) st = bt_tx_state_publish_logical(ts, next_lsn);
+        if (st != CBTREE_OK) return st;
+        bool ckpt_done = false;
+        st = pager_auto_checkpoint(p, &ckpt_done);
+        if (st == CBTREE_OK && !ckpt_done && !p->opts.disable_sync) *out_sync_lsn = next_lsn;
+        return st;
+    }
+    CbtreeStatus st = bt_pager_checkpoint(p);
+    if (st != CBTREE_OK) return st;
+    ts->meta.checkpoint_epoch = p->meta.checkpoint_epoch;
+    ts->meta.checkpoint_lsn = p->meta.checkpoint_lsn;
+    return bt_tx_state_commit(ts, CBTREE_OP_BATCH, out_sync_lsn);
+}
+
+
 /* Applies a validated, overflow-free `batch` through the compact logical WAL (caller holds write_mu
  * and no explicit tx is active). Falls back to one physical WALF commit when the dirty pages would
  * exceed the No-Steal budget. `*out_first_deleted` reports whether op 0 removed a key. */
@@ -13226,6 +13333,7 @@ CbtreeStatus cbtree_batch_commit(CbtreeDB *db, const CbtreeWriteBatch *batch) {
         CbtreeTx *tx = NULL;
         CbtreeStatus st = cbtree_begin(db, &tx);
         if (st != CBTREE_OK) return st;
+        tx_log_drop(tx); /* staged below without recording: overflow values commit physically */
         /* One EBR guard for the whole loop (the cbtree_tx_* calls would take one per op). */
         int ebr_slot = bt_ebr_enter(&db->pager->ebr);
         for (size_t i = 0; i < batch->count && st == CBTREE_OK; i++) {
