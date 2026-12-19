@@ -10647,7 +10647,7 @@ static void put_combine_locked(CbtreeDB *db) {
                 PutReq *rest = put_coalesce_logical_locked(db, fifo);
                 if (rest == fifo) break;
                 fifo = rest;
-            } else if (fifo->next) {
+            } else if (fifo->next && !db->pager->opts.disable_sync) {
                 PutReq *rest = put_coalesce_locked(db, fifo);
                 if (rest == fifo) break; /* failed, nothing applied: one by one below */
                 fifo = rest;
