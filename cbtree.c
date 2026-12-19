@@ -7768,6 +7768,7 @@ struct CbtreeTx {
     /* First error of a put/delete that may have changed the tx's staged pages partway (e.g. an
      * old overflow chain freed before an allocation failed): the tx can no longer commit. */
     CbtreeStatus failed;
+    uint64_t writes; /* put/delete calls past argument checks (see tx_scan_run) */
 };
 
 typedef struct {
@@ -8754,17 +8755,6 @@ static CbtreeStatus tree_scan_impl(ReadCtx *ctx,
                     bool cont = cb(keys[i], klens[i], ov_buf, ov_len, user_data);
                     free(ov_buf);
                     if (!cont) return CBTREE_OK;
-                    /* A tx scan re-peeks its private leaf, which the callback may have mutated in
-                     * place. A lock-free scan keeps walking its own EBR-protected, immutable leaf:
-                     * re-pinning the page by ID could return a newer, shorter version. */
-                    if (ctx->ts != NULL && i + 1 < cnt) {
-                        ost = ctx_peek_node(ctx, leaf->id, &leaf);
-                        if (ost != CBTREE_OK) return ost;
-                        keys = leaf->keys;
-                        klens = leaf->key_lens;
-                        vals = leaf->vals;
-                        vlens = leaf->val_lens;
-                    }
                 } else {
                     if (!cb(keys[i], klens[i], vals[i], vlens[i], user_data)) {
                         return CBTREE_OK;
@@ -12710,6 +12700,7 @@ CbtreeStatus cbtree_tx_put(CbtreeTx *tx, const void *key, size_t key_len, const 
     if (tx->failed != CBTREE_OK) return tx->failed;
     CbtreeStatus st = validate_kv(tx->db->pager->page_size, key, key_len, val, val_len);
     if (st != CBTREE_OK) return st; /* rejected before anything changed */
+    tx->writes++;
     BtEbr *ebr = &tx->db->pager->ebr;
     int slot = bt_ebr_enter(ebr);
     st = tree_put(&tx->ts, (const uint8_t *)key, key_len, (const uint8_t *)val, val_len);
@@ -12736,6 +12727,7 @@ CbtreeStatus cbtree_tx_delete(CbtreeTx *tx, const void *key, size_t key_len, boo
     if (!tx || tx->finished) return CBTREE_ERR_TX_ACTIVE;
     if (tx->failed != CBTREE_OK) return tx->failed;
     if (!key || key_len == 0) return CBTREE_ERR_KEY_EMPTY; /* rejected before anything changed */
+    tx->writes++;
     bool deleted = false;
     BtEbr *ebr = &tx->db->pager->ebr;
     int slot = bt_ebr_enter(ebr);
@@ -12746,6 +12738,69 @@ CbtreeStatus cbtree_tx_delete(CbtreeTx *tx, const void *key, size_t key_len, boo
     return st;
 }
 
+/* A tx scan walks the transaction's private leaves, which a cbtree_tx_put()/cbtree_tx_delete()
+ * from its callback changes in place, splits, merges or frees. So the walk stops after any
+ * callback that wrote, and tx_scan_run() starts it again right after the last key delivered,
+ * in the updated tree. */
+typedef struct {
+    CbtreeTx *tx;
+    CbtreeScanCallback cb;
+    void *user_data;
+    size_t emitted;
+    bool resume;     /* the last callback wrote and asked to go on */
+    bool bad_key;    /* a key longer than CBTREE_MAX_KEY_LIMIT: only a corrupt page holds one */
+    size_t key_len;
+    uint8_t key[CBTREE_MAX_KEY_LIMIT]; /* last key delivered: the callback may free the original */
+} TxScanCtx;
+
+static bool tx_scan_cb(const uint8_t *key, size_t key_len, const uint8_t *val, size_t val_len,
+                       void *user_data) {
+    TxScanCtx *c = (TxScanCtx *)user_data;
+    if (key_len > sizeof(c->key)) {
+        c->bad_key = true;
+        return false;
+    }
+    memcpy(c->key, key, key_len);
+    c->key_len = key_len;
+    uint64_t writes = c->tx->writes;
+    bool cont = c->cb(key, key_len, val, val_len, c->user_data);
+    c->emitted++;
+    if (c->tx->writes == writes) return cont;
+    c->resume = cont;
+    return false;
+}
+
+static CbtreeStatus tx_scan_run(CbtreeTx *tx, const uint8_t *start, size_t start_len,
+                                const uint8_t *end, size_t end_len,
+                                const uint8_t *prefix, size_t prefix_len, size_t limit,
+                                CbtreeScanCallback cb, void *user_data) {
+    TxScanCtx c = {.tx = tx, .cb = cb, .user_data = user_data};
+    ScanResume rs = {0};
+    ReadCtx ctx = {.pager = tx->db->pager, .ts = &tx->ts};
+    CbtreeStatus st;
+    for (;;) {
+        c.resume = false;
+        int slot = bt_ebr_enter(&ctx.pager->ebr);
+        st = tree_scan_impl(&ctx, start, start_len, end, end_len, prefix, prefix_len,
+                            limit, tx_scan_cb, &c, &rs);
+        bt_ebr_exit(&ctx.pager->ebr, slot);
+        if (st == CBTREE_OK && c.bad_key) st = CBTREE_ERR_CORRUPT_PAGE;
+        if (st != CBTREE_OK || !c.resume) break;
+        if (tx->failed != CBTREE_OK) { /* the callback's write aborted the transaction */
+            st = tx->failed;
+            break;
+        }
+        if (limit > 0 && c.emitted >= limit) break;
+        st = scan_save_resume(&rs, c.key, c.key_len, c.emitted, true);
+        if (st != (CbtreeStatus)CBTREE_INTERNAL_RETRY) break;
+    }
+    free(rs.key);
+    free(rs.rbuf);
+    /* No commit can free a page under a tx scan (it holds write_mu): a retry means corruption. */
+    if (st == (CbtreeStatus)CBTREE_INTERNAL_RETRY) st = CBTREE_ERR_CORRUPT_PAGE;
+    return st;
+}
+
 CbtreeStatus cbtree_tx_scan(CbtreeTx *tx, const void *start, size_t start_len,
                     const void *end, size_t end_len, size_t limit,
                     CbtreeScanCallback cb, void *user_data) {
@@ -12753,13 +12808,8 @@ CbtreeStatus cbtree_tx_scan(CbtreeTx *tx, const void *start, size_t start_len,
     if (tx->failed != CBTREE_OK) return tx->failed;
     if (!cb || (!start && start_len > 0) || (!end && end_len > 0)) return CBTREE_ERR_INVALID_ARG;
 
-    ReadCtx ctx = {.pager = tx->db->pager, .ts = &tx->ts};
-    int slot = bt_ebr_enter(&ctx.pager->ebr);
-    CbtreeStatus st = tree_scan_impl(&ctx, (const uint8_t *)start, start_len,
-                                     (const uint8_t *)end, end_len, NULL, 0,
-                                     limit, cb, user_data, NULL);
-    bt_ebr_exit(&ctx.pager->ebr, slot);
-    return st;
+    return tx_scan_run(tx, (const uint8_t *)start, start_len, (const uint8_t *)end, end_len,
+                       NULL, 0, limit, cb, user_data);
 }
 
 CbtreeStatus cbtree_tx_prefix_scan(CbtreeTx *tx, const void *prefix, size_t prefix_len, size_t limit,
@@ -12768,14 +12818,10 @@ CbtreeStatus cbtree_tx_prefix_scan(CbtreeTx *tx, const void *prefix, size_t pref
     if (tx->failed != CBTREE_OK) return tx->failed;
     if (!cb || (!prefix && prefix_len > 0)) return CBTREE_ERR_INVALID_ARG;
 
-    ReadCtx ctx = {.pager = tx->db->pager, .ts = &tx->ts};
-    int slot = bt_ebr_enter(&ctx.pager->ebr);
-    CbtreeStatus st = tree_scan_impl(&ctx, NULL, 0, NULL, 0,
-                                     (prefix && prefix_len > 0) ? (const uint8_t *)prefix : NULL,
-                                     (prefix && prefix_len > 0) ? prefix_len : 0,
-                                     limit, cb, user_data, NULL);
-    bt_ebr_exit(&ctx.pager->ebr, slot);
-    return st;
+    return tx_scan_run(tx, NULL, 0, NULL, 0,
+                       (prefix && prefix_len > 0) ? (const uint8_t *)prefix : NULL,
+                       (prefix && prefix_len > 0) ? prefix_len : 0,
+                       limit, cb, user_data);
 }
 
 CbtreeStatus cbtree_tx_commit(CbtreeTx *tx) {

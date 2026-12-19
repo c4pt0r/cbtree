@@ -2948,6 +2948,127 @@ static void test_scan_callback_shrinks_leaf(void) {
     tests_run++;
 }
 
+typedef struct {
+    CbtreeTx *tx;
+    int mode; /* 0: the first call adds b and z00..z39; 1: delete each key; 2: at "a", delete "b" */
+    int calls;
+    bool bad;
+    char out[2048]; /* keys delivered, each followed by ',' */
+    size_t out_len;
+} TxScanWrites;
+
+static bool tx_scan_writes_cb(const uint8_t *k, size_t kl, const uint8_t *v, size_t vl, void *ud) {
+    TxScanWrites *s = (TxScanWrites *)ud;
+    (void)v;
+    (void)vl;
+    if (s->out_len + kl + 2 > sizeof(s->out)) {
+        s->bad = true;
+        return false;
+    }
+    memcpy(s->out + s->out_len, k, kl);
+    s->out_len += kl;
+    s->out[s->out_len++] = ',';
+    s->out[s->out_len] = '\0';
+    if (s->mode == 0 && s->calls == 0) {
+        if (cbtree_tx_put(s->tx, "b", 1, "v", 1) != CBTREE_OK) s->bad = true;
+        for (int i = 0; i < 40; i++) {
+            char key[16];
+            snprintf(key, sizeof(key), "z%02d", i);
+            if (cbtree_tx_put(s->tx, key, 3, "v", 1) != CBTREE_OK) s->bad = true;
+        }
+    } else if (s->mode == 1) {
+        char key[16];
+        bool deleted = false;
+        memcpy(key, k, kl);
+        if (cbtree_tx_delete(s->tx, key, kl, &deleted) != CBTREE_OK || !deleted) s->bad = true;
+    } else if (s->mode == 2 && kl == 1 && k[0] == 'a') {
+        if (cbtree_tx_delete(s->tx, "b", 1, NULL) != CBTREE_OK) s->bad = true;
+    }
+    s->calls++;
+    return true;
+}
+
+/* A tx scan walked the transaction's private leaf with array pointers and an entry count taken
+ * before the callback ran. A callback that wrote through the same transaction reallocated, split,
+ * merged or freed that leaf: reads of freed memory, keys skipped or delivered twice, or
+ * CBTREE_ERR_CORRUPT_PAGE. The scan must instead go on after the last key it delivered. */
+static void test_tx_scan_callback_writes(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "tx_scan_writes");
+    CbtreeOptions opts = cbtree_options_default();
+    opts.page_size = 512;
+    opts.disable_sync = true;
+    opts.disable_background_checkpoint = true;
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+
+    char want[2048];
+    size_t wl = (size_t)snprintf(want, sizeof(want), "a,b,c,");
+    for (int i = 0; i < 40; i++) wl += (size_t)snprintf(want + wl, sizeof(want) - wl, "z%02d,", i);
+
+    /* Keys added by the callback: after the current key they are delivered, once each. */
+    for (size_t limit = 0; limit <= 3; limit += 3) {
+        CbtreeTx *tx = NULL;
+        ASSERT_OK(cbtree_begin(db, &tx));
+        ASSERT_OK(cbtree_tx_put(tx, "a", 1, "v", 1));
+        ASSERT_OK(cbtree_tx_put(tx, "c", 1, "v", 1));
+        TxScanWrites s = {.tx = tx, .mode = 0};
+        ASSERT_OK(cbtree_tx_scan(tx, NULL, 0, NULL, 0, limit, tx_scan_writes_cb, &s));
+        ASSERT_TRUE(!s.bad);
+        if (limit == 0) {
+            ASSERT_TRUE(strcmp(s.out, want) == 0);
+        } else {
+            ASSERT_TRUE(strcmp(s.out, "a,b,c,") == 0);
+        }
+        cbtree_tx_rollback(tx);
+    }
+
+    /* A key the callback deletes before the scan reaches it is not delivered. */
+    {
+        CbtreeTx *tx = NULL;
+        ASSERT_OK(cbtree_begin(db, &tx));
+        ASSERT_OK(cbtree_tx_put(tx, "a", 1, "v", 1));
+        ASSERT_OK(cbtree_tx_put(tx, "b", 1, "v", 1));
+        ASSERT_OK(cbtree_tx_put(tx, "z", 1, "v", 1));
+        TxScanWrites s = {.tx = tx, .mode = 2};
+        ASSERT_OK(cbtree_tx_scan(tx, NULL, 0, NULL, 0, 0, tx_scan_writes_cb, &s));
+        ASSERT_TRUE(!s.bad);
+        ASSERT_TRUE(strcmp(s.out, "a,z,") == 0);
+        cbtree_tx_rollback(tx);
+    }
+
+    /* Deleting each key as it is delivered (inline and overflow values) frees and merges leaves. */
+    {
+        uint8_t big[700];
+        memset(big, 'o', sizeof(big));
+        CbtreeTx *tx = NULL;
+        ASSERT_OK(cbtree_begin(db, &tx));
+        ASSERT_OK(cbtree_tx_put(tx, "j", 1, "v", 1));
+        ASSERT_OK(cbtree_tx_put(tx, "l", 1, "v", 1));
+        wl = 0;
+        for (int i = 0; i < 200; i++) {
+            char key[16];
+            snprintf(key, sizeof(key), "k%03d", i);
+            ASSERT_OK(cbtree_tx_put(tx, key, 4, big, i % 3 == 0 ? sizeof(big) : 1));
+            wl += (size_t)snprintf(want + wl, sizeof(want) - wl, "%s,", key);
+        }
+        TxScanWrites s = {.tx = tx, .mode = 1};
+        ASSERT_OK(cbtree_tx_prefix_scan(tx, "k", 1, 0, tx_scan_writes_cb, &s));
+        ASSERT_TRUE(!s.bad);
+        ASSERT_TRUE(strcmp(s.out, want) == 0);
+        ASSERT_OK(cbtree_tx_commit(tx));
+        size_t left = 0;
+        ASSERT_OK(cbtree_scan(db, NULL, 0, NULL, 0, 0, count_scan_cb, &left));
+        ASSERT_TRUE(left == 2);
+    }
+
+    char err[256];
+    ASSERT_OK(cbtree_verify(db, err, sizeof(err)));
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
 /* WAL index entries packed the compact frame length into bits 48..63, so frames with >= 32768
  * payload bytes (32/64KB pages) became negative = "empty slot": reads missed them and checkpoints
  * never wrote them back. */
@@ -6070,6 +6191,7 @@ int main(void) {
     test_issue10_compact_concurrent_readers();
     test_prealloc_stale_tail_not_resurrected();
     test_scan_callback_shrinks_leaf();
+    test_tx_scan_callback_writes();
     test_large_page_wal_frames_indexed();
     test_issue13_write_paths_hold_ebr();
     test_issue14_compact_persists_epoch();
