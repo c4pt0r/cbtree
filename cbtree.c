@@ -12289,15 +12289,22 @@ static CBTREE_NOINLINE void gv_emit_slow(CbtreeDB *db, const void *key, size_t k
             fn(ud, out_idx, CBTREE_OK, stack_buf, vl);
             return;
         }
+        /* The whole chain was just read and checked and the value is longer than 4 KiB: a
+         * get_into into the same 4 KiB buffer would read the chain again only to say so too. */
+        if (st == CBTREE_ERR_BUFFER_TOO_SMALL) goto full_read;
     }
+    {
+        size_t vl = 0;
+        CbtreeStatus st = cbtree_get_into(db, key, klen, stack_buf, sizeof(stack_buf), &vl);
+        if (CBTREE_LIKELY(st != CBTREE_ERR_BUFFER_TOO_SMALL)) {
+            fn(ud, out_idx, st, st == CBTREE_OK ? stack_buf : NULL, st == CBTREE_OK ? vl : 0);
+            return;
+        }
+    }
+full_read:;
     size_t vl = 0;
-    CbtreeStatus st = cbtree_get_into(db, key, klen, stack_buf, sizeof(stack_buf), &vl);
-    if (CBTREE_LIKELY(st != CBTREE_ERR_BUFFER_TOO_SMALL)) {
-        fn(ud, out_idx, st, st == CBTREE_OK ? stack_buf : NULL, st == CBTREE_OK ? vl : 0);
-        return;
-    }
     uint8_t *v = NULL;
-    st = cbtree_get(db, key, klen, &v, &vl);
+    CbtreeStatus st = cbtree_get(db, key, klen, &v, &vl);
     fn(ud, out_idx, st, st == CBTREE_OK ? v : NULL, st == CBTREE_OK ? vl : 0);
     free(v);
 }
