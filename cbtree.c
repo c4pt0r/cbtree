@@ -5129,6 +5129,14 @@ static void pager_remap_db_locked(BtPager *p) {
     atomic_store_explicit(&p->db_map, nm, memory_order_release);
 }
 
+/* Sets db_path and the WAL paths derived from it; false if they do not fit. */
+static bool pager_set_paths(BtPager *p, const char *db_path) {
+    int n1 = snprintf(p->db_path, sizeof(p->db_path), "%s", db_path);
+    int n2 = snprintf(p->wal_path, sizeof(p->wal_path), "%s.wal", db_path);
+    snprintf(p->wal_alt_path, sizeof(p->wal_alt_path), "%s.wal-old", db_path);
+    return n1 >= 0 && (size_t)n1 < sizeof(p->db_path) && n2 >= 0 && (size_t)n2 < sizeof(p->wal_path);
+}
+
 static CbtreeStatus bt_pager_open(const char *db_path, const CbtreeOptions *raw_opts, BtPager **out_pager) {
     if (!db_path || db_path[0] == '\0') return CBTREE_ERR_INVALID_ARG;
     uint32_t explicit_ps = raw_opts ? raw_opts->page_size : 0;
@@ -5143,10 +5151,7 @@ static CbtreeStatus bt_pager_open(const char *db_path, const CbtreeOptions *raw_
     p->opts = norm;
     atomic_init(&p->file_gen, 1);
 
-    int n1 = snprintf(p->db_path, sizeof(p->db_path), "%s", db_path);
-    int n2 = snprintf(p->wal_path, sizeof(p->wal_path), "%s.wal", db_path);
-    snprintf(p->wal_alt_path, sizeof(p->wal_alt_path), "%s.wal-old", db_path);
-    if (n1 < 0 || (size_t)n1 >= sizeof(p->db_path) || n2 < 0 || (size_t)n2 >= sizeof(p->wal_path)) {
+    if (!pager_set_paths(p, db_path)) {
         free(p);
         return CBTREE_ERR_INVALID_ARG;
     }
@@ -5156,6 +5161,24 @@ static CbtreeStatus bt_pager_open(const char *db_path, const CbtreeOptions *raw_
     if (p->db_fd < 0) {
         free(p);
         return CBTREE_ERR_IO;
+    }
+    /* Opened through a symlink: derive the WAL, .wal-old, .dw and compaction paths from the file
+     * it points to, as any other name for the database does. Otherwise the symlink gets its own
+     * WAL: it misses frames still in the file's WAL, and once a checkpoint through it advances the
+     * epoch, the next open discards that WAL as stale. */
+    struct stat lst;
+    if (lstat(db_path, &lst) == 0 && S_ISLNK(lst.st_mode)) {
+        char *real = realpath(db_path, NULL);
+        struct stat rst, fst;
+        bool same = real && stat(real, &rst) == 0 && fstat(p->db_fd, &fst) == 0 &&
+                    rst.st_dev == fst.st_dev && rst.st_ino == fst.st_ino;
+        bool fits = same && pager_set_paths(p, real);
+        free(real);
+        if (!fits) {
+            close(p->db_fd);
+            free(p);
+            return same ? CBTREE_ERR_INVALID_ARG : CBTREE_ERR_IO;
+        }
     }
     /* Cross-process lock: exclusive for read-write, shared for read-only. */
     if (flock(p->db_fd, (norm.read_only ? LOCK_SH : LOCK_EX) | LOCK_NB) != 0) {

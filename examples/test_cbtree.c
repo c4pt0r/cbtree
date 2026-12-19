@@ -5381,6 +5381,68 @@ static void test_overflow_mmap_optimistic_and_free_reuse(void) {
     tests_run++;
 }
 
+static void expect_value(CbtreeDB *db, const char *key, const char *val, int line) {
+    uint8_t *v = NULL;
+    size_t vl = 0;
+    CbtreeStatus st = cbtree_get(db, key, strlen(key), &v, &vl);
+    if (st != CBTREE_OK || vl != strlen(val) || memcmp(v, val, vl) != 0) {
+        fprintf(stderr, "FAIL %s:%d: get \"%s\" returned %s (%zu bytes)\n", __FILE__, line, key,
+                cbtree_status_str(st), vl);
+        exit(1);
+    }
+    free(v);
+}
+
+/* WAL paths were built from the path string given to cbtree_open(), while the file opened is the
+ * one a symlink points to. Opened through a symlink, the database got a second, empty WAL: writes
+ * still in the first WAL were missing, and a checkpoint through the symlink advanced the epoch so
+ * that the next open discarded them for good. Compaction through it replaced the symlink. */
+static void test_symlink_open_uses_target_wal(void) {
+    char path[256], link_path[256], side[300];
+    make_temp_db_path(path, sizeof(path), "symlink_target");
+    make_temp_db_path(link_path, sizeof(link_path), "symlink_alias");
+    unlink(link_path);
+    CbtreeOptions o = cbtree_options_default();
+    o.disable_background_checkpoint = true;
+    o.auto_checkpoint_frames = -1;
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &o, &db));
+    ASSERT_OK(cbtree_put(db, "old-key", 7, "old-value", 9));
+    ASSERT_OK(cbtree_close(db)); /* "old-key" is still only in <path>.wal */
+    ASSERT_TRUE(symlink(path, link_path) == 0);
+
+    ASSERT_OK(cbtree_open(link_path, &o, &db));
+    expect_value(db, "old-key", "old-value", __LINE__);
+    ASSERT_OK(cbtree_put(db, "new-key", 7, "new-value", 9));
+    ASSERT_OK(cbtree_checkpoint(db));
+    ASSERT_OK(cbtree_put(db, "wal-key", 7, "wal-value", 9));
+    ASSERT_OK(cbtree_close(db));
+    snprintf(side, sizeof(side), "%s.wal", link_path);
+    ASSERT_TRUE(access(side, F_OK) != 0); /* no second WAL next to the symlink */
+
+    ASSERT_OK(cbtree_open(path, &o, &db));
+    expect_value(db, "old-key", "old-value", __LINE__);
+    expect_value(db, "new-key", "new-value", __LINE__);
+    expect_value(db, "wal-key", "wal-value", __LINE__);
+    ASSERT_OK(cbtree_close(db));
+
+    /* Compaction through the symlink replaces the file it points to, not the symlink. */
+    ASSERT_OK(cbtree_open(link_path, &o, &db));
+    ASSERT_OK(cbtree_compact(db));
+    ASSERT_OK(cbtree_close(db));
+    struct stat lst;
+    ASSERT_TRUE(lstat(link_path, &lst) == 0 && S_ISLNK(lst.st_mode));
+    ASSERT_OK(cbtree_open(path, &o, &db));
+    expect_value(db, "old-key", "old-value", __LINE__);
+    expect_value(db, "wal-key", "wal-value", __LINE__);
+    ASSERT_OK(cbtree_verify(db, NULL, 0));
+    ASSERT_OK(cbtree_close(db));
+
+    cleanup_db_files(link_path);
+    cleanup_db_files(path);
+    tests_run++;
+}
+
 /* Issue #31: restoring a backup db file next to a later, non-checkpointed WAL (both appending
  * and preallocated, with 0 or multiple intervening checkpoints, and even raw OS copies) must
  * NEVER corrupt the database by overlaying mismatched WAL frames onto the older tree. */
@@ -6098,6 +6160,7 @@ int main(void) {
     test_page_verify_legacy_zero_hint_and_used_hint();
     test_overflow_mmap_optimistic_and_free_reuse();
     test_issue31_restore_backup_next_to_uncheckpointed_wal();
+    test_symlink_open_uses_target_wal();
     test_issue24_logical_only_doublewrite_and_crash_points();
     test_null_value_nonzero_len_rejected();
     test_all_53_api_boundaries();
