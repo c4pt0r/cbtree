@@ -248,7 +248,8 @@ CbtreeStatus cbtree_prefix_scan(CbtreeDB *db, const void *prefix, size_t prefix_
 
 /* Maintenance, WAL inspection, backup, compaction, and full structural verification.
  * cbtree_checkpoint() is synchronous: it waits for a running background checkpoint, then flushes
- * everything, so the WAL is empty when it returns. */
+ * everything, so the WAL is empty when it returns. cbtree_backup() returns CBTREE_ERR_INVALID_ARG
+ * if dst_path (or its .tmp, .wal, .wal-old or .dw name) is the database's own file or WAL. */
 CbtreeStatus cbtree_checkpoint(CbtreeDB *db);
 CbtreeStatus cbtree_sync(CbtreeDB *db);
 CbtreeStatus cbtree_backup(CbtreeDB *db, const char *dst_path);

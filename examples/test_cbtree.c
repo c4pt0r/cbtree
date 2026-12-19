@@ -2022,6 +2022,69 @@ static void test_online_backup_and_compact(void) {
     tests_run++;
 }
 
+static int backup_self_count(CbtreeDB *db, const char *pfx, int n) {
+    int c = 0;
+    for (int i = 0; i < n; i++) {
+        char k[32];
+        snprintf(k, sizeof(k), "%s%04d", pfx, i);
+        bool e = false;
+        ASSERT_OK(cbtree_exists(db, k, strlen(k), &e));
+        c += e;
+    }
+    return c;
+}
+
+static void backup_self_put(CbtreeDB *db, const char *pfx, int n) {
+    for (int i = 0; i < n; i++) {
+        char k[32];
+        snprintf(k, sizeof(k), "%s%04d", pfx, i);
+        ASSERT_OK(cbtree_put(db, k, strlen(k), "v", 1));
+    }
+}
+
+/* cbtree_backup() onto the open database's own file (under any name) or its WAL replaced that
+ * file with the copy and unlinked the WAL: the handle kept writing to unlinked files, every put
+ * and the close returned OK, and all of it was gone on reopen. From a read-only handle it also
+ * replaced the locked file, so a writer could then open the path. Such a destination is refused. */
+static void test_backup_refuses_own_files(void) {
+    char path[256], dot[300], wal[300], bak[300];
+    make_temp_db_path(path, sizeof(path), "backup_self");
+    snprintf(dot, sizeof(dot), "/tmp/opencode/./%s", strrchr(path, '/') + 1);
+    snprintf(wal, sizeof(wal), "%s.wal", path);
+    snprintf(bak, sizeof(bak), "%s.bak", path);
+    cleanup_db_files(bak);
+    CbtreeOptions o = cbtree_options_default();
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &o, &db));
+    backup_self_put(db, "before", 100);
+    ASSERT_TRUE(cbtree_backup(db, path) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_backup(db, dot) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_backup(db, wal) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_OK(cbtree_backup(db, bak));
+    backup_self_put(db, "after", 1000);
+    ASSERT_OK(cbtree_close(db));
+    ASSERT_OK(cbtree_open(path, &o, &db));
+    ASSERT_TRUE(backup_self_count(db, "before", 100) == 100);
+    ASSERT_TRUE(backup_self_count(db, "after", 1000) == 1000);
+    ASSERT_OK(cbtree_close(db));
+
+    CbtreeOptions ro = o;
+    ro.read_only = true;
+    ASSERT_OK(cbtree_open(path, &ro, &db));
+    ASSERT_TRUE(cbtree_backup(db, dot) == CBTREE_ERR_INVALID_ARG);
+    CbtreeDB *w = NULL;
+    ASSERT_TRUE(cbtree_open(path, &o, &w) == CBTREE_ERR_LOCKED);
+    ASSERT_OK(cbtree_close(db));
+
+    ASSERT_OK(cbtree_open(bak, &o, &db));
+    ASSERT_TRUE(backup_self_count(db, "before", 100) == 100);
+    ASSERT_TRUE(backup_self_count(db, "after", 1000) == 0);
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(bak);
+    cleanup_db_files(path);
+    tests_run++;
+}
+
 static void test_review_bug1_wall_walf_ordering(void) {
     char path[256];
     make_temp_db_path(path, sizeof(path), "bug1");
@@ -6056,6 +6119,7 @@ int main(void) {
     test_write_batch_mixed_and_recovery();
     test_flock_readonly_and_api_ergonomics();
     test_online_backup_and_compact();
+    test_backup_refuses_own_files();
     test_review_bug1_wall_walf_ordering();
     test_review_bug2_batch_exceeds_cache_no_steal();
     test_review_bug3_concurrent_overflow_aba();
