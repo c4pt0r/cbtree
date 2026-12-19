@@ -9252,8 +9252,16 @@ static CbtreeStatus tree_put_ex(BtTxState *ts, const uint8_t *key, size_t key_le
         ts->meta.entry_count++;
 
         /* Keep per-node prefix_len & key_prefixes[] strictly consistent. */
-        if (old_count == 1 ||
-            (leaf->prefix_len > 0 && (idx == 0 || idx == old_count))) {
+        bool full_recompute = old_count == 1;
+        if (!full_recompute && leaf->prefix_len > 0 && (idx == 0 || idx == old_count)) {
+            /* A new first/last key can only shorten the common prefix (keys are sorted): when it
+             * keeps it, the other keys' prefixes and hash tags are unchanged, so an ascending
+             * load does not re-derive the whole leaf on every append. */
+            uint32_t last = leaf->count - 1;
+            full_recompute = bt_common_prefix_len(leaf->keys[0], leaf->key_lens[0], leaf->keys[last],
+                                                  leaf->key_lens[last]) != leaf->prefix_len;
+        }
+        if (full_recompute) {
             bt_node_recompute_prefix(leaf);
         } else {
             leaf->key_prefixes[idx] = bt_key_prefix_at(kcopy, key_len, leaf->prefix_len);
@@ -10813,7 +10821,14 @@ static bool try_flat_leaf_put(BtTxState *ts, BtNode *leaf,
     leaf->count = (uint16_t)(old_count + 1);
     ts->meta.entry_count++;
 
-    if (old_count == 1 || (old_plen > 0 && (idx == 0 || idx == old_count))) {
+    bool full_recompute = old_count == 1;
+    if (!full_recompute && old_plen > 0 && (idx == 0 || idx == old_count)) {
+        /* See tree_put_ex: recompute only if the new first/last key changed the common prefix. */
+        const BtLeafSlot *f = &leaf->slots[0], *l = &leaf->slots[old_count];
+        full_recompute = bt_common_prefix_len(leaf->arena + f->k_off, f->k_len, leaf->arena + l->k_off, l->k_len) !=
+                         old_plen;
+    }
+    if (full_recompute) {
         bt_node_recompute_prefix(leaf);
     } else {
         leaf->key_prefixes[idx] = bt_key_prefix_at(kptr, kl, old_plen);
