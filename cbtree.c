@@ -79,6 +79,11 @@ static inline int bt_macos_fdatasync(int fd) {
 #else
 #define CBTREE_HAVE_PCLMUL 0
 #endif
+#if CBTREE_HAVE_PCLMUL && defined(__AVX2__) && defined(__AVX512F__) && defined(__VPCLMULQDQ__)
+#define CBTREE_HAVE_VPCLMUL 1
+#else
+#define CBTREE_HAVE_VPCLMUL 0
+#endif
 
 
 /* ==========================================================================
@@ -533,10 +538,58 @@ static uint32_t crc32_pclmul(uint32_t crc, const uint8_t *p, size_t len) {
     const __m128i mu_p = _mm_set_epi64x((long long)0x1db710641ULL, (long long)0x1f7011641ULL);
     const __m128i mask32 = _mm_set_epi32(0, 0, 0, (int)0xFFFFFFFFU);
 
+    __m128i x3;
+#if CBTREE_HAVE_VPCLMUL
+    if (len >= 256) {
+        /* AVX-512 VPCLMULQDQ: four 64-byte accumulators fold 256 bytes per iteration, then reduce
+         * to one 128-bit lane and finish below exactly like the 128-bit path (same CRC). Folding
+         * constants are bit-reflected x^(D+32) mod P (low) and x^(D-32) mod P (high), shifted <<1. */
+        const __m512i k2048 = _mm512_broadcast_i32x4(
+            _mm_set_epi64x((long long)0x1322d1430ULL, (long long)0x11542778aULL));
+        const __m512i k512 = _mm512_broadcast_i32x4(k1k2);
+        const __m128i k384 = _mm_set_epi64x((long long)0x174359406ULL, (long long)0x03db1ecdcULL);
+        const __m128i k256 = _mm_set_epi64x((long long)0x15a546366ULL, (long long)0x0f1da05aaULL);
+#define CBTREE_FOLD512(x, k, d) \
+    _mm512_ternarylogic_epi64(_mm512_clmulepi64_epi128((x), (k), 0x00), \
+                              _mm512_clmulepi64_epi128((x), (k), 0x11), (d), 0x96)
+        __m512i z0 = _mm512_loadu_si512((const void *)(p + 0));
+        __m512i z1 = _mm512_loadu_si512((const void *)(p + 64));
+        __m512i z2 = _mm512_loadu_si512((const void *)(p + 128));
+        __m512i z3 = _mm512_loadu_si512((const void *)(p + 192));
+        z0 = _mm512_xor_si512(z0, _mm512_inserti32x4(_mm512_setzero_si512(), _mm_cvtsi32_si128((int)crc), 0));
+        p += 256;
+        len -= 256;
+        while (len >= 256) {
+            z0 = CBTREE_FOLD512(z0, k2048, _mm512_loadu_si512((const void *)(p + 0)));
+            z1 = CBTREE_FOLD512(z1, k2048, _mm512_loadu_si512((const void *)(p + 64)));
+            z2 = CBTREE_FOLD512(z2, k2048, _mm512_loadu_si512((const void *)(p + 128)));
+            z3 = CBTREE_FOLD512(z3, k2048, _mm512_loadu_si512((const void *)(p + 192)));
+            p += 256;
+            len -= 256;
+        }
+        z1 = CBTREE_FOLD512(z0, k512, z1);
+        z2 = CBTREE_FOLD512(z1, k512, z2);
+        z3 = CBTREE_FOLD512(z2, k512, z3);
+        while (len >= 64) {
+            z3 = CBTREE_FOLD512(z3, k512, _mm512_loadu_si512((const void *)p));
+            p += 64;
+            len -= 64;
+        }
+#undef CBTREE_FOLD512
+        __m128i l0 = _mm512_extracti32x4_epi32(z3, 0);
+        __m128i l1 = _mm512_extracti32x4_epi32(z3, 1);
+        __m128i l2 = _mm512_extracti32x4_epi32(z3, 2);
+        x3 = _mm512_extracti32x4_epi32(z3, 3);
+        x3 = _mm_xor_si128(x3, fold_vec(l0, k384));
+        x3 = _mm_xor_si128(x3, fold_vec(l1, k256));
+        x3 = _mm_xor_si128(x3, fold_vec(l2, k3k4));
+    } else
+#endif
+    {
     __m128i x0 = _mm_loadu_si128((const __m128i *)(p + 0));
     __m128i x1 = _mm_loadu_si128((const __m128i *)(p + 16));
     __m128i x2 = _mm_loadu_si128((const __m128i *)(p + 32));
-    __m128i x3 = _mm_loadu_si128((const __m128i *)(p + 48));
+    x3 = _mm_loadu_si128((const __m128i *)(p + 48));
 
     x0 = _mm_xor_si128(x0, _mm_cvtsi32_si128((int)crc));
     p += 64;
@@ -556,6 +609,7 @@ static uint32_t crc32_pclmul(uint32_t crc, const uint8_t *p, size_t len) {
     x1 = _mm_xor_si128(x1, fold_vec(x0, k3k4));
     x2 = _mm_xor_si128(x2, fold_vec(x1, k3k4));
     x3 = _mm_xor_si128(x3, fold_vec(x2, k3k4));
+    }
 
     /* Fold remaining 16-byte chunks */
     while (len >= 16) {
