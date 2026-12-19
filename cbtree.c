@@ -1080,6 +1080,7 @@ typedef struct {
     /* Group commit synchronization (allows concurrent writers to share one fdatasync) */
     _Atomic uint64_t written_lsn;
     _Atomic uint32_t active_sync_threads;
+    _Atomic uint32_t inflight_batches; /* durable put_batch callers between entry and durability */
     pthread_mutex_t sync_mu;
     pthread_cond_t sync_cv;
     uint64_t durable_lsn;
@@ -1380,6 +1381,7 @@ static CbtreeStatus bt_wal_open(const char *path, bool read_only, BtWAL **out_wa
     w->read_only = read_only;
     atomic_init(&w->written_lsn, 0);
     atomic_init(&w->active_sync_threads, 0);
+    atomic_init(&w->inflight_batches, 0);
     pthread_mutex_init(&w->sync_mu, NULL);
     pthread_cond_init(&w->sync_cv, NULL);
     *out_wal = w;
@@ -1435,6 +1437,8 @@ static CbtreeStatus bt_wal_wait_durable(BtWAL *w, uint64_t target_lsn) {
 
         /* Adaptive micro-coalescing when multiple writers are concurrently active. */
         uint32_t cur_conc = atomic_load_explicit(&w->active_sync_threads, memory_order_relaxed);
+        uint32_t infl = atomic_load_explicit(&w->inflight_batches, memory_order_relaxed);
+        if (infl > cur_conc) cur_conc = infl;
         if (conc > 1 || cur_conc > 1) {
             long wait_ns = (conc >= 4 || cur_conc >= 4) ? 150000L : 60000L;
             if (w->fsync_ewma_ns > 0 && (long)(w->fsync_ewma_ns / 4) < wait_ns) {
@@ -10849,10 +10853,31 @@ static CbtreeStatus tx_unflatten_node(BtTxState *ts, BtNode *leaf) {
 
 static void tx_log_drop(CbtreeTx *tx);
 
+static CbtreeStatus put_batch_impl(CbtreeDB *db,
+                                   const void *const *keys, const size_t *key_lens,
+                                   const void *const *vals, const size_t *val_lens,
+                                   size_t count);
+
 CbtreeStatus cbtree_put_batch(CbtreeDB *db,
                               const void *const *keys, const size_t *key_lens,
                               const void *const *vals, const size_t *val_lens,
                               size_t count) {
+    if (!db || db->pager->opts.disable_sync || !db->pager->wal) {
+        return put_batch_impl(db, keys, key_lens, vals, val_lens, count);
+    }
+    /* Visible to the group-commit leader so it waits briefly for other batches still being
+     * applied under write_mu instead of flushing alone. */
+    BtWAL *w = db->pager->wal;
+    atomic_fetch_add_explicit(&w->inflight_batches, 1, memory_order_relaxed);
+    CbtreeStatus st = put_batch_impl(db, keys, key_lens, vals, val_lens, count);
+    atomic_fetch_sub_explicit(&w->inflight_batches, 1, memory_order_relaxed);
+    return st;
+}
+
+static CbtreeStatus put_batch_impl(CbtreeDB *db,
+                                   const void *const *keys, const size_t *key_lens,
+                                   const void *const *vals, const size_t *val_lens,
+                                   size_t count) {
     if (!db) return CBTREE_ERR_INVALID_ARG;
     CbtreeStatus wck = db_check_writable(db);
     if (wck != CBTREE_OK) return wck;
