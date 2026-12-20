@@ -18,11 +18,12 @@ cbtree/
 ├── examples/
 │   ├── redis_server.c       # Multi-threaded RESP2 server (cbtree-redis)
 │   ├── bench_cbtree.c       # Parameterized micro & durability benchmark
-│   ├── test_cbtree.c        # 74 unit, crash, concurrency & 53-API boundary tests
+│   ├── test_cbtree.c        # 78 unit, crash, concurrency & 53-API boundary tests
 │   ├── chaos_cbtree.c       # 5 chaos fault-injection suites
 │   ├── fault_cbtree.c       # Deterministic OOM/EIO sweep & out-of-order 512B-sector power-loss simulator
 │   ├── fuzz_cbtree_decode.c # libFuzzer byte-level parser harness (meta/page/WAL/DW)
-│   └── fuzz_cbtree_api.c    # libFuzzer stateful differential harness across all 53 public APIs
+│   ├── fuzz_cbtree_api.c    # libFuzzer stateful differential harness across all 53 public APIs
+│   └── bench_seq_load.c     # Sequential ascending-key cbtree_put_batch benchmark
 └── proofs/
     └── CbtreeProofs.lean    # Lean 4.33.1 machine-checked safety proofs
 ```

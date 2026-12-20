@@ -20,9 +20,9 @@ Redis 7.0.15 (`jemalloc-5.3.0`) was configured with `--io-threads 8 --io-threads
 
 | Workload (`redis-benchmark`) | Redis 7.0.15 (`appendfsync always`) | **`cbtree-redis` (`--sync -t 4`)** | Speedup |
 |---|---:|---:|---:|
-| **`P=1 SET`** (`-c 16 -n 5000 -r 10000`) | `1,777 req/s` (`p50=9.96 ms`) | **`4,039 req/s` (`p50=3.86 ms`)** | **2.27x** |
-| **`P=32 SET`** (`-c 32 -n 50000 -r 10000`) | `96,930 req/s` (`p50=10.34 ms`) | **`211,038 req/s` (`p50=5.26 ms`)** | **2.18x** |
-| **`P=32 GET`** (`-c 32 -n 50000 -r 10000`) | `5,001,600 req/s` (`p50=0.167 ms`) | **`7,145,143 req/s` (`p50=0.071 ms`)** | **1.43x** (`2.35x` lower p50) |
+| **`P=1 SET`** (`-c 16 -n 5000 -r 10000`) | `1,859 req/s` (`p50=9.88 ms`) | **`4,621 req/s` (`p50=3.66 ms`)** | **2.49x** |
+| **`P=32 SET`** (`-c 32 -n 50000 -r 10000`) | `96,370 req/s` (`p50=10.62 ms`) | **`329,053 req/s` (`p50=2.93 ms`)** | **3.41x** |
+| **`P=32 GET`** (`-c 32 -n 50000 -r 10000`) | `4,168,000 req/s` (`p50=0.167 ms`) | **`6,252,000 req/s` (`p50=0.087 ms`)** | **1.50x** (`1.92x` lower p50) |
 
 #### (B) Peak Throughput (`--no-sync` with Disk WAL vs Pure In-Memory Redis)
 
@@ -88,7 +88,7 @@ Comparison against [`XiangpengHao/bbtree`](https://github.com/XiangpengHao/bbtre
 - **Zero-Data-Loss NVMe Persistence & Flat-Combining Writes:** Physical (`WALF`) + compact 59B/entry Logical (`WALL`) WAL, Doublewrite (`<db>.dw`) torn-page guard, flat-combining of contended `cbtree_put()` calls (durable and `--no-sync`, across both physical and logical WAL modes), adaptive Group Commit, `pwritev2(RWF_DSYNC)`, compact used-byte CRC32 with PCLMULQDQ / table-driven GF(2) zero-extension and derived WAL frame CRCs, and native Linux `io_uring` (QD=64) checkpointing & cold reads.
 - **Preallocated WAL by Default:** On Linux, the WAL grows in zero-filled 4 MiB chunks via `fallocate`, so durable `fdatasync` flushes data only with no ext4 `jbd2` `i_size` journal commit (~4x durable write throughput over an appending WAL). Pass `CBTREE_WAL_PREALLOC_NONE` to opt out.
 - **Background Checkpointer:** Automatic checkpoints run on a per-handle background thread. The WAL rotates between `<db>.wal` and `<db>.wal-old` (distinguished on recovery by salt), so writers keep committing while the frozen WAL flushes; `write_mu` is held only for the rotation itself. `cbtree_checkpoint()` remains synchronous, and `disable_background_checkpoint` restores inline auto-checkpoints.
-- **Verified Correctness:** 74 unit/crash/concurrency/API-boundary tests (ASan+UBSan & TSan), 5 chaos fault-injection suites (real `SIGKILL` storm, WAL bit-flip/truncation, Doublewrite crash, 13-thread eviction storm, 5,000-step differential fuzz), 3 deterministic OOM/EIO & out-of-order 512B-sector power-loss suites (`make fault`), 2 libFuzzer harnesses (`make fuzz-smoke`), 23 Lean 4 machine-checked theorems (0 `sorry`), and GitHub Actions CI (Linux x86-64 GCC/Clang + Lean 4 + macOS ARM64).
+- **Verified Correctness:** 78 unit/crash/concurrency/API-boundary tests (ASan+UBSan & TSan), 5 chaos fault-injection suites (real `SIGKILL` storm, WAL bit-flip/truncation, Doublewrite crash, 13-thread eviction storm, 5,000-step differential fuzz), 3 deterministic OOM/EIO & out-of-order 512B-sector power-loss suites (`make fault`), 2 libFuzzer harnesses (`make fuzz-smoke`), 23 Lean 4 machine-checked theorems (0 `sorry`), and GitHub Actions CI (Linux x86-64 GCC/Clang + Lean 4 + macOS ARM64).
 
 ---
 
@@ -97,8 +97,8 @@ Comparison against [`XiangpengHao/bbtree`](https://github.com/XiangpengHao/bbtre
 ```bash
 make             # builds libcbtree.a and libcbtree.so
 make server      # builds cbtree-redis (RESP2 server example)
-make test        # 74 unit/crash/concurrency/API-boundary tests under ASan + UBSan
-make test-tsan   # 74 tests under ThreadSanitizer (0 data races)
+make test        # 78 unit/crash/concurrency/API-boundary tests under ASan + UBSan
+make test-tsan   # 78 tests under ThreadSanitizer (0 data races)
 make chaos       # 5 chaos fault-injection suites under ASan + UBSan
 make chaos-tsan  # 5 chaos suites under ThreadSanitizer (0 data races)
 make fault       # deterministic OOM sweep, EIO/fail-stop sweep & 512B-sector power-loss simulator
