@@ -264,7 +264,10 @@ CbtreeStatus cbtree_verify(CbtreeDB *db, char *err_buf, size_t err_buf_len);
  * arguments were accepted (I/O error, out of memory, corrupt page), the transaction may be
  * partly applied and is aborted: later calls return that error, and cbtree_tx_commit rolls it
  * back and returns it. Argument errors (empty/oversized key or value, or NULL val with
- * val_len > 0) leave it usable. */
+ * val_len > 0) leave it usable. A cbtree_tx_scan/cbtree_tx_prefix_scan callback may call
+ * cbtree_tx_get/cbtree_tx_put/cbtree_tx_delete on the same transaction: after a put or delete,
+ * the scan goes on after the last key it delivered and sees that change (keys added after that
+ * key are delivered, deleted ones are not; no key is delivered twice). */
 CbtreeStatus cbtree_begin(CbtreeDB *db, CbtreeTx **out_tx);
 CbtreeStatus cbtree_try_begin(CbtreeDB *db, CbtreeTx **out_tx);
 CbtreeStatus cbtree_tx_put(CbtreeTx *tx, const void *key, size_t key_len,
