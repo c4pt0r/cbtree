@@ -14051,13 +14051,28 @@ static CbtreeStatus backup_copy_file(int src_fd, size_t len, const char *dst_pat
     return backup_copy_file_meta(src_fd, len, dst_path, NULL, 0);
 }
 
+/* True if `path` names the open database file or one of its WAL files. Compared by device and
+ * inode: the same file has many spellings (./, symlinks, hard links). */
+static bool backup_path_is_live(const BtPager *p, const char *path) {
+    struct stat ds, ls;
+    if (stat(path, &ds) != 0) return false;
+    int fds[3] = {p->db_fd, p->wal ? p->wal->fd : -1, p->wal_alt ? p->wal_alt->fd : -1};
+    for (int i = 0; i < 3; i++) {
+        if (fds[i] >= 0 && fstat(fds[i], &ls) == 0 && ls.st_dev == ds.st_dev && ls.st_ino == ds.st_ino) {
+            return true;
+        }
+    }
+    return false;
+}
+
 CbtreeStatus cbtree_backup(CbtreeDB *db, const char *dst_path) {
     if (!db || !dst_path || dst_path[0] == '\0') return CBTREE_ERR_INVALID_ARG;
-    char dst_wal[540], dst_wal_old[548], dst_dw[540];
+    char dst_wal[540], dst_wal_old[548], dst_dw[540], dst_tmp[540];
     int n = snprintf(dst_wal, sizeof(dst_wal), "%s.wal", dst_path);
     if (n < 0 || (size_t)n >= sizeof(dst_wal)) return CBTREE_ERR_INVALID_ARG;
     snprintf(dst_wal_old, sizeof(dst_wal_old), "%s.wal-old", dst_path);
     snprintf(dst_dw, sizeof(dst_dw), "%s.dw", dst_path);
+    snprintf(dst_tmp, sizeof(dst_tmp), "%s.tmp", dst_path);
 
     db_write_lock(db);
     if (db->tx_active) {
@@ -14065,6 +14080,16 @@ CbtreeStatus cbtree_backup(CbtreeDB *db, const char *dst_path) {
         return CBTREE_ERR_TX_ACTIVE;
     }
     BtPager *p = db->pager;
+    /* The backup replaces dst_path and deletes or truncates the files next to it. If any of them
+     * is this database's own file or WAL, every later write would go to an unlinked file and be
+     * lost on reopen (and a read-only handle would lose its lock on the path). */
+    const char *dst_files[5] = {dst_path, dst_tmp, dst_wal, dst_wal_old, dst_dw};
+    for (int i = 0; i < 5; i++) {
+        if (backup_path_is_live(p, dst_files[i])) {
+            pthread_mutex_unlock(&db->write_mu);
+            return CBTREE_ERR_INVALID_ARG;
+        }
+    }
     if (!p->opts.read_only) {
         CbtreeStatus cst = bt_pager_checkpoint(p);
         if (cst != CBTREE_OK) {
