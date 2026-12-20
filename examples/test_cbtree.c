@@ -6121,9 +6121,10 @@ static void boundary_noop_visit(void *ud, size_t idx, CbtreeStatus st, const voi
     if (ud) (*(size_t *)ud)++;
 }
 
-/* Comprehensive boundary & malformed-argument coverage for all 53 exported cbtree_* symbols. */
-static void test_all_53_api_boundaries(void) {
-    /* 1-5: Utility & default helpers (no DB needed) */
+/* Comprehensive boundary & malformed-argument coverage for all 56 exported cbtree_* symbols. */
+static void test_all_56_api_boundaries(void) {
+    /* 1-6: Utility, version & default helpers (no DB needed) */
+    ASSERT_TRUE(strcmp(cbtree_version(), "1.0.0") == 0);
     ASSERT_TRUE(cbtree_status_str(CBTREE_OK) != NULL);
     ASSERT_TRUE(cbtree_status_str((CbtreeStatus)999) != NULL);
     ASSERT_TRUE(cbtree_op_str(CBTREE_OP_PUT) != NULL);
@@ -6157,8 +6158,10 @@ static void test_all_53_api_boundaries(void) {
     size_t gl = 0;
     bool ex = false, del = false;
     CbtreeStats st_out;
+    CbtreeMetrics mt_out;
     CbtreeWALInfo wi_out;
     CbtreeTx *tx = NULL;
+    int last_err = 0;
     ASSERT_TRUE(cbtree_put(NULL, "k", 1, "v", 1) == CBTREE_ERR_INVALID_ARG);
     ASSERT_TRUE(cbtree_put_batch(NULL, NULL, NULL, NULL, NULL, 1) == CBTREE_ERR_INVALID_ARG);
     ASSERT_TRUE(cbtree_get(NULL, "k", 1, &gv, &gl) == CBTREE_ERR_INVALID_ARG);
@@ -6174,6 +6177,8 @@ static void test_all_53_api_boundaries(void) {
     ASSERT_TRUE(cbtree_backup(NULL, "/tmp/opencode/x") == CBTREE_ERR_INVALID_ARG);
     ASSERT_TRUE(cbtree_compact(NULL) == CBTREE_ERR_INVALID_ARG);
     ASSERT_TRUE(cbtree_stats(NULL, &st_out) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_metrics(NULL, &mt_out) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_last_error(NULL, &last_err) == CBTREE_ERR_INVALID_ARG);
     ASSERT_TRUE(cbtree_wal_info(NULL, &wi_out) == CBTREE_ERR_INVALID_ARG);
     cbtree_wal_info_free(NULL);
     ASSERT_TRUE(cbtree_dump_tree(NULL, stdout) == CBTREE_ERR_INVALID_ARG);
@@ -6310,10 +6315,105 @@ static void test_all_53_api_boundaries(void) {
         ASSERT_OK(cbtree_dump_tree(db, devnull));
         fclose(devnull);
     }
+    ASSERT_TRUE(cbtree_metrics(db, NULL) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_OK(cbtree_metrics(db, &mt_out));
+    ASSERT_TRUE(mt_out.struct_size == sizeof(mt_out));
+    ASSERT_TRUE(mt_out.compact_count == 1);
+    ASSERT_TRUE(mt_out.last_bg_error == CBTREE_OK && !mt_out.wal_poisoned);
+    ASSERT_OK(cbtree_last_error(db, &last_err));
+    ASSERT_TRUE(last_err == 0);
     ASSERT_OK(cbtree_verify(db, NULL, 0));
     ASSERT_OK(cbtree_close(db));
     cleanup_db_files(path);
     unlink(bak);
+    tests_run++;
+}
+
+typedef struct {
+    CbtreeDB *db;
+    _Atomic bool stop;
+} MetricsPollCtx;
+
+static void *metrics_poll_thread(void *arg) {
+    MetricsPollCtx *ctx = (MetricsPollCtx *)arg;
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+        CbtreeMetrics m;
+        ASSERT_OK(cbtree_metrics(ctx->db, &m));
+        ASSERT_TRUE(m.struct_size == sizeof(m));
+        int eno = 0;
+        ASSERT_OK(cbtree_last_error(ctx->db, &eno));
+        ASSERT_TRUE(eno == 0);
+    }
+    return NULL;
+}
+
+static void test_metrics_observability_and_concurrent_poll(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "metrics");
+    CbtreeOptions o = cbtree_options_default();
+    o.page_size = 1024;
+    o.cache_size = 16; /* tiny cache to force evictions & TinyLFU rejections */
+    o.auto_checkpoint_frames = 25;
+    o.disable_sync = false;
+    o.wal_prealloc_bytes = CBTREE_WAL_PREALLOC_NONE;
+
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &o, &db));
+
+    MetricsPollCtx pctx = {.db = db};
+    atomic_init(&pctx.stop, false);
+    pthread_t poller;
+    ASSERT_TRUE(pthread_create(&poller, NULL, metrics_poll_thread, &pctx) == 0);
+
+    for (int i = 0; i < 200; i++) {
+        char k[32], v[64];
+        snprintf(k, sizeof(k), "mk-%04d", i);
+        snprintf(v, sizeof(v), "mv-%04d-payload-0123456789abcdef", i);
+        ASSERT_OK(cbtree_put(db, k, strlen(k), v, strlen(v)));
+    }
+    const void *bk[20];
+    size_t bkl[20], bvl[20];
+    const void *bv[20];
+    char kb[20][32], vb[20][64];
+    for (int i = 0; i < 20; i++) {
+        snprintf(kb[i], sizeof(kb[i]), "mb-%04d", i);
+        snprintf(vb[i], sizeof(vb[i]), "mvb-%04d-0123456789", i);
+        bk[i] = kb[i];
+        bkl[i] = strlen(kb[i]);
+        bv[i] = vb[i];
+        bvl[i] = strlen(vb[i]);
+    }
+    ASSERT_OK(cbtree_put_batch(db, bk, bkl, bv, bvl, 20));
+    /* Force cold misses across a small cache. */
+    for (int r = 0; r < 3; r++) {
+        for (int i = 0; i < 200; i++) {
+            char k[32], buf[128];
+            size_t len = 0;
+            snprintf(k, sizeof(k), "mk-%04d", i);
+            ASSERT_OK(cbtree_get_into(db, k, strlen(k), buf, sizeof(buf), &len));
+        }
+    }
+    ASSERT_OK(cbtree_checkpoint(db));
+    ASSERT_OK(cbtree_compact(db));
+
+    atomic_store_explicit(&pctx.stop, true, memory_order_release);
+    pthread_join(poller, NULL);
+
+    CbtreeMetrics m;
+    ASSERT_OK(cbtree_metrics(db, &m));
+    ASSERT_TRUE(m.struct_size == sizeof(m));
+    ASSERT_TRUE(m.cache_misses > 0);
+    ASSERT_TRUE(m.cache_evictions > 0);
+    ASSERT_TRUE(m.wal_sync_count > 0);
+    ASSERT_TRUE(m.wal_sync_max_ns > 0);
+    ASSERT_TRUE(m.wal_sync_total_ns >= m.wal_sync_max_ns);
+    ASSERT_TRUE(m.wal_bytes_written > 0);
+    ASSERT_TRUE(m.ckpt_count > 0);
+    ASSERT_TRUE(m.compact_count == 1);
+    ASSERT_TRUE(m.last_bg_error == CBTREE_OK && m.last_bg_errno == 0 && !m.wal_poisoned);
+
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
     tests_run++;
 }
 
@@ -6395,7 +6495,8 @@ int main(void) {
     test_symlink_open_uses_target_wal();
     test_issue24_logical_only_doublewrite_and_crash_points();
     test_null_value_nonzero_len_rejected();
-    test_all_53_api_boundaries();
+    test_all_56_api_boundaries();
+    test_metrics_observability_and_concurrent_poll();
 
     printf("ALL %d CBTREE LIBRARY TESTS PASSED!\n", tests_run);
     return 0;

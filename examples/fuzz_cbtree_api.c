@@ -296,10 +296,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 if (cbtree_open(path, &opts, &db) != CBTREE_OK) abort();
                 break;
             }
-            case 14: { /* stats + wal_info + dump_tree */
+            case 14: { /* stats + metrics + last_error + wal_info + dump_tree */
                 CbtreeStats st;
+                CbtreeMetrics mt;
                 CbtreeWALInfo wi;
+                int eno = 0;
                 if (cbtree_stats(db, &st) != CBTREE_OK) abort();
+                if (cbtree_metrics(db, &mt) != CBTREE_OK) abort();
+                if (cbtree_last_error(db, &eno) != CBTREE_OK || eno != 0) abort();
                 if (cbtree_wal_info(db, &wi) != CBTREE_OK) abort();
                 cbtree_wal_info_free(&wi);
                 FILE *nf = fopen("/dev/null", "w");

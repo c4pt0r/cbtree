@@ -8,9 +8,9 @@ This document describes the internal data structures, on-disk file formats, conc
 
 ```text
 cbtree/
-├── cbtree.h                 # Single public C/C++ header (53 exported cbtree_* symbols)
+├── cbtree.h                 # Single public C/C++ header (56 exported cbtree_* symbols)
 ├── cbtree.c                 # Amalgamated C11 implementation (zero third-party deps)
-├── Makefile                 # Targets: lib, server, test, test-tsan, chaos, chaos-tsan, fault, fuzz-smoke, bench, proof
+├── Makefile                 # Targets: lib, server, install, test, test-tsan, chaos, chaos-tsan, fault, fuzz-smoke, bench, proof
 ├── .github/workflows/ci.yml # CI matrix: Linux GCC/Clang (ASan/TSan/Chaos/Fault/libFuzzer), Lean 4, macOS ARM64
 ├── docs/
 │   ├── design.md            # This engineering design specification
@@ -18,11 +18,11 @@ cbtree/
 ├── examples/
 │   ├── redis_server.c       # Multi-threaded RESP2 server (cbtree-redis)
 │   ├── bench_cbtree.c       # Parameterized micro & durability benchmark
-│   ├── test_cbtree.c        # 78 unit, crash, concurrency & 53-API boundary tests
+│   ├── test_cbtree.c        # 79 unit, crash, concurrency & 56-API boundary tests
 │   ├── chaos_cbtree.c       # 5 chaos fault-injection suites
-│   ├── fault_cbtree.c       # Deterministic OOM/EIO sweep & out-of-order 512B-sector power-loss simulator
+│   ├── fault_cbtree.c       # Deterministic OOM/EIO/ENOSPC sweep & out-of-order 512B-sector power-loss simulator
 │   ├── fuzz_cbtree_decode.c # libFuzzer byte-level parser harness (meta/page/WAL/DW)
-│   ├── fuzz_cbtree_api.c    # libFuzzer stateful differential harness across all 53 public APIs
+│   ├── fuzz_cbtree_api.c    # libFuzzer stateful differential harness across all 56 public APIs
 │   └── bench_seq_load.c     # Sequential ascending-key cbtree_put_batch benchmark
 └── proofs/
     └── CbtreeProofs.lean    # Lean 4.33.1 machine-checked safety proofs
@@ -379,13 +379,13 @@ Tests reach each crash point with a hidden hook (`cbtree_test_ckpt_hook`, stages
 
 ## 7. Public API & Configuration (`CbtreeOptions`)
 
-`cbtree.h` exports 53 `cbtree_*` symbols covering:
-- **Lifecycle & Defaults:** `cbtree_options_default`, `cbtree_open` (with cross-process `flock()` exclusive/shared locking), `cbtree_close`.
+`cbtree.h` exports 56 `cbtree_*` symbols (compiled with `-fvisibility=hidden` and explicit `CBTREE_API` exports) covering:
+- **Lifecycle, Version & Defaults:** `cbtree_version`, `cbtree_options_default`, `cbtree_open` (with cross-process `flock()` exclusive/shared locking), `cbtree_close`.
 - **Point & Batch Operations:** `cbtree_put`, `cbtree_put_batch`, `cbtree_get`, `cbtree_get_into` (returns `CBTREE_ERR_BUFFER_TOO_SMALL` on truncation), `cbtree_get_batch` (high-QD Linux `io_uring` `IORING_OP_READ` level-synchronous wave lookup), `cbtree_get_batch_visit` (zero-copy interleaved, prefetching lookup of cached keys with an in-order callback; see §4.6), `cbtree_exists`, `cbtree_delete`.
 - **Mixed Atomic WriteBatch:** `cbtree_batch_new`, `cbtree_batch_put`, `cbtree_batch_delete`, `cbtree_batch_count`, `cbtree_batch_clear`, `cbtree_batch_commit` (single compact `WALL` logical WAL frame supporting both `PUT` and `DELETE`), `cbtree_batch_free`.
 - **Bidirectional Pull Iterator & Callback Scans:** `cbtree_iter_new`, `cbtree_iter_seek_first`, `cbtree_iter_seek_last`, `cbtree_iter_seek`, `cbtree_iter_next`, `cbtree_iter_prev`, `cbtree_iter_valid`, `cbtree_iter_key`, `cbtree_iter_val`, `cbtree_iter_free`, plus `cbtree_scan` and `cbtree_prefix_scan`.
 - **Explicit Transactions:** `cbtree_begin` (blocks on `write_mu`), `cbtree_try_begin` (non-blocking), `cbtree_tx_put`, `cbtree_tx_get`, `cbtree_tx_delete`, `cbtree_tx_scan`, `cbtree_tx_prefix_scan`, `cbtree_tx_commit`, `cbtree_tx_rollback`.
-- **Maintenance & Operations:** `cbtree_checkpoint` (synchronous: waits for a background checkpoint, then flushes everything), `cbtree_sync` (waits for any active background checkpoint, `fdatasync`s active/frozen WALs and `<db>`, advances `durable_lsn`, and poisons the handle on I/O failure), `cbtree_backup` (atomic crash-consistent standalone copy; a read-only handle also copies the WAL(s), since it cannot checkpoint, and stale `<dst>.wal`/`.wal-old`/`.dw` files are removed; a destination whose file, `.tmp`, `.wal`, `.wal-old` or `.dw` name is the open database's own file or WAL, under any name, is refused with `CBTREE_ERR_INVALID_ARG`), `cbtree_compact` (online space reclamation & file shrinking), `cbtree_verify`, `cbtree_stats`, `cbtree_wal_info` (snapshots both active and frozen WALs consistently under `cache_mu`), `cbtree_dump_tree`.
+- **Maintenance & Observability:** `cbtree_checkpoint` (synchronous: waits for a background checkpoint, then flushes everything), `cbtree_sync` (waits for any active background checkpoint, `fdatasync`s active/frozen WALs and `<db>`, advances `durable_lsn`, and poisons the handle on I/O failure), `cbtree_backup` (atomic crash-consistent standalone copy; a read-only handle also copies the WAL(s), since it cannot checkpoint, and stale `<dst>.wal`/`.wal-old`/`.dw` files are removed; a destination whose file, `.tmp`, `.wal`, `.wal-old` or `.dw` name is the open database's own file or WAL, under any name, is refused with `CBTREE_ERR_INVALID_ARG`), `cbtree_compact` (online space reclamation & file shrinking), `cbtree_verify`, `cbtree_stats`, `cbtree_metrics` (wait-free runtime counters: cache misses/evictions, TinyLFU rejections, WAL sync count/total/max/EWMA ns, WAL bytes written, checkpoint/compact counts, and background fail-stop status), `cbtree_last_error` (returns first background/fail-stop `CbtreeStatus` and OS `errno`), `cbtree_wal_info` (snapshots both active and frozen WALs consistently under `cache_mu`), `cbtree_dump_tree`.
 
 Key tuning knobs in `CbtreeOptions`:
 - `page_size`: Page size in bytes (`256..65536`, power of 2, `0` => `4096` on create / auto-detect on reopen).

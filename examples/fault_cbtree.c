@@ -68,6 +68,7 @@ static _Thread_local bool tl_eio_armed = false;
 static _Thread_local int tl_eio_count = 0;
 static _Thread_local int tl_eio_fail_at = 0; /* >0: fail exact k-th write/sync syscall */
 static _Thread_local bool tl_eio_sync_only = false;
+static _Thread_local int tl_eio_errno = EIO;
 static _Thread_local int tl_fdatasync_count = 0;
 static _Thread_local int tl_dir_fsync_count = 0;
 
@@ -207,7 +208,7 @@ int __wrap_posix_memalign(void **memptr, size_t alignment, size_t size) {
 }
 
 ssize_t __wrap_pwrite(int fd, const void *buf, size_t count, off_t offset) {
-    if (eio_should_fail(false)) { errno = EIO; return -1; }
+    if (eio_should_fail(false)) { errno = tl_eio_errno; return -1; }
     ssize_t r = __real_pwrite(fd, buf, count, offset);
     if (r > 0 && g_pl_recording) pl_record_write(fd, buf, (size_t)r, offset, false);
     return r;
@@ -218,7 +219,7 @@ ssize_t __wrap_pwritev2(int fd, const struct iovec *iov, int iovcnt, off_t offse
 #ifdef RWF_DSYNC
     if (flags & RWF_DSYNC) is_dsync = true;
 #endif
-    if (eio_should_fail(is_dsync)) { errno = EIO; return -1; }
+    if (eio_should_fail(is_dsync)) { errno = tl_eio_errno; return -1; }
     ssize_t r = __real_pwritev2(fd, iov, iovcnt, offset, flags);
     if (r > 0 && g_pl_recording) {
         size_t rem = (size_t)r;
@@ -235,7 +236,7 @@ ssize_t __wrap_pwritev2(int fd, const struct iovec *iov, int iovcnt, off_t offse
 
 int __wrap_fdatasync(int fd) {
     tl_fdatasync_count++;
-    if (eio_should_fail(true)) { errno = EIO; return -1; }
+    if (eio_should_fail(true)) { errno = tl_eio_errno; return -1; }
     int r = __real_fdatasync(fd);
     if (r == 0 && g_pl_recording) pl_record_sync(fd);
     return r;
@@ -245,7 +246,7 @@ int __wrap_fsync(int fd) {
     struct stat st;
     bool is_dir = (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode));
     if (is_dir) tl_dir_fsync_count++;
-    if (!is_dir && eio_should_fail(true)) { errno = EIO; return -1; }
+    if (!is_dir && eio_should_fail(true)) { errno = tl_eio_errno; return -1; }
     int r = __real_fsync(fd);
     if (r == 0 && !is_dir && g_pl_recording) pl_record_sync(fd);
     return r;
@@ -1016,6 +1017,133 @@ static void run_power_loss_simulator(void) {
     run_power_loss_simulator_mode(true);
 }
 
+static void fault_log_capture(CbtreeLogLevel level, const char *msg, void *ud) {
+    (void)level;
+    (void)msg;
+    int *cnt = (int *)ud;
+    if (cnt) (*cnt)++;
+}
+
+static void run_enospc_sweep(void) {
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/opencode/fault_enospc_%d.db", (int)getpid());
+    int log_calls = 0;
+    CbtreeOptions o = cbtree_options_default();
+    o.page_size = 1024;
+    o.cache_size = 32;
+    o.auto_checkpoint_frames = -1;
+    o.wal_prealloc_bytes = CBTREE_WAL_PREALLOC_NONE;
+    o.disable_background_checkpoint = true;
+    o.log_fn = fault_log_capture;
+    o.log_user_data = &log_calls;
+
+    int total_enospc = 0;
+    tl_eio_errno = ENOSPC;
+
+    /* 1. ENOSPC during cbtree_compact: must fail cleanly and leave ZERO .compact* temp files. */
+    seed_db(path, &o, 60);
+    CbtreeDB *db = NULL;
+    FAULT_OK(cbtree_open(path, &o, &db));
+    for (int i = 0; i < 40; i++) {
+        char k[32];
+        snprintf(k, sizeof(k), "seed:%04d", i);
+        bool del = false;
+        FAULT_OK(cbtree_delete(db, k, strlen(k), &del));
+    }
+    FAULT_OK(cbtree_checkpoint(db));
+
+    tl_eio_count = 0;
+    tl_eio_fail_at = 0;
+    tl_eio_sync_only = false;
+    tl_eio_armed = true;
+    FAULT_OK(cbtree_compact(db));
+    tl_eio_armed = false;
+    int compact_io = tl_eio_count;
+    FAULT_ASSERT(compact_io > 0);
+    FAULT_OK(cbtree_close(db));
+
+    for (int k = 1; k <= compact_io; k++) {
+        seed_db(path, &o, 60);
+        FAULT_OK(cbtree_open(path, &o, &db));
+        for (int i = 0; i < 40; i++) {
+            char kb[32];
+            snprintf(kb, sizeof(kb), "seed:%04d", i);
+            bool del = false;
+            FAULT_OK(cbtree_delete(db, kb, strlen(kb), &del));
+        }
+        FAULT_OK(cbtree_checkpoint(db));
+
+        tl_eio_count = 0;
+        tl_eio_fail_at = k;
+        tl_eio_sync_only = false;
+        tl_eio_armed = true;
+        CbtreeStatus st = cbtree_compact(db);
+        tl_eio_armed = false;
+        FAULT_ASSERT(st == CBTREE_ERR_IO);
+        total_enospc++;
+
+        char tmp_p[300], tmp_w[310], tmp_wo[316], tmp_dw[310];
+        snprintf(tmp_p, sizeof(tmp_p), "%s.compact", path);
+        snprintf(tmp_w, sizeof(tmp_w), "%s.compact.wal", path);
+        snprintf(tmp_wo, sizeof(tmp_wo), "%s.compact.wal-old", path);
+        snprintf(tmp_dw, sizeof(tmp_dw), "%s.compact.dw", path);
+        FAULT_ASSERT(access(tmp_p, F_OK) != 0);
+        FAULT_ASSERT(access(tmp_w, F_OK) != 0);
+        FAULT_ASSERT(access(tmp_wo, F_OK) != 0);
+        FAULT_ASSERT(access(tmp_dw, F_OK) != 0);
+
+        FAULT_OK(cbtree_close(db));
+        FAULT_OK(cbtree_open(path, &o, &db));
+        verify_live(db, "enospc-compact");
+        FAULT_OK(cbtree_close(db));
+    }
+
+    /* 2. ENOSPC during cbtree_backup: must fail cleanly with zero leftover .tmp files. */
+    seed_db(path, &o, 30);
+    FAULT_OK(cbtree_open(path, &o, &db));
+    char bak[280], bak_tmp[290];
+    snprintf(bak, sizeof(bak), "%s.bak", path);
+    snprintf(bak_tmp, sizeof(bak_tmp), "%s.tmp", bak);
+    unlink(bak);
+    unlink(bak_tmp);
+    tl_eio_count = 0;
+    tl_eio_fail_at = 1;
+    tl_eio_sync_only = false;
+    tl_eio_armed = true;
+    FAULT_ASSERT(cbtree_backup(db, bak) == CBTREE_ERR_IO);
+    tl_eio_armed = false;
+    total_enospc++;
+    FAULT_ASSERT(access(bak, F_OK) != 0);
+    FAULT_ASSERT(access(bak_tmp, F_OK) != 0);
+    FAULT_OK(cbtree_close(db));
+
+    /* 3. ENOSPC on wal sync: records last_bg_errno == ENOSPC, poisons handle, invokes log_fn. */
+    seed_db(path, &o, 20);
+    log_calls = 0;
+    FAULT_OK(cbtree_open(path, &o, &db));
+    tl_eio_count = 0;
+    tl_eio_fail_at = 1;
+    tl_eio_sync_only = true;
+    tl_eio_armed = true;
+    FAULT_ASSERT(cbtree_put(db, "enospc:k", 8, "v", 1) == CBTREE_ERR_IO);
+    tl_eio_armed = false;
+    total_enospc++;
+
+    int eno = 0;
+    FAULT_ASSERT(cbtree_last_error(db, &eno) == CBTREE_ERR_IO);
+    FAULT_ASSERT(eno == ENOSPC);
+    CbtreeMetrics m;
+    FAULT_OK(cbtree_metrics(db, &m));
+    FAULT_ASSERT(m.wal_poisoned && m.last_bg_error == CBTREE_ERR_IO && m.last_bg_errno == ENOSPC);
+    FAULT_ASSERT(log_calls >= 1);
+    FAULT_OK(cbtree_close(db));
+
+    tl_eio_errno = EIO;
+    clean_db(path);
+    printf("[PASS] Fault 4: Deterministic ENOSPC sweep (%d disk-full injection points, 0 temp leaks, 0 corruption)\n",
+           total_enospc);
+}
+
 int main(void) {
     /* Force coalesced pwrite() instead of io_uring so 100% of DB/WAL/DW writes pass through
      * __wrap_pwrite / __wrap_pwritev2 for EIO injection and 512B-sector power-loss simulation. */
@@ -1023,6 +1151,7 @@ int main(void) {
     run_oom_sweep();
     run_eio_sweep();
     run_power_loss_simulator();
-    printf("ALL 3 FAULT-INJECTION & POWER-LOSS SUITES PASSED!\n");
+    run_enospc_sweep();
+    printf("ALL 4 FAULT-INJECTION & POWER-LOSS SUITES PASSED!\n");
     return 0;
 }
