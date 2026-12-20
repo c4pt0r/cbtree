@@ -248,7 +248,8 @@ CbtreeStatus cbtree_prefix_scan(CbtreeDB *db, const void *prefix, size_t prefix_
 
 /* Maintenance, WAL inspection, backup, compaction, and full structural verification.
  * cbtree_checkpoint() is synchronous: it waits for a running background checkpoint, then flushes
- * everything, so the WAL is empty when it returns. */
+ * everything, so the WAL is empty when it returns. cbtree_backup() returns CBTREE_ERR_INVALID_ARG
+ * if dst_path (or its .tmp, .wal, .wal-old or .dw name) is the database's own file or WAL. */
 CbtreeStatus cbtree_checkpoint(CbtreeDB *db);
 CbtreeStatus cbtree_sync(CbtreeDB *db);
 CbtreeStatus cbtree_backup(CbtreeDB *db, const char *dst_path);
@@ -263,7 +264,10 @@ CbtreeStatus cbtree_verify(CbtreeDB *db, char *err_buf, size_t err_buf_len);
  * arguments were accepted (I/O error, out of memory, corrupt page), the transaction may be
  * partly applied and is aborted: later calls return that error, and cbtree_tx_commit rolls it
  * back and returns it. Argument errors (empty/oversized key or value, or NULL val with
- * val_len > 0) leave it usable. */
+ * val_len > 0) leave it usable. A cbtree_tx_scan/cbtree_tx_prefix_scan callback may call
+ * cbtree_tx_get/cbtree_tx_put/cbtree_tx_delete on the same transaction: after a put or delete,
+ * the scan goes on after the last key it delivered and sees that change (keys added after that
+ * key are delivered, deleted ones are not; no key is delivered twice). */
 CbtreeStatus cbtree_begin(CbtreeDB *db, CbtreeTx **out_tx);
 CbtreeStatus cbtree_try_begin(CbtreeDB *db, CbtreeTx **out_tx);
 CbtreeStatus cbtree_tx_put(CbtreeTx *tx, const void *key, size_t key_len,

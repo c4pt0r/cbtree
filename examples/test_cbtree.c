@@ -2022,6 +2022,69 @@ static void test_online_backup_and_compact(void) {
     tests_run++;
 }
 
+static int backup_self_count(CbtreeDB *db, const char *pfx, int n) {
+    int c = 0;
+    for (int i = 0; i < n; i++) {
+        char k[32];
+        snprintf(k, sizeof(k), "%s%04d", pfx, i);
+        bool e = false;
+        ASSERT_OK(cbtree_exists(db, k, strlen(k), &e));
+        c += e;
+    }
+    return c;
+}
+
+static void backup_self_put(CbtreeDB *db, const char *pfx, int n) {
+    for (int i = 0; i < n; i++) {
+        char k[32];
+        snprintf(k, sizeof(k), "%s%04d", pfx, i);
+        ASSERT_OK(cbtree_put(db, k, strlen(k), "v", 1));
+    }
+}
+
+/* cbtree_backup() onto the open database's own file (under any name) or its WAL replaced that
+ * file with the copy and unlinked the WAL: the handle kept writing to unlinked files, every put
+ * and the close returned OK, and all of it was gone on reopen. From a read-only handle it also
+ * replaced the locked file, so a writer could then open the path. Such a destination is refused. */
+static void test_backup_refuses_own_files(void) {
+    char path[256], dot[300], wal[300], bak[300];
+    make_temp_db_path(path, sizeof(path), "backup_self");
+    snprintf(dot, sizeof(dot), "/tmp/opencode/./%s", strrchr(path, '/') + 1);
+    snprintf(wal, sizeof(wal), "%s.wal", path);
+    snprintf(bak, sizeof(bak), "%s.bak", path);
+    cleanup_db_files(bak);
+    CbtreeOptions o = cbtree_options_default();
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &o, &db));
+    backup_self_put(db, "before", 100);
+    ASSERT_TRUE(cbtree_backup(db, path) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_backup(db, dot) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_TRUE(cbtree_backup(db, wal) == CBTREE_ERR_INVALID_ARG);
+    ASSERT_OK(cbtree_backup(db, bak));
+    backup_self_put(db, "after", 1000);
+    ASSERT_OK(cbtree_close(db));
+    ASSERT_OK(cbtree_open(path, &o, &db));
+    ASSERT_TRUE(backup_self_count(db, "before", 100) == 100);
+    ASSERT_TRUE(backup_self_count(db, "after", 1000) == 1000);
+    ASSERT_OK(cbtree_close(db));
+
+    CbtreeOptions ro = o;
+    ro.read_only = true;
+    ASSERT_OK(cbtree_open(path, &ro, &db));
+    ASSERT_TRUE(cbtree_backup(db, dot) == CBTREE_ERR_INVALID_ARG);
+    CbtreeDB *w = NULL;
+    ASSERT_TRUE(cbtree_open(path, &o, &w) == CBTREE_ERR_LOCKED);
+    ASSERT_OK(cbtree_close(db));
+
+    ASSERT_OK(cbtree_open(bak, &o, &db));
+    ASSERT_TRUE(backup_self_count(db, "before", 100) == 100);
+    ASSERT_TRUE(backup_self_count(db, "after", 1000) == 0);
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(bak);
+    cleanup_db_files(path);
+    tests_run++;
+}
+
 static void test_review_bug1_wall_walf_ordering(void) {
     char path[256];
     make_temp_db_path(path, sizeof(path), "bug1");
@@ -2941,6 +3004,127 @@ static void test_scan_callback_shrinks_leaf(void) {
     ASSERT_OK(cbtree_scan(db, NULL, 0, NULL, 0, 0, repin_scan_cb, &s));
     ASSERT_TRUE(!s.bad);
     for (int i = 41; i < 50; i++) ASSERT_TRUE(s.seen[i]); /* never deleted: must be delivered */
+    char err[256];
+    ASSERT_OK(cbtree_verify(db, err, sizeof(err)));
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+    tests_run++;
+}
+
+typedef struct {
+    CbtreeTx *tx;
+    int mode; /* 0: the first call adds b and z00..z39; 1: delete each key; 2: at "a", delete "b" */
+    int calls;
+    bool bad;
+    char out[2048]; /* keys delivered, each followed by ',' */
+    size_t out_len;
+} TxScanWrites;
+
+static bool tx_scan_writes_cb(const uint8_t *k, size_t kl, const uint8_t *v, size_t vl, void *ud) {
+    TxScanWrites *s = (TxScanWrites *)ud;
+    (void)v;
+    (void)vl;
+    if (s->out_len + kl + 2 > sizeof(s->out)) {
+        s->bad = true;
+        return false;
+    }
+    memcpy(s->out + s->out_len, k, kl);
+    s->out_len += kl;
+    s->out[s->out_len++] = ',';
+    s->out[s->out_len] = '\0';
+    if (s->mode == 0 && s->calls == 0) {
+        if (cbtree_tx_put(s->tx, "b", 1, "v", 1) != CBTREE_OK) s->bad = true;
+        for (int i = 0; i < 40; i++) {
+            char key[16];
+            snprintf(key, sizeof(key), "z%02d", i);
+            if (cbtree_tx_put(s->tx, key, 3, "v", 1) != CBTREE_OK) s->bad = true;
+        }
+    } else if (s->mode == 1) {
+        char key[16];
+        bool deleted = false;
+        memcpy(key, k, kl);
+        if (cbtree_tx_delete(s->tx, key, kl, &deleted) != CBTREE_OK || !deleted) s->bad = true;
+    } else if (s->mode == 2 && kl == 1 && k[0] == 'a') {
+        if (cbtree_tx_delete(s->tx, "b", 1, NULL) != CBTREE_OK) s->bad = true;
+    }
+    s->calls++;
+    return true;
+}
+
+/* A tx scan walked the transaction's private leaf with array pointers and an entry count taken
+ * before the callback ran. A callback that wrote through the same transaction reallocated, split,
+ * merged or freed that leaf: reads of freed memory, keys skipped or delivered twice, or
+ * CBTREE_ERR_CORRUPT_PAGE. The scan must instead go on after the last key it delivered. */
+static void test_tx_scan_callback_writes(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "tx_scan_writes");
+    CbtreeOptions opts = cbtree_options_default();
+    opts.page_size = 512;
+    opts.disable_sync = true;
+    opts.disable_background_checkpoint = true;
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &opts, &db));
+
+    char want[2048];
+    size_t wl = (size_t)snprintf(want, sizeof(want), "a,b,c,");
+    for (int i = 0; i < 40; i++) wl += (size_t)snprintf(want + wl, sizeof(want) - wl, "z%02d,", i);
+
+    /* Keys added by the callback: after the current key they are delivered, once each. */
+    for (size_t limit = 0; limit <= 3; limit += 3) {
+        CbtreeTx *tx = NULL;
+        ASSERT_OK(cbtree_begin(db, &tx));
+        ASSERT_OK(cbtree_tx_put(tx, "a", 1, "v", 1));
+        ASSERT_OK(cbtree_tx_put(tx, "c", 1, "v", 1));
+        TxScanWrites s = {.tx = tx, .mode = 0};
+        ASSERT_OK(cbtree_tx_scan(tx, NULL, 0, NULL, 0, limit, tx_scan_writes_cb, &s));
+        ASSERT_TRUE(!s.bad);
+        if (limit == 0) {
+            ASSERT_TRUE(strcmp(s.out, want) == 0);
+        } else {
+            ASSERT_TRUE(strcmp(s.out, "a,b,c,") == 0);
+        }
+        cbtree_tx_rollback(tx);
+    }
+
+    /* A key the callback deletes before the scan reaches it is not delivered. */
+    {
+        CbtreeTx *tx = NULL;
+        ASSERT_OK(cbtree_begin(db, &tx));
+        ASSERT_OK(cbtree_tx_put(tx, "a", 1, "v", 1));
+        ASSERT_OK(cbtree_tx_put(tx, "b", 1, "v", 1));
+        ASSERT_OK(cbtree_tx_put(tx, "z", 1, "v", 1));
+        TxScanWrites s = {.tx = tx, .mode = 2};
+        ASSERT_OK(cbtree_tx_scan(tx, NULL, 0, NULL, 0, 0, tx_scan_writes_cb, &s));
+        ASSERT_TRUE(!s.bad);
+        ASSERT_TRUE(strcmp(s.out, "a,z,") == 0);
+        cbtree_tx_rollback(tx);
+    }
+
+    /* Deleting each key as it is delivered (inline and overflow values) frees and merges leaves. */
+    {
+        uint8_t big[700];
+        memset(big, 'o', sizeof(big));
+        CbtreeTx *tx = NULL;
+        ASSERT_OK(cbtree_begin(db, &tx));
+        ASSERT_OK(cbtree_tx_put(tx, "j", 1, "v", 1));
+        ASSERT_OK(cbtree_tx_put(tx, "l", 1, "v", 1));
+        wl = 0;
+        for (int i = 0; i < 200; i++) {
+            char key[16];
+            snprintf(key, sizeof(key), "k%03d", i);
+            ASSERT_OK(cbtree_tx_put(tx, key, 4, big, i % 3 == 0 ? sizeof(big) : 1));
+            wl += (size_t)snprintf(want + wl, sizeof(want) - wl, "%s,", key);
+        }
+        TxScanWrites s = {.tx = tx, .mode = 1};
+        ASSERT_OK(cbtree_tx_prefix_scan(tx, "k", 1, 0, tx_scan_writes_cb, &s));
+        ASSERT_TRUE(!s.bad);
+        ASSERT_TRUE(strcmp(s.out, want) == 0);
+        ASSERT_OK(cbtree_tx_commit(tx));
+        size_t left = 0;
+        ASSERT_OK(cbtree_scan(db, NULL, 0, NULL, 0, 0, count_scan_cb, &left));
+        ASSERT_TRUE(left == 2);
+    }
+
     char err[256];
     ASSERT_OK(cbtree_verify(db, err, sizeof(err)));
     ASSERT_OK(cbtree_close(db));
@@ -4620,6 +4804,51 @@ static void test_prealloc_wal_from_other_timeline(void) {
     tests_run++;
 }
 
+/* An empty db file was opened as a database whose Meta Page might still be in the WAL: recovery
+ * replayed <db>.wal without a db_id check. A database deleted without its WAL (not checkpointed
+ * since its last writes) then came back at that path: its records reappeared in the new database,
+ * or, when part of its tree had been checkpointed into the deleted file, the new database adopted
+ * a tree it does not hold and every write failed with CBTREE_ERR_CORRUPT_PAGE. */
+static void test_new_db_ignores_deleted_dbs_wal(void) {
+    char path[256];
+    make_temp_db_path(path, sizeof(path), "deleted_db_wal");
+    CbtreeOptions o = cbtree_options_default();
+    o.auto_checkpoint_frames = -1;
+    o.disable_background_checkpoint = true;
+    for (int mode = 0; mode < 2; mode++) { /* 1: half of the old tree checkpointed into <db> */
+        CbtreeDB *db = NULL;
+        ASSERT_OK(cbtree_open(path, &o, &db));
+        for (int i = 0; i < 1000; i++) {
+            if (mode == 1 && i == 500) ASSERT_OK(cbtree_checkpoint(db));
+            tl_put(db, "old", i);
+        }
+        ASSERT_OK(cbtree_close(db)); /* the WAL still holds the old database's last writes */
+        ASSERT_TRUE(unlink(path) == 0);
+
+        ASSERT_OK(cbtree_open(path, &o, &db));
+        ASSERT_TRUE(tl_count(db, "old", 1000) == 0);
+        for (int i = 0; i < 300; i++) tl_put(db, "new", i);
+        verify_db(db, "new db next to a deleted db's WAL");
+        ASSERT_OK(cbtree_close(db));
+        ASSERT_OK(cbtree_open(path, &o, &db));
+        ASSERT_TRUE(tl_count(db, "old", 1000) == 0);
+        ASSERT_TRUE(tl_count(db, "new", 300) == 300);
+        verify_db(db, "reopened new db");
+        ASSERT_OK(cbtree_close(db));
+
+        /* A read-only open of an empty file finds no database, whatever WAL lies next to it. */
+        ASSERT_TRUE(unlink(path) == 0);
+        int fd = open(path, O_CREAT | O_RDWR, 0644);
+        ASSERT_TRUE(fd >= 0);
+        close(fd);
+        CbtreeOptions ro = o;
+        ro.read_only = true;
+        ASSERT_TRUE(cbtree_open(path, &ro, &db) == CBTREE_ERR_CORRUPT_META);
+        cleanup_db_files(path);
+    }
+    tests_run++;
+}
+
 /* Durable puts from many threads are combined: whichever writer holds write_mu runs the queued
  * puts. Interleaved logical batches (which route queued puts through cbtree_put_batch) and
  * explicit transactions (which hold write_mu) must not lose or reorder any of them. */
@@ -5381,6 +5610,68 @@ static void test_overflow_mmap_optimistic_and_free_reuse(void) {
     tests_run++;
 }
 
+static void expect_value(CbtreeDB *db, const char *key, const char *val, int line) {
+    uint8_t *v = NULL;
+    size_t vl = 0;
+    CbtreeStatus st = cbtree_get(db, key, strlen(key), &v, &vl);
+    if (st != CBTREE_OK || vl != strlen(val) || memcmp(v, val, vl) != 0) {
+        fprintf(stderr, "FAIL %s:%d: get \"%s\" returned %s (%zu bytes)\n", __FILE__, line, key,
+                cbtree_status_str(st), vl);
+        exit(1);
+    }
+    free(v);
+}
+
+/* WAL paths were built from the path string given to cbtree_open(), while the file opened is the
+ * one a symlink points to. Opened through a symlink, the database got a second, empty WAL: writes
+ * still in the first WAL were missing, and a checkpoint through the symlink advanced the epoch so
+ * that the next open discarded them for good. Compaction through it replaced the symlink. */
+static void test_symlink_open_uses_target_wal(void) {
+    char path[256], link_path[256], side[300];
+    make_temp_db_path(path, sizeof(path), "symlink_target");
+    make_temp_db_path(link_path, sizeof(link_path), "symlink_alias");
+    unlink(link_path);
+    CbtreeOptions o = cbtree_options_default();
+    o.disable_background_checkpoint = true;
+    o.auto_checkpoint_frames = -1;
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &o, &db));
+    ASSERT_OK(cbtree_put(db, "old-key", 7, "old-value", 9));
+    ASSERT_OK(cbtree_close(db)); /* "old-key" is still only in <path>.wal */
+    ASSERT_TRUE(symlink(path, link_path) == 0);
+
+    ASSERT_OK(cbtree_open(link_path, &o, &db));
+    expect_value(db, "old-key", "old-value", __LINE__);
+    ASSERT_OK(cbtree_put(db, "new-key", 7, "new-value", 9));
+    ASSERT_OK(cbtree_checkpoint(db));
+    ASSERT_OK(cbtree_put(db, "wal-key", 7, "wal-value", 9));
+    ASSERT_OK(cbtree_close(db));
+    snprintf(side, sizeof(side), "%s.wal", link_path);
+    ASSERT_TRUE(access(side, F_OK) != 0); /* no second WAL next to the symlink */
+
+    ASSERT_OK(cbtree_open(path, &o, &db));
+    expect_value(db, "old-key", "old-value", __LINE__);
+    expect_value(db, "new-key", "new-value", __LINE__);
+    expect_value(db, "wal-key", "wal-value", __LINE__);
+    ASSERT_OK(cbtree_close(db));
+
+    /* Compaction through the symlink replaces the file it points to, not the symlink. */
+    ASSERT_OK(cbtree_open(link_path, &o, &db));
+    ASSERT_OK(cbtree_compact(db));
+    ASSERT_OK(cbtree_close(db));
+    struct stat lst;
+    ASSERT_TRUE(lstat(link_path, &lst) == 0 && S_ISLNK(lst.st_mode));
+    ASSERT_OK(cbtree_open(path, &o, &db));
+    expect_value(db, "old-key", "old-value", __LINE__);
+    expect_value(db, "wal-key", "wal-value", __LINE__);
+    ASSERT_OK(cbtree_verify(db, NULL, 0));
+    ASSERT_OK(cbtree_close(db));
+
+    cleanup_db_files(link_path);
+    cleanup_db_files(path);
+    tests_run++;
+}
+
 /* Issue #31: restoring a backup db file next to a later, non-checkpointed WAL (both appending
  * and preallocated, with 0 or multiple intervening checkpoints, and even raw OS copies) must
  * NEVER corrupt the database by overlaying mismatched WAL frames onto the older tree. */
@@ -6056,6 +6347,7 @@ int main(void) {
     test_write_batch_mixed_and_recovery();
     test_flock_readonly_and_api_ergonomics();
     test_online_backup_and_compact();
+    test_backup_refuses_own_files();
     test_review_bug1_wall_walf_ordering();
     test_review_bug2_batch_exceeds_cache_no_steal();
     test_review_bug3_concurrent_overflow_aba();
@@ -6070,6 +6362,7 @@ int main(void) {
     test_issue10_compact_concurrent_readers();
     test_prealloc_stale_tail_not_resurrected();
     test_scan_callback_shrinks_leaf();
+    test_tx_scan_callback_writes();
     test_large_page_wal_frames_indexed();
     test_issue13_write_paths_hold_ebr();
     test_issue14_compact_persists_epoch();
@@ -6088,6 +6381,7 @@ int main(void) {
     test_large_batch_stays_on_logical_wal();
     test_issue24_background_checkpoint_crash_points();
     test_prealloc_wal_from_other_timeline();
+    test_new_db_ignores_deleted_dbs_wal();
     test_combined_durable_puts();
     test_combined_put_returns_while_write_mu_held();
     test_overflow_chain_free_and_runs();
@@ -6098,6 +6392,7 @@ int main(void) {
     test_page_verify_legacy_zero_hint_and_used_hint();
     test_overflow_mmap_optimistic_and_free_reuse();
     test_issue31_restore_backup_next_to_uncheckpointed_wal();
+    test_symlink_open_uses_target_wal();
     test_issue24_logical_only_doublewrite_and_crash_points();
     test_null_value_nonzero_len_rejected();
     test_all_53_api_boundaries();

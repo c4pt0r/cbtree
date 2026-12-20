@@ -62,10 +62,14 @@ static _Thread_local bool tl_oom_armed = false;
 static _Thread_local int tl_oom_count = 0;
 static _Thread_local int tl_oom_fail_at = 0; /* >0: fail exact k-th allocation */
 
+extern void (*_Atomic cbtree_test_ckpt_hook)(int stage);
+
 static _Thread_local bool tl_eio_armed = false;
 static _Thread_local int tl_eio_count = 0;
 static _Thread_local int tl_eio_fail_at = 0; /* >0: fail exact k-th write/sync syscall */
 static _Thread_local bool tl_eio_sync_only = false;
+static _Thread_local int tl_fdatasync_count = 0;
+static _Thread_local int tl_dir_fsync_count = 0;
 
 static bool oom_should_fail(void) {
     if (!tl_oom_armed) return false;
@@ -230,6 +234,7 @@ ssize_t __wrap_pwritev2(int fd, const struct iovec *iov, int iovcnt, off_t offse
 }
 
 int __wrap_fdatasync(int fd) {
+    tl_fdatasync_count++;
     if (eio_should_fail(true)) { errno = EIO; return -1; }
     int r = __real_fdatasync(fd);
     if (r == 0 && g_pl_recording) pl_record_sync(fd);
@@ -239,6 +244,7 @@ int __wrap_fdatasync(int fd) {
 int __wrap_fsync(int fd) {
     struct stat st;
     bool is_dir = (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode));
+    if (is_dir) tl_dir_fsync_count++;
     if (!is_dir && eio_should_fail(true)) { errno = EIO; return -1; }
     int r = __real_fsync(fd);
     if (r == 0 && !is_dir && g_pl_recording) pl_record_sync(fd);
@@ -511,6 +517,121 @@ static void run_oom_sweep(void) {
 
 /* ==================== Suite 2: Deterministic EIO / Fail-Stop Sweep ==================== */
 
+/* Fail the first data write after the checkpoint has persisted <db>.dw. */
+static void fail_after_dw(int stage) {
+    if (stage != 5) return;
+    tl_eio_count = 0;
+    tl_eio_fail_at = 1;
+    tl_eio_sync_only = false;
+    tl_eio_armed = true;
+}
+
+static uint64_t stage_pending_dw(const char *path, const char *dw_path, const CbtreeOptions *o) {
+    seed_db(path, o, 30);
+    CbtreeDB *db = NULL;
+    FAULT_OK(cbtree_open(path, o, &db));
+    FAULT_OK(op_put_batch_logical(db, path, o));
+    atomic_store(&cbtree_test_ckpt_hook, fail_after_dw);
+    CbtreeStatus st = cbtree_checkpoint(db);
+    atomic_store(&cbtree_test_ckpt_hook, NULL);
+    tl_eio_armed = false;
+    FAULT_ASSERT(st == CBTREE_ERR_IO);
+    FAULT_OK(cbtree_close(db));
+
+    /* First logical page ID follows the 32-byte header. */
+    int fd = open(dw_path, O_RDONLY);
+    FAULT_ASSERT(fd >= 0);
+    uint8_t buf[8];
+    FAULT_ASSERT(pread(fd, buf, sizeof(buf), 32) == (ssize_t)sizeof(buf));
+    close(fd);
+    uint64_t pid = 0;
+    for (int i = 0; i < 8; i++) pid |= (uint64_t)buf[i] << (8 * i);
+    FAULT_ASSERT(pid > 0);
+    return pid;
+}
+
+static void tear_db_page(const char *path, uint64_t pid) {
+    int fd = open(path, O_RDWR);
+    FAULT_ASSERT(fd >= 0);
+    uint8_t trash[512];
+    memset(trash, 0xEE, sizeof(trash));
+    FAULT_ASSERT(__real_pwrite(fd, trash, sizeof(trash), (off_t)(pid * sizeof(trash))) ==
+                 (ssize_t)sizeof(trash));
+    close(fd);
+}
+
+static void fail_dw_sync(const char *path, const char *dw_path, const CbtreeOptions *o, int nth) {
+    CbtreeDB *db = NULL;
+    tl_fdatasync_count = tl_dir_fsync_count = tl_eio_count = 0;
+    tl_eio_fail_at = nth;
+    tl_eio_sync_only = true;
+    tl_eio_armed = true;
+    CbtreeStatus st = cbtree_open(path, o, &db);
+    tl_eio_armed = false;
+    FAULT_ASSERT(st == CBTREE_ERR_IO && db == NULL);
+    FAULT_ASSERT(access(dw_path, F_OK) == 0);
+    FAULT_ASSERT(tl_fdatasync_count == nth && tl_dir_fsync_count == 0);
+}
+
+static void check_dw_recovery(const char *path, const char *dw_path, const CbtreeOptions *o) {
+    CbtreeDB *db = NULL;
+    tl_fdatasync_count = tl_dir_fsync_count = 0;
+    FAULT_OK(cbtree_open(path, o, &db));
+    if (o->disable_sync) {
+        FAULT_ASSERT(tl_fdatasync_count == 0 && tl_dir_fsync_count == 0);
+    } else {
+        FAULT_ASSERT(tl_fdatasync_count >= 2 && tl_dir_fsync_count >= 1);
+    }
+    FAULT_ASSERT(access(dw_path, F_OK) != 0 && errno == ENOENT);
+    verify_live(db, "dw recovery");
+    check_seeds(db, 30);
+    for (int i = 0; i < 8; i++) {
+        char k[8], want[8], got[16];
+        snprintf(k, sizeof(k), "b%d", i);
+        snprintf(want, sizeof(want), "v%d", i);
+        size_t gl = 0;
+        FAULT_OK(cbtree_get_into(db, k, strlen(k), got, sizeof(got), &gl));
+        FAULT_ASSERT(gl == strlen(want) && memcmp(got, want, gl) == 0);
+    }
+    FAULT_OK(cbtree_close(db));
+}
+
+static void run_dw_recovery_eio_tests(const char *path, const CbtreeOptions *o, int *total_eio) {
+    char dw_path[320];
+    snprintf(dw_path, sizeof(dw_path), "%s.dw", path);
+
+    /* Lose a replayed data page on writeback failure. Page 0 must not have advanced:
+     * a read-only open must still refuse to expose the torn page. */
+    uint64_t pid = stage_pending_dw(path, dw_path, o);
+    fail_dw_sync(path, dw_path, o, 1);
+    tear_db_page(path, pid);
+    CbtreeOptions ro = *o;
+    ro.read_only = true;
+    CbtreeDB *db = NULL;
+    FAULT_ASSERT(cbtree_open(path, &ro, &db) == CBTREE_ERR_READ_ONLY && db == NULL);
+    check_dw_recovery(path, dw_path, o);
+
+    /* Page 0 is now cached at dw_epoch after the second sync fails. A read-only open
+     * may read the synced data without unlinking <db>.dw, while a read-write retry must
+     * still replay and propagate persistent EIO rather than discarding the sidecar. */
+    stage_pending_dw(path, dw_path, o);
+    tear_db_page(path, 0);
+    fail_dw_sync(path, dw_path, o, 2);
+    FAULT_OK(cbtree_open(path, &ro, &db));
+    FAULT_ASSERT(access(dw_path, F_OK) == 0);
+    verify_live(db, "dw equal-epoch read-only");
+    FAULT_OK(cbtree_close(db));
+    fail_dw_sync(path, dw_path, o, 1);
+    check_dw_recovery(path, dw_path, o);
+    *total_eio += 3;
+
+    pid = stage_pending_dw(path, dw_path, o);
+    tear_db_page(path, pid);
+    CbtreeOptions ns = *o;
+    ns.disable_sync = true;
+    check_dw_recovery(path, dw_path, &ns);
+}
+
 static void run_eio_sweep(void) {
     char path[256];
     snprintf(path, sizeof(path), "/tmp/opencode/fault_eio_%ld.db", (long)getpid());
@@ -604,6 +725,8 @@ static void run_eio_sweep(void) {
     FAULT_ASSERT(cbtree_put(db, "after:poison", 12, "x", 1) == CBTREE_ERR_IO);
     check_seeds(db, 20);
     FAULT_OK(cbtree_close(db));
+
+    run_dw_recovery_eio_tests(path, &o, &total_eio);
 
     clean_db(path);
     printf("[PASS] Fault 2: Deterministic EIO & fail-stop sweep (%d exact I/O failure points, 0 corruption)\n",
