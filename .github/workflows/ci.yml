@@ -37,7 +37,7 @@ jobs:
           make server CC=clang
           make test CC=clang
           make test-tsan CC=clang
-      - name: Run libFuzzer smoke tests (byte-level decoders + 53-API differential)
+      - name: Run libFuzzer smoke tests (byte-level decoders + 56-API differential)
         run: make fuzz-smoke FUZZ_SECONDS=15
 
   lean-proofs:

@@ -50,9 +50,26 @@
 #define INIT_BUF_CAP 16384
 #define MAX_ARGS 2048
 #define MAX_INLINE_VAL 4096
+#define DEFAULT_MAX_CLIENTS 10000
+#define DEFAULT_MAX_BUF_BYTES (64U * 1024U * 1024U)
 
 static _Atomic int g_stop = 0;
+static _Atomic int g_active_clients = 0;
 static pthread_mutex_t g_incr_mu = PTHREAD_MUTEX_INITIALIZER;
+static const char *g_requirepass = NULL;
+static size_t g_requirepass_len = 0;
+static int g_maxclients = DEFAULT_MAX_CLIENTS;
+static size_t g_max_buf_bytes = DEFAULT_MAX_BUF_BYTES;
+
+static bool ct_password_match(const uint8_t *cand, size_t clen) {
+    if (!g_requirepass) return true;
+    volatile uint8_t diff = (uint8_t)(clen != g_requirepass_len);
+    size_t n = clen < g_requirepass_len ? clen : g_requirepass_len;
+    for (size_t i = 0; i < n; i++) {
+        diff |= (uint8_t)(cand[i] ^ (uint8_t)g_requirepass[i]);
+    }
+    return diff == 0 && clen == g_requirepass_len;
+}
 
 static void on_signal(int sig) {
     (void)sig;
@@ -489,12 +506,18 @@ static bool exec_resp_cmd(CbtreeDB *db, const RespCmd *c, DynBuf *out) {
 
     if (cmd_eq(name, nlen, "INFO")) {
         CbtreeStats st;
-        if (cbtree_stats(db, &st) != CBTREE_OK) { dbuf_append_err(out, "stats failed"); return true; }
-        char info[1024];
+        CbtreeMetrics mt;
+        if (cbtree_stats(db, &st) != CBTREE_OK || cbtree_metrics(db, &mt) != CBTREE_OK) {
+            dbuf_append_err(out, "stats failed");
+            return true;
+        }
+        char info[1536];
         int il = snprintf(info, sizeof(info),
                           "# Server\r\n"
                           "engine:cbtree\r\n"
+                          "version:%s\r\n"
                           "page_size:%u\r\n"
+                          "connected_clients:%d\r\n"
                           "# Keyspace\r\n"
                           "entries:%llu\r\n"
                           "tree_height:%d\r\n"
@@ -502,26 +525,54 @@ static bool exec_resp_cmd(CbtreeDB *db, const RespCmd *c, DynBuf *out) {
                           "pages_free:%llu\r\n"
                           "cache_entries:%u\r\n"
                           "cache_capacity:%u\r\n"
+                          "cache_misses:%llu\r\n"
+                          "cache_evictions:%llu\r\n"
+                          "tinylfu_rejects:%llu\r\n"
                           "# Persistence\r\n"
                           "last_lsn:%llu\r\n"
                           "checkpoint_lsn:%llu\r\n"
                           "checkpoint_epoch:%llu\r\n"
                           "db_bytes:%lld\r\n"
                           "wal_bytes:%lld\r\n"
-                          "wal_pending_frames:%u\r\n",
+                          "wal_pending_frames:%u\r\n"
+                          "wal_sync_count:%llu\r\n"
+                          "wal_sync_ewma_ns:%llu\r\n"
+                          "wal_sync_max_ns:%llu\r\n"
+                          "wal_bytes_written:%llu\r\n"
+                          "ckpt_count:%llu\r\n"
+                          "ckpt_bg_count:%llu\r\n"
+                          "compact_count:%llu\r\n"
+                          "wal_poisoned:%d\r\n"
+                          "last_bg_error:%s\r\n"
+                          "last_bg_errno:%d\r\n",
+                          cbtree_version(),
                           st.page_size,
+                          atomic_load_explicit(&g_active_clients, memory_order_relaxed),
                           (unsigned long long)st.entry_count,
                           st.tree_height,
                           (unsigned long long)st.page_count,
                           (unsigned long long)st.free_page_count,
                           st.cache_entries,
                           st.cache_capacity,
+                          (unsigned long long)mt.cache_misses,
+                          (unsigned long long)mt.cache_evictions,
+                          (unsigned long long)mt.tinylfu_rejects,
                           (unsigned long long)st.last_lsn,
                           (unsigned long long)st.checkpoint_lsn,
                           (unsigned long long)st.checkpoint_epoch,
                           (long long)st.db_file_bytes,
                           (long long)st.wal_file_bytes,
-                          st.wal_frames);
+                          st.wal_frames,
+                          (unsigned long long)mt.wal_sync_count,
+                          (unsigned long long)mt.wal_sync_ewma_ns,
+                          (unsigned long long)mt.wal_sync_max_ns,
+                          (unsigned long long)mt.wal_bytes_written,
+                          (unsigned long long)mt.ckpt_count,
+                          (unsigned long long)mt.ckpt_bg_count,
+                          (unsigned long long)mt.compact_count,
+                          mt.wal_poisoned ? 1 : 0,
+                          cbtree_status_str(mt.last_bg_error),
+                          mt.last_bg_errno);
         dbuf_append_bulk(out, info, (size_t)il);
         return true;
     }
@@ -546,7 +597,21 @@ static bool exec_resp_cmd(CbtreeDB *db, const RespCmd *c, DynBuf *out) {
         return true;
     }
 
-    if (cmd_eq(name, nlen, "CLIENT") || cmd_eq(name, nlen, "SELECT")) {
+    if (cmd_eq(name, nlen, "SELECT")) {
+        if (c->argc != 2) {
+            dbuf_append_err(out, "wrong number of arguments for 'select'");
+            return true;
+        }
+        int64_t db_idx = -1;
+        if (!parse_int64_slice(c->args[1].ptr, c->args[1].len, &db_idx) || db_idx != 0) {
+            dbuf_append_err(out, "DB index is out of range (only DB 0 is supported)");
+            return true;
+        }
+        dbuf_append_str(out, "+OK\r\n");
+        return true;
+    }
+
+    if (cmd_eq(name, nlen, "CLIENT")) {
         dbuf_append_str(out, "+OK\r\n");
         return true;
     }
@@ -567,15 +632,18 @@ static bool exec_resp_cmd(CbtreeDB *db, const RespCmd *c, DynBuf *out) {
 
 /* ==================== Per-Connection & Epoll Worker Loop ==================== */
 
-typedef struct {
+typedef struct Conn {
     int fd;
     DynBuf rbuf;
     size_t rpos;
     DynBuf wbuf;
     size_t woff;
+    bool authed;
     bool want_out;
     bool closing;
     bool dead;
+    struct Conn *next;
+    struct Conn *prev;
 } Conn;
 
 #define WB_CAP 2048
@@ -687,6 +755,7 @@ static inline const uint8_t *fast_parse_bulk(const uint8_t *p, const uint8_t *en
 
 static void conn_free(Conn *c) {
     if (!c) return;
+    atomic_fetch_sub_explicit(&g_active_clients, 1, memory_order_relaxed);
     if (c->fd >= 0) close(c->fd);
     free(c->rbuf.data);
     free(c->wbuf.data);
@@ -750,38 +819,40 @@ static void process_conn_buffer(CbtreeDB *db, Conn *c, WorkerBatch *wb) {
     size_t pos = c->rpos;
     while (pos < c->rbuf.len) {
         const uint8_t *p = base + pos;
-        const uint8_t *fkey;
-        size_t fklen;
-        size_t fn = parse_get_fast(p, (size_t)(end - p), &fkey, &fklen);
-        if (fn > 0) {
-            pos += fn;
-            if (wb->cnt > 0) worker_batch_flush(db, wb);
-            wb->gkeys[wb->gcnt] = fkey;
-            wb->gklens[wb->gcnt] = fklen;
-            wb->gconns[wb->gcnt] = c;
-            wb->gcnt++;
-            if (wb->gcnt == WB_CAP) worker_get_flush(db, wb);
-            continue;
-        }
-        /* Fast path for pipelined SET (*3\r\n$3\r\nSET\r\n...): avoids 32 KiB RespCmd frame & 4x memchr. */
-        if (p + 13 <= end && memcmp(p, "*3\r\n$3\r\n", 8) == 0 &&
-            (p[8] | 0x20) == 's' && (p[9] | 0x20) == 'e' && (p[10] | 0x20) == 't' &&
-            p[11] == '\r' && p[12] == '\n') {
-            const uint8_t *kp = NULL, *vp = NULL;
-            size_t kl = 0, vl = 0;
-            const uint8_t *q = fast_parse_bulk(p + 13, end, &kp, &kl);
-            if (q) q = fast_parse_bulk(q, end, &vp, &vl);
-            if (q) {
-                pos = (size_t)(q - base);
-                if (wb->gcnt > 0) worker_get_flush(db, wb);
-                wb->keys[wb->cnt] = kp;
-                wb->klens[wb->cnt] = kl;
-                wb->vals[wb->cnt] = vp;
-                wb->vlens[wb->cnt] = vl;
-                wb->conns[wb->cnt] = c;
-                wb->cnt++;
-                if (wb->cnt == WB_CAP) worker_batch_flush(db, wb);
+        if (c->authed) {
+            const uint8_t *fkey;
+            size_t fklen;
+            size_t fn = parse_get_fast(p, (size_t)(end - p), &fkey, &fklen);
+            if (fn > 0) {
+                pos += fn;
+                if (wb->cnt > 0) worker_batch_flush(db, wb);
+                wb->gkeys[wb->gcnt] = fkey;
+                wb->gklens[wb->gcnt] = fklen;
+                wb->gconns[wb->gcnt] = c;
+                wb->gcnt++;
+                if (wb->gcnt == WB_CAP) worker_get_flush(db, wb);
                 continue;
+            }
+            /* Fast path for pipelined SET (*3\r\n$3\r\nSET\r\n...): avoids 32 KiB RespCmd frame & 4x memchr. */
+            if (p + 13 <= end && memcmp(p, "*3\r\n$3\r\n", 8) == 0 &&
+                (p[8] | 0x20) == 's' && (p[9] | 0x20) == 'e' && (p[10] | 0x20) == 't' &&
+                p[11] == '\r' && p[12] == '\n') {
+                const uint8_t *kp = NULL, *vp = NULL;
+                size_t kl = 0, vl = 0;
+                const uint8_t *q = fast_parse_bulk(p + 13, end, &kp, &kl);
+                if (q) q = fast_parse_bulk(q, end, &vp, &vl);
+                if (q) {
+                    pos = (size_t)(q - base);
+                    if (wb->gcnt > 0) worker_get_flush(db, wb);
+                    wb->keys[wb->cnt] = kp;
+                    wb->klens[wb->cnt] = kl;
+                    wb->vals[wb->cnt] = vp;
+                    wb->vlens[wb->cnt] = vl;
+                    wb->conns[wb->cnt] = c;
+                    wb->cnt++;
+                    if (wb->cnt == WB_CAP) worker_batch_flush(db, wb);
+                    continue;
+                }
             }
         }
         RespCmd cmd;
@@ -795,6 +866,51 @@ static void process_conn_buffer(CbtreeDB *db, Conn *c, WorkerBatch *wb) {
             break;
         }
         pos += (size_t)n;
+
+        if (cmd.argc >= 1 && cmd_eq(cmd.args[0].ptr, cmd.args[0].len, "AUTH")) {
+            if (wb->cnt > 0 || wb->gcnt > 0) worker_batch_flush(db, wb);
+            if (cmd.argc != 2 && cmd.argc != 3) {
+                dbuf_append_err(&c->wbuf, "wrong number of arguments for 'auth'");
+            } else if (!g_requirepass) {
+                dbuf_append_err(&c->wbuf, "Client sent AUTH, but no password is set");
+            } else {
+                const RespArg *pw = (cmd.argc == 3) ? &cmd.args[2] : &cmd.args[1];
+                if (ct_password_match(pw->ptr, pw->len)) {
+                    c->authed = true;
+                    dbuf_append_str(&c->wbuf, "+OK\r\n");
+                } else {
+                    dbuf_append_str(&c->wbuf, "-WRONGPASS invalid username-password pair or user is disabled.\r\n");
+                }
+            }
+            continue;
+        }
+
+        if (!c->authed) {
+            if (wb->cnt > 0 || wb->gcnt > 0) worker_batch_flush(db, wb);
+            if (cmd.argc >= 1 && cmd_eq(cmd.args[0].ptr, cmd.args[0].len, "QUIT")) {
+                dbuf_append_str(&c->wbuf, "+OK\r\n");
+                c->closing = true;
+                break;
+            }
+            if (cmd.argc >= 5 && cmd_eq(cmd.args[0].ptr, cmd.args[0].len, "HELLO")) {
+                bool ok = false;
+                for (int ai = 2; ai + 2 < cmd.argc; ai++) {
+                    if (cmd_eq(cmd.args[ai].ptr, cmd.args[ai].len, "AUTH")) {
+                        ok = ct_password_match(cmd.args[ai + 2].ptr, cmd.args[ai + 2].len);
+                        break;
+                    }
+                }
+                if (ok) {
+                    c->authed = true;
+                    dbuf_append_str(&c->wbuf, "*4\r\n$6\r\nserver\r\n$6\r\ncbtree\r\n$5\r\nproto\r\n:2\r\n");
+                } else {
+                    dbuf_append_str(&c->wbuf, "-WRONGPASS invalid username-password pair or user is disabled.\r\n");
+                }
+                continue;
+            }
+            dbuf_append_str(&c->wbuf, "-NOAUTH Authentication required.\r\n");
+            continue;
+        }
 
         /* Coalesce consecutive `GET key` commands across pipelines & connections into one interleaved
          * batch lookup. Pending SETs are committed first, so a GET still sees every earlier SET. */
@@ -895,6 +1011,7 @@ static void *worker_loop(void *arg) {
 
     struct epoll_event events[MAX_EVENTS];
     int idle_spins = 0;
+    Conn *conns_head = NULL;
     while (!atomic_load_explicit(&g_stop, memory_order_acquire)) {
         /* Adaptive brief busy-poll (eliminates kernel wakeup latency on P=1 workloads). */
         int timeout_ms = (idle_spins < 64) ? 0 : 50;
@@ -920,6 +1037,14 @@ static void *worker_loop(void *arg) {
                         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                         break;
                     }
+                    int cur = atomic_load_explicit(&g_active_clients, memory_order_relaxed);
+                    if (cur >= g_maxclients) {
+                        static const char err_mc[] = "-ERR max number of clients reached\r\n";
+                        ssize_t wr = write(cfd, err_mc, sizeof(err_mc) - 1);
+                        (void)wr;
+                        close(cfd);
+                        continue;
+                    }
                     int one = 1;
                     setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
                     set_nonblocking(cfd);
@@ -927,12 +1052,18 @@ static void *worker_loop(void *arg) {
                     Conn *c = calloc(1, sizeof(Conn));
                     if (!c) { close(cfd); continue; }
                     c->fd = cfd;
+                    c->authed = (g_requirepass == NULL);
+                    atomic_fetch_add_explicit(&g_active_clients, 1, memory_order_relaxed);
                     struct epoll_event cev;
                     memset(&cev, 0, sizeof(cev));
                     cev.events = EPOLLIN;
                     cev.data.ptr = c;
                     if (epoll_ctl(epfd, EPOLL_CTL_ADD, cfd, &cev) != 0) {
                         conn_free(c);
+                    } else {
+                        c->next = conns_head;
+                        if (conns_head) conns_head->prev = c;
+                        conns_head = c;
                     }
                 }
                 continue;
@@ -944,7 +1075,10 @@ static void *worker_loop(void *arg) {
                 c->dead = true;
             } else if (e & EPOLLIN) {
                 for (;;) {
-                    if (!dbuf_reserve(&c->rbuf, 8192)) { c->dead = true; break; }
+                    if (c->rbuf.len + 8192 > g_max_buf_bytes || !dbuf_reserve(&c->rbuf, 8192)) {
+                        c->dead = true;
+                        break;
+                    }
                     size_t avail = c->rbuf.cap - c->rbuf.len;
                     ssize_t nr = read(c->fd, c->rbuf.data + c->rbuf.len, avail);
                     if (nr < 0) {
@@ -981,6 +1115,9 @@ static void *worker_loop(void *arg) {
                 if (c->woff < c->wbuf.len) {
                     if (!flush_conn_write(c)) c->dead = true;
                 }
+                if (!c->dead && (c->wbuf.len - c->woff) > g_max_buf_bytes) {
+                    c->dead = true; /* disconnect slow consumer before OOM */
+                }
                 if (!c->dead && c->closing && c->woff == c->wbuf.len) {
                     c->dead = true;
                 }
@@ -998,9 +1135,19 @@ static void *worker_loop(void *arg) {
             }
             if (c->dead) {
                 epoll_ctl(epfd, EPOLL_CTL_DEL, c->fd, NULL);
+                if (c->prev) c->prev->next = c->next;
+                else conns_head = c->next;
+                if (c->next) c->next->prev = c->prev;
                 conn_free(c);
             }
         }
+    }
+
+    while (conns_head) {
+        Conn *nxt = conns_head->next;
+        epoll_ctl(epfd, EPOLL_CTL_DEL, conns_head->fd, NULL);
+        conn_free(conns_head);
+        conns_head = nxt;
     }
 
     close(epfd);
@@ -1018,8 +1165,17 @@ static void print_usage(void) {
          "  --page-size <bytes>       Page size for new DB (default 4096)\n"
          "  --cache-size <pages>      LRU cache capacity in pages (default 16384)\n"
          "  --wal-prealloc <MB>       Preallocate WAL in MB for fast NVMe sync (default 16)\n"
+         "  --requirepass <password>  Require AUTH password before commands\n"
+         "  --maxclients <N>          Max concurrent client connections (default 10000)\n"
+         "  --max-buf <MB>            Per-connection rbuf/wbuf limit in MB (default 64)\n"
          "  --no-sync                 Disable fsync on commit (unsafe on power loss)\n"
          "  -h, --help                Show this help");
+}
+
+static void redis_log_cb(CbtreeLogLevel level, const char *msg, void *ud) {
+    (void)ud;
+    const char *tag = level == CBTREE_LOG_ERROR ? "ERROR" : (level == CBTREE_LOG_WARN ? "WARN" : "INFO");
+    fprintf(stderr, "[cbtree %s] %s\n", tag, msg);
 }
 
 int main(int argc, char **argv) {
@@ -1033,6 +1189,7 @@ int main(int argc, char **argv) {
         .auto_checkpoint_frames = 20000,
         .wal_prealloc_bytes = 16U * 1024U * 1024U,
         .disable_sync = false,
+        .log_fn = redis_log_cb,
     };
 
     for (int i = 1; i < argc; i++) {
@@ -1043,7 +1200,17 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--page-size") == 0 && i + 1 < argc) opts.page_size = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--cache-size") == 0 && i + 1 < argc) opts.cache_size = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--wal-prealloc") == 0 && i + 1 < argc) opts.wal_prealloc_bytes = (uint32_t)atoi(argv[++i]) * 1024U * 1024U;
-        else if (strcmp(argv[i], "--no-sync") == 0) opts.disable_sync = true;
+        else if (strcmp(argv[i], "--requirepass") == 0 && i + 1 < argc) {
+            g_requirepass = argv[++i];
+            g_requirepass_len = strlen(g_requirepass);
+        } else if (strcmp(argv[i], "--maxclients") == 0 && i + 1 < argc) {
+            g_maxclients = atoi(argv[++i]);
+            if (g_maxclients < 1) g_maxclients = 1;
+        } else if (strcmp(argv[i], "--max-buf") == 0 && i + 1 < argc) {
+            int mb = atoi(argv[++i]);
+            if (mb < 1) mb = 1;
+            g_max_buf_bytes = (size_t)mb * 1024U * 1024U;
+        } else if (strcmp(argv[i], "--no-sync") == 0) opts.disable_sync = true;
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { print_usage(); return 0; }
         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); print_usage(); return 2; }
     }
@@ -1061,13 +1228,14 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("cbtree-redis listening on %s:%d | db=%s | workers=%d | page=%uB | cache=%u pages | sync=%s\n",
-           host, port, db_path, nthreads, opts.page_size, opts.cache_size,
-           opts.disable_sync ? "off" : "on");
+    printf("cbtree-redis v%s listening on %s:%d | db=%s | workers=%d | page=%uB | cache=%u pages | sync=%s | auth=%s\n",
+           cbtree_version(), host, port, db_path, nthreads, opts.page_size, opts.cache_size,
+           opts.disable_sync ? "off" : "on", g_requirepass ? "on" : "off");
     fflush(stdout);
 
     pthread_t workers[32];
     WorkerArg wargs[32];
+    int created = 0;
     for (int i = 0; i < nthreads; i++) {
         wargs[i] = (WorkerArg){
             .db = db, .host = host, .port = port, .worker_id = i,
@@ -1078,12 +1246,24 @@ int main(int argc, char **argv) {
             atomic_store(&g_stop, 1);
             break;
         }
+        created++;
     }
-    for (int i = 0; i < nthreads; i++) {
+    for (int i = 0; i < created; i++) {
         pthread_join(workers[i], NULL);
     }
 
     printf("\nShutting down cbtree-redis gracefully...\n");
-    cbtree_close(db);
+    CbtreeMetrics mt;
+    if (cbtree_metrics(db, &mt) == CBTREE_OK) {
+        printf("Final metrics: wal_syncs=%llu ckpts=%llu (bg=%llu) misses=%llu evictions=%llu poisoned=%d\n",
+               (unsigned long long)mt.wal_sync_count, (unsigned long long)mt.ckpt_count,
+               (unsigned long long)mt.ckpt_bg_count, (unsigned long long)mt.cache_misses,
+               (unsigned long long)mt.cache_evictions, mt.wal_poisoned ? 1 : 0);
+    }
+    CbtreeStatus cst = cbtree_close(db);
+    if (cst != CBTREE_OK) {
+        fprintf(stderr, "Error closing DB: %s\n", cbtree_status_str(cst));
+        return 1;
+    }
     return 0;
 }

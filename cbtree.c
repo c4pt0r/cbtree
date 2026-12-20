@@ -978,6 +978,56 @@ static void bt_ebr_try_reclaim(BtEbr *ebr) {
 
 
 
+/* Engine-wide observability & fail-stop diagnostic metrics (updated only on slow/cold paths). */
+typedef struct {
+    _Atomic uint64_t cache_evictions;
+    _Atomic uint64_t tinylfu_rejects;
+    _Atomic uint64_t wal_sync_count;
+    _Atomic uint64_t wal_sync_total_ns;
+    _Atomic uint64_t wal_sync_max_ns;
+    _Atomic uint64_t wal_sync_ewma_ns;
+    _Atomic uint64_t wal_bytes_written;
+    _Atomic uint64_t ckpt_count;
+    _Atomic uint64_t ckpt_bg_count;
+    _Atomic uint64_t ckpt_total_ns;
+    _Atomic uint64_t compact_count;
+    _Atomic int last_bg_error;
+    _Atomic int last_bg_errno;
+    _Atomic bool poisoned;
+    CbtreeLogFn log_fn;
+    void *log_user_data;
+} BtMetrics;
+
+static inline void metrics_record_error(BtMetrics *m, CbtreeStatus st, int err_no, const char *ctx) {
+    if (!m || st == CBTREE_OK) return;
+    int expected = (int)CBTREE_OK;
+    if (atomic_compare_exchange_strong_explicit(&m->last_bg_error, &expected, (int)st,
+                                              memory_order_acq_rel, memory_order_acquire)) {
+        atomic_store_explicit(&m->last_bg_errno, err_no, memory_order_release);
+    }
+    if (m->log_fn) {
+        char buf[256];
+        if (err_no != 0) {
+            snprintf(buf, sizeof(buf), "%s: %s (errno=%d: %s)",
+                     ctx ? ctx : "cbtree", cbtree_status_str(st), err_no, strerror(err_no));
+        } else {
+            snprintf(buf, sizeof(buf), "%s: %s", ctx ? ctx : "cbtree", cbtree_status_str(st));
+        }
+        m->log_fn(CBTREE_LOG_ERROR, buf, m->log_user_data);
+    }
+}
+
+static inline void metrics_record_sync(BtMetrics *m, uint64_t lat_ns, uint64_t ewma_ns) {
+    if (!m) return;
+    atomic_fetch_add_explicit(&m->wal_sync_count, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&m->wal_sync_total_ns, lat_ns, memory_order_relaxed);
+    if (ewma_ns > 0) atomic_store_explicit(&m->wal_sync_ewma_ns, ewma_ns, memory_order_relaxed);
+    uint64_t cur = atomic_load_explicit(&m->wal_sync_max_ns, memory_order_relaxed);
+    while (lat_ns > cur && !atomic_compare_exchange_weak_explicit(
+                               &m->wal_sync_max_ns, &cur, lat_ns,
+                               memory_order_relaxed, memory_order_relaxed)) {}
+}
+
 #define CBTREE_WAL_HEADER_SIZE 32U
 #define CBTREE_WAL_FRAME_HEADER_SIZE 48U
 #define CBTREE_WAL_FRAME_MAGIC 0x57414C46U   /* "WALF" - physical page frame */
@@ -1090,6 +1140,7 @@ typedef struct {
     _Atomic bool io_failed; /* Poisoned on fdatasync failure (fsyncgate protection) */
     uint64_t reset_seq;     /* Bumped whenever the index is cleared (frame offsets may be reused) */
     bool stale_tail;        /* Preallocated tail past valid_end may hold current-salt frames */
+    BtMetrics *metrics;     /* Borrowed pointer to parent BtPager::metrics (NULL in standalone unit calls) */
     BtWALIndexSlot *old_slots[48]; /* Arrays replaced by growth: optimistic probes may still read them */
     int n_old_slots;
 } BtWAL;
@@ -1133,8 +1184,16 @@ static CbtreeStatus bt_wal_sync(BtWAL *w);
 
 /* Fail-stop (fsyncgate): after any failed fsync/dsync the kernel may have dropped dirty pages and
  * a later fsync can falsely succeed, so the handle refuses all further writes and checkpoints. */
-static inline void wal_poison(BtWAL *w) {
+static inline void wal_poison_with(BtWAL *w, int err_no, const char *ctx) {
     atomic_store_explicit(&w->io_failed, true, memory_order_release);
+    if (w->metrics) {
+        atomic_store_explicit(&w->metrics->poisoned, true, memory_order_release);
+        metrics_record_error(w->metrics, CBTREE_ERR_IO, err_no, ctx);
+    }
+}
+
+static inline void wal_poison(BtWAL *w) {
+    wal_poison_with(w, errno, "wal fail-stop");
 }
 
 static inline bool wal_poisoned(const BtWAL *w) {
@@ -1456,9 +1515,11 @@ static CbtreeStatus bt_wal_wait_durable(BtWAL *w, uint64_t target_lsn) {
         struct timespec f0, f1;
         clock_gettime(CLOCK_MONOTONIC, &f0);
         int err = fdatasync(fd);
+        int saved_errno = err != 0 ? errno : 0;
         clock_gettime(CLOCK_MONOTONIC, &f1);
         uint64_t lat = (uint64_t)(f1.tv_sec - f0.tv_sec) * 1000000000ULL + (uint64_t)f1.tv_nsec - (uint64_t)f0.tv_nsec;
         w->fsync_ewma_ns = w->fsync_ewma_ns ? (w->fsync_ewma_ns * 7 + lat) / 8 : lat;
+        if (err == 0) metrics_record_sync(w->metrics, lat, w->fsync_ewma_ns);
 
         pthread_mutex_lock(&w->sync_mu);
         w->sync_in_progress = false;
@@ -1466,7 +1527,7 @@ static CbtreeStatus bt_wal_wait_durable(BtWAL *w, uint64_t target_lsn) {
             w->durable_lsn = flush_lsn;
         } else if (err != 0) {
             /* Poison WAL on fsync error so followers never falsely advance durable_lsn (fsyncgate). */
-            atomic_store_explicit(&w->io_failed, true, memory_order_release);
+            wal_poison_with(w, saved_errno, "group-commit wal fdatasync failed");
         }
         pthread_cond_broadcast(&w->sync_cv);
         if (err != 0) {
@@ -1989,11 +2050,14 @@ static CbtreeStatus bt_wal_write_txn(BtWAL *w, uint64_t lsn, CbtreeOpType op,
         return CBTREE_ERR_IO;
     }
 
+    struct timespec f0, f1;
+    if (do_sync) clock_gettime(CLOCK_MONOTONIC, &f0);
     int werr = do_sync ? bt_pwrite_dsync(w->fd, buf, pos, (off_t)start_offset)
                        : bt_pwrite_full(w->fd, buf, pos, (off_t)start_offset);
     if (werr != 0) {
+        int saved_errno = errno;
         wal_drop_last_txn_summary(w);
-        if (do_sync) wal_poison(w);
+        if (do_sync) wal_poison_with(w, saved_errno, "wal physical write_dsync failed");
         if (w->prealloc_chunk == 0) {
             if (ftruncate(w->fd, (off_t)start_offset) != 0) {
                 /* Best-effort cleanup after write failure. */
@@ -2001,6 +2065,12 @@ static CbtreeStatus bt_wal_write_txn(BtWAL *w, uint64_t lsn, CbtreeOpType op,
         }
         return CBTREE_ERR_IO;
     }
+    if (do_sync) {
+        clock_gettime(CLOCK_MONOTONIC, &f1);
+        uint64_t lat = (uint64_t)(f1.tv_sec - f0.tv_sec) * 1000000000ULL + (uint64_t)f1.tv_nsec - (uint64_t)f0.tv_nsec;
+        metrics_record_sync(w->metrics, lat, w->fsync_ewma_ns);
+    }
+    if (w->metrics) atomic_fetch_add_explicit(&w->metrics->wal_bytes_written, (uint64_t)pos, memory_order_relaxed);
 
     w->valid_end = start_offset + (int64_t)pos;
     w->committed_frames += (uint32_t)frame_count;
@@ -2058,20 +2128,31 @@ static CbtreeStatus bt_wal_append_logical_prepacked(BtWAL *w, uint64_t lsn, size
         return CBTREE_ERR_IO;
     }
 
+    struct timespec f0, f1;
+    if (do_sync) clock_gettime(CLOCK_MONOTONIC, &f0);
     int werr = do_sync ? bt_pwrite_dsync(w->fd, buf, total_bytes, (off_t)start_offset)
                        : bt_pwrite_full(w->fd, buf, total_bytes, (off_t)start_offset);
     if (werr != 0) {
+        int saved_errno = errno;
         wal_drop_last_txn_summary(w);
-        if (do_sync) wal_poison(w);
+        if (do_sync) wal_poison_with(w, saved_errno, "wal logical write_dsync failed");
         if (w->prealloc_chunk == 0) {
             if (ftruncate(w->fd, (off_t)start_offset) != 0) {}
         }
         return CBTREE_ERR_IO;
     }
+    if (do_sync) {
+        clock_gettime(CLOCK_MONOTONIC, &f1);
+        uint64_t lat = (uint64_t)(f1.tv_sec - f0.tv_sec) * 1000000000ULL + (uint64_t)f1.tv_nsec - (uint64_t)f0.tv_nsec;
+        metrics_record_sync(w->metrics, lat, w->fsync_ewma_ns);
+    }
 
     w->valid_end = start_offset + (int64_t)total_bytes;
     w->committed_frames++;
     w->last_lsn = lsn;
+    if (w->metrics) {
+        atomic_fetch_add_explicit(&w->metrics->wal_bytes_written, (uint64_t)total_bytes, memory_order_relaxed);
+    }
     atomic_store_explicit(&w->written_lsn, lsn, memory_order_release);
     if (do_sync) {
         pthread_mutex_lock(&w->sync_mu);
@@ -2136,20 +2217,31 @@ static CbtreeStatus bt_wal_append_logical_batch(BtWAL *w, uint64_t lsn,
         return CBTREE_ERR_IO;
     }
 
+    struct timespec f0, f1;
+    if (do_sync) clock_gettime(CLOCK_MONOTONIC, &f0);
     int werr = do_sync ? bt_pwrite_dsync(w->fd, buf, total_bytes, (off_t)start_offset)
                        : bt_pwrite_full(w->fd, buf, total_bytes, (off_t)start_offset);
     if (werr != 0) {
+        int saved_errno = errno;
         wal_drop_last_txn_summary(w);
-        if (do_sync) wal_poison(w);
+        if (do_sync) wal_poison_with(w, saved_errno, "wal logical write_dsync failed");
         if (w->prealloc_chunk == 0) {
             if (ftruncate(w->fd, (off_t)start_offset) != 0) {}
         }
         return CBTREE_ERR_IO;
     }
+    if (do_sync) {
+        clock_gettime(CLOCK_MONOTONIC, &f1);
+        uint64_t lat = (uint64_t)(f1.tv_sec - f0.tv_sec) * 1000000000ULL + (uint64_t)f1.tv_nsec - (uint64_t)f0.tv_nsec;
+        metrics_record_sync(w->metrics, lat, w->fsync_ewma_ns);
+    }
 
     w->valid_end = start_offset + (int64_t)total_bytes;
     w->committed_frames++;
     w->last_lsn = lsn;
+    if (w->metrics) {
+        atomic_fetch_add_explicit(&w->metrics->wal_bytes_written, (uint64_t)total_bytes, memory_order_relaxed);
+    }
     atomic_store_explicit(&w->written_lsn, lsn, memory_order_release);
     if (do_sync) {
         pthread_mutex_lock(&w->sync_mu);
@@ -2203,8 +2295,15 @@ static int64_t bt_wal_file_size(const BtWAL *w) {
 
 static CbtreeStatus bt_wal_sync(BtWAL *w) {
     if (!w || w->fd < 0) return CBTREE_OK;
-    if (fdatasync(w->fd) == 0) return CBTREE_OK;
-    wal_poison(w);
+    struct timespec f0, f1;
+    clock_gettime(CLOCK_MONOTONIC, &f0);
+    if (fdatasync(w->fd) == 0) {
+        clock_gettime(CLOCK_MONOTONIC, &f1);
+        uint64_t lat = (uint64_t)(f1.tv_sec - f0.tv_sec) * 1000000000ULL + (uint64_t)f1.tv_nsec - (uint64_t)f0.tv_nsec;
+        metrics_record_sync(w->metrics, lat, w->fsync_ewma_ns);
+        return CBTREE_OK;
+    }
+    wal_poison_with(w, errno, "bt_wal_sync fdatasync failed");
     return CBTREE_ERR_IO;
 }
 
@@ -2781,8 +2880,8 @@ typedef struct {
     /* Page-file generation (never 0 in its low 16 bits): bumped by compaction, which renumbers every
      * page. A page ID read from a node stamped with an older generation must not be resolved. */
     _Atomic uint32_t file_gen;
-    uint64_t miss_seq;            /* Cold loads so far (under cache_mu) */
-    uint64_t contended_at;        /* miss_seq + 1 when a reader last found cache_mu taken (0 = never) */
+    _Atomic uint64_t miss_seq;    /* Cold loads so far (updated under cache_mu) */
+    _Atomic uint64_t contended_at;/* miss_seq + 1 when a reader last found cache_mu taken (0 = never) */
 
     /* Bumped BEFORE any stored page image (a db page or a WAL frame) can be overwritten in place:
      * checkpoint flushes, WAL resets/clears (the file is then reused), compaction. A point read that
@@ -2820,6 +2919,7 @@ typedef struct {
     _Atomic bool ckpt_lock_wait;  /* checkpointer waits for write_mu: new writers defer to it */
     bool ckpt_busy;
     bool ckpt_stop;
+    BtMetrics metrics;            /* Wait-free observability & fail-stop diagnostic metrics */
 } BtPager;
 
 /* Every cache_mu section goes through these (or pager_lock_cache): they keep cache_seq odd while
@@ -4548,6 +4648,9 @@ static void cache_unlink_retire(BtPager *p, BtCacheNode *cn) {
     bt_ebr_retire(&p->ebr, old);
     __atomic_store_n(&cn->node, (BtNode *)NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&cn->id, (CbtreePageID)0, __ATOMIC_RELEASE);
+    atomic_store_explicit(&p->metrics.cache_evictions,
+                          atomic_load_explicit(&p->metrics.cache_evictions, memory_order_relaxed) + 1,
+                          memory_order_relaxed);
 }
 
 /* Trims an over-committed cache back to `cap` by evicting clean pages (never `keep`). */
@@ -5256,6 +5359,9 @@ static CbtreeStatus bt_pager_open(const char *db_path, const CbtreeOptions *raw_
     }
     p->wal->prealloc_chunk = p->opts.wal_prealloc_bytes;
     p->wal->no_sync = p->opts.disable_sync;
+    p->metrics.log_fn = norm.log_fn;
+    p->metrics.log_user_data = norm.log_user_data;
+    p->wal->metrics = &p->metrics;
     /* The second WAL file: needed for rotation, and for recovery when it exists. */
     bool want_alt = !norm.read_only && !norm.disable_background_checkpoint;
     if (want_alt || access(p->wal_alt_path, F_OK) == 0) {
@@ -5266,6 +5372,7 @@ static CbtreeStatus bt_pager_open(const char *db_path, const CbtreeOptions *raw_
         }
         p->wal_alt->prealloc_chunk = p->opts.wal_prealloc_bytes;
         p->wal_alt->no_sync = p->opts.disable_sync;
+        p->wal_alt->metrics = &p->metrics;
     }
 
     st = cache_init(&p->cache, p->opts.cache_size);
@@ -5422,7 +5529,8 @@ static CbtreeStatus pager_read_raw_page(const BtPager *p, CbtreePageID id, uint8
 static inline void pager_lock_cache(BtPager *p) {
     if (CBTREE_UNLIKELY(pthread_mutex_trylock(&p->cache_mu) != 0)) {
         pthread_mutex_lock(&p->cache_mu);
-        p->contended_at = p->miss_seq + 1;
+        uint64_t ms = atomic_load_explicit(&p->miss_seq, memory_order_relaxed);
+        atomic_store_explicit(&p->contended_at, ms + 1, memory_order_relaxed);
     }
     cache_seq_enter(&p->cache_seq);
 }
@@ -5482,8 +5590,10 @@ static CbtreeStatus pager_pin_node_locked(BtPager *p, CbtreePageID id, const BtN
 
     BtNode *decoded = NULL;
     CbtreeStatus st;
-    p->miss_seq++;
-    if (p->contended_at == 0 || p->miss_seq - p->contended_at >= 256) {
+    uint64_t ms = atomic_load_explicit(&p->miss_seq, memory_order_relaxed) + 1;
+    atomic_store_explicit(&p->miss_seq, ms, memory_order_relaxed);
+    uint64_t ca = atomic_load_explicit(&p->contended_at, memory_order_relaxed);
+    if (ca == 0 || ms - ca >= 256) {
         /* Uncontended: load under the lock (no second lock round-trip, no re-validation). */
         st = pager_read_raw_page(p, id, p->io_buf);
         if (st != CBTREE_OK) return st;
@@ -5792,7 +5902,13 @@ static bool pager_admit_locked(BtPager *p, CbtreePageID id, uint32_t f) {
     if (!victim) return true;
     uint32_t fv = freq_estimate(p, victim->id);
     atomic_store_explicit(&p->admit_floor, fv, memory_order_relaxed);
-    return f > fv + CBTREE_ADMIT_MARGIN;
+    bool admit = f > fv + CBTREE_ADMIT_MARGIN;
+    if (!admit) {
+        atomic_store_explicit(&p->metrics.tinylfu_rejects,
+                              atomic_load_explicit(&p->metrics.tinylfu_rejects, memory_order_relaxed) + 1,
+                              memory_order_relaxed);
+    }
+    return admit;
 }
 
 typedef struct {
@@ -6896,6 +7012,8 @@ static CbtreeStatus bt_pager_checkpoint(BtPager *p) {
         cache_unlock(p);
         return CBTREE_OK;
     }
+    struct timespec ck0, ck1;
+    clock_gettime(CLOCK_MONOTONIC, &ck0);
     CbtreeStatus st = checkpoint_collect_locked(p, &job);
     cache_unlock(p);
     if (st != CBTREE_OK) return st;
@@ -6932,9 +7050,15 @@ static CbtreeStatus bt_pager_checkpoint(BtPager *p) {
     cache_unlock(p);
 
     st = wal_reset_file(p->wal, p->page_size, job.meta.checkpoint_epoch + 1, job.meta.db_id, !p->opts.disable_sync);
-    if (st != CBTREE_OK) wal_poison(p->wal); /* in-memory WAL already reset: fail-stop */
+    if (st != CBTREE_OK) wal_poison_with(p->wal, errno, "checkpoint wal_reset_file failed"); /* in-memory WAL already reset: fail-stop */
     checkpoint_finish(p, &job);
     if (fz) pager_recycle_spare(p);
+    if (st == CBTREE_OK) {
+        clock_gettime(CLOCK_MONOTONIC, &ck1);
+        uint64_t lat = (uint64_t)(ck1.tv_sec - ck0.tv_sec) * 1000000000ULL + (uint64_t)ck1.tv_nsec - (uint64_t)ck0.tv_nsec;
+        atomic_fetch_add_explicit(&p->metrics.ckpt_count, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&p->metrics.ckpt_total_ns, lat, memory_order_relaxed);
+    }
 
 out:
     checkpoint_job_free(&job);
@@ -7055,6 +7179,8 @@ static CbtreeStatus bt_pager_checkpoint_background(BtPager *p) {
         pthread_mutex_unlock(p->write_mu);
         return CBTREE_OK;
     }
+    struct timespec ck0, ck1;
+    clock_gettime(CLOCK_MONOTONIC, &ck0);
     CkptJob job = {.background = true};
     int ebr_slot = bt_ebr_enter(&p->ebr);
     CbtreeStatus st = pager_rotate_wal_locked(p, &job);
@@ -7067,6 +7193,7 @@ static CbtreeStatus bt_pager_checkpoint_background(BtPager *p) {
     if (st != CBTREE_OK) {
         bt_ebr_exit(&p->ebr, ebr_slot);
         checkpoint_job_free(&job);
+        metrics_record_error(&p->metrics, st, errno, "background checkpoint rotate");
         return st;
     }
 
@@ -7091,6 +7218,13 @@ static CbtreeStatus bt_pager_checkpoint_background(BtPager *p) {
         ckpt_test_hook(3);
         checkpoint_finish(p, &job);
         pager_recycle_spare(p);
+        clock_gettime(CLOCK_MONOTONIC, &ck1);
+        uint64_t lat = (uint64_t)(ck1.tv_sec - ck0.tv_sec) * 1000000000ULL + (uint64_t)ck1.tv_nsec - (uint64_t)ck0.tv_nsec;
+        atomic_fetch_add_explicit(&p->metrics.ckpt_count, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&p->metrics.ckpt_bg_count, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&p->metrics.ckpt_total_ns, lat, memory_order_relaxed);
+    } else {
+        metrics_record_error(&p->metrics, st, errno, "background checkpoint flush");
     }
     checkpoint_job_free(&job);
 
@@ -7111,7 +7245,10 @@ static void *ckpt_thread_main(void *arg) {
         if (p->ckpt_stop) break;
         atomic_store_explicit(&p->ckpt_req, false, memory_order_relaxed);
         pthread_mutex_unlock(&p->ckpt_mu);
-        (void)bt_pager_checkpoint_background(p);
+        CbtreeStatus bg_st = bt_pager_checkpoint_background(p);
+        if (bg_st != CBTREE_OK) {
+            metrics_record_error(&p->metrics, bg_st, errno, "background checkpoint");
+        }
         pthread_mutex_lock(&p->ckpt_mu);
     }
     pthread_mutex_unlock(&p->ckpt_mu);
@@ -7877,6 +8014,13 @@ typedef struct {
 } ReadCtx;
 
 static inline CbtreeStatus ctx_peek_node(ReadCtx *ctx, CbtreePageID id, const BtNode **out_node);
+
+#define CBTREE_STR_HELPER(x) #x
+#define CBTREE_STR(x) CBTREE_STR_HELPER(x)
+
+const char *cbtree_version(void) {
+    return CBTREE_STR(CBTREE_VERSION_MAJOR) "." CBTREE_STR(CBTREE_VERSION_MINOR) "." CBTREE_STR(CBTREE_VERSION_PATCH);
+}
 
 const char *cbtree_status_str(CbtreeStatus st) {
     switch (st) {
@@ -12596,6 +12740,38 @@ CbtreeStatus cbtree_stats(CbtreeDB *db, CbtreeStats *out_stats) {
     return CBTREE_OK;
 }
 
+CbtreeStatus cbtree_metrics(CbtreeDB *db, CbtreeMetrics *out_metrics) {
+    if (!db || !out_metrics) return CBTREE_ERR_INVALID_ARG;
+    BtPager *p = db->pager;
+    BtMetrics *m = &p->metrics;
+    memset(out_metrics, 0, sizeof(*out_metrics));
+    out_metrics->struct_size = (uint32_t)sizeof(*out_metrics);
+    out_metrics->cache_misses = atomic_load_explicit(&p->miss_seq, memory_order_relaxed);
+    out_metrics->cache_evictions = atomic_load_explicit(&m->cache_evictions, memory_order_relaxed);
+    out_metrics->tinylfu_rejects = atomic_load_explicit(&m->tinylfu_rejects, memory_order_relaxed);
+    out_metrics->wal_sync_count = atomic_load_explicit(&m->wal_sync_count, memory_order_relaxed);
+    out_metrics->wal_sync_total_ns = atomic_load_explicit(&m->wal_sync_total_ns, memory_order_relaxed);
+    out_metrics->wal_sync_max_ns = atomic_load_explicit(&m->wal_sync_max_ns, memory_order_relaxed);
+    out_metrics->wal_sync_ewma_ns = atomic_load_explicit(&m->wal_sync_ewma_ns, memory_order_relaxed);
+    out_metrics->wal_bytes_written = atomic_load_explicit(&m->wal_bytes_written, memory_order_relaxed);
+    out_metrics->ckpt_count = atomic_load_explicit(&m->ckpt_count, memory_order_relaxed);
+    out_metrics->ckpt_bg_count = atomic_load_explicit(&m->ckpt_bg_count, memory_order_relaxed);
+    out_metrics->ckpt_total_ns = atomic_load_explicit(&m->ckpt_total_ns, memory_order_relaxed);
+    out_metrics->compact_count = atomic_load_explicit(&m->compact_count, memory_order_relaxed);
+    out_metrics->last_bg_error = (CbtreeStatus)atomic_load_explicit(&m->last_bg_error, memory_order_acquire);
+    out_metrics->last_bg_errno = atomic_load_explicit(&m->last_bg_errno, memory_order_acquire);
+    out_metrics->wal_poisoned = atomic_load_explicit(&m->poisoned, memory_order_acquire);
+    return CBTREE_OK;
+}
+
+CbtreeStatus cbtree_last_error(CbtreeDB *db, int *out_errno) {
+    if (!db) return CBTREE_ERR_INVALID_ARG;
+    BtMetrics *m = &db->pager->metrics;
+    CbtreeStatus st = (CbtreeStatus)atomic_load_explicit(&m->last_bg_error, memory_order_acquire);
+    if (out_errno) *out_errno = atomic_load_explicit(&m->last_bg_errno, memory_order_acquire);
+    return st;
+}
+
 static CbtreeStatus wal_append_info_txns(const BtWAL *w, CbtreeWALRecordSummary *dst, uint32_t *pos) {
     for (uint32_t i = 0; i < w->txn_count; i++) {
         const BtWALTxnEntry *src_e = &w->txns[i];
@@ -13323,6 +13499,9 @@ static CbtreeStatus bt_wal_append_write_batch(BtWAL *w, uint64_t lsn, const Cbtr
     w->valid_end = start_offset + (int64_t)total_bytes;
     w->committed_frames++;
     w->last_lsn = lsn;
+    if (w->metrics) {
+        atomic_fetch_add_explicit(&w->metrics->wal_bytes_written, (uint64_t)total_bytes, memory_order_relaxed);
+    }
     atomic_store_explicit(&w->written_lsn, lsn, memory_order_release);
     return CBTREE_OK;
 }
@@ -14401,6 +14580,7 @@ CbtreeStatus cbtree_backup(CbtreeDB *db, const char *dst_path) {
         if (st != CBTREE_OK) {
             unlink(dst_path);
             unlink(dst_wal);
+            unlink(dst_wal_old);
         }
     }
     if (st == CBTREE_OK) sync_parent_dir(dst_path);
@@ -14490,22 +14670,21 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
         return st;
     }
 
-    char tmp_db_path[540], tmp_wal_path[550];
+    char tmp_db_path[540], tmp_wal_path[550], tmp_wal_old_path[560], tmp_dw_path[550];
     int n = snprintf(tmp_db_path, sizeof(tmp_db_path), "%s.compact", p->db_path);
     if (n < 0 || (size_t)n >= sizeof(tmp_db_path)) {
         pthread_mutex_unlock(&db->write_mu);
         return CBTREE_ERR_INVALID_ARG;
     }
     snprintf(tmp_wal_path, sizeof(tmp_wal_path), "%s.wal", tmp_db_path);
+    snprintf(tmp_wal_old_path, sizeof(tmp_wal_old_path), "%s.wal-old", tmp_db_path);
+    snprintf(tmp_dw_path, sizeof(tmp_dw_path), "%s.dw", tmp_db_path);
     unlink(tmp_db_path);
     unlink(tmp_wal_path);
-    {
-        /* A crashed earlier compaction may have left the temp DB's doublewrite file: replaying it
-         * into the fresh temp DB would restore that old copy's contents. */
-        char tmp_dw_path[550];
-        snprintf(tmp_dw_path, sizeof(tmp_dw_path), "%s.dw", tmp_db_path);
-        unlink(tmp_dw_path);
-    }
+    unlink(tmp_wal_old_path);
+    /* A crashed earlier compaction may have left the temp DB's doublewrite file: replaying it
+     * into the fresh temp DB would restore that old copy's contents. */
+    unlink(tmp_dw_path);
 
     CbtreeOptions copts = p->opts;
     copts.page_size = p->page_size;
@@ -14513,10 +14692,16 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
     copts.disable_sync = true; /* we will explicitly checkpoint + fdatasync before rename */
     copts.read_only = false;
     copts.disable_background_checkpoint = true;
+    copts.log_fn = NULL;
+    copts.log_user_data = NULL;
 
     CbtreeDB *tmp_db = NULL;
     st = cbtree_open(tmp_db_path, &copts, &tmp_db);
     if (st != CBTREE_OK) {
+        unlink(tmp_wal_path);
+        unlink(tmp_wal_old_path);
+        unlink(tmp_dw_path);
+        unlink(tmp_db_path);
         pthread_mutex_unlock(&db->write_mu);
         return st;
     }
@@ -14526,6 +14711,8 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
     if (!cctx) {
         cbtree_close(tmp_db);
         unlink(tmp_wal_path);
+        unlink(tmp_wal_old_path);
+        unlink(tmp_dw_path);
         unlink(tmp_db_path);
         pthread_mutex_unlock(&db->write_mu);
         return CBTREE_ERR_NOMEM;
@@ -14570,6 +14757,8 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
     BtMetaPage new_meta = tmp_db->pager->meta;
     cbtree_close(tmp_db);
     unlink(tmp_wal_path);
+    unlink(tmp_wal_old_path);
+    unlink(tmp_dw_path);
 
     if (st != CBTREE_OK) {
         unlink(tmp_db_path);
@@ -14631,7 +14820,8 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
     pager_remap_db_locked(p);
     atomic_fetch_add_explicit(&p->src_seq, 1, memory_order_seq_cst); /* new file, reset WAL */
     st = bt_wal_reset(p->wal, p->page_size, p->meta.checkpoint_epoch + 1, p->meta.db_id, !p->opts.disable_sync);
-    if (st != CBTREE_OK) wal_poison(p->wal); /* compacted DB already replaced db_path: fail-stop */
+    if (st != CBTREE_OK) wal_poison_with(p->wal, errno, "compact wal_reset failed"); /* compacted DB already replaced db_path: fail-stop */
+    if (st == CBTREE_OK) atomic_fetch_add_explicit(&p->metrics.compact_count, 1, memory_order_relaxed);
     /* Readers that hit a stale generation detect it under cache_mu, i.e. after this bump, so they
      * re-descend from the new root instead of reporting corruption. */
     atomic_fetch_add_explicit(&p->publish_seq, 1, memory_order_release);
