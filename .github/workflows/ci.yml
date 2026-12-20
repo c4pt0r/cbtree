@@ -23,6 +23,8 @@ jobs:
         run: make chaos-tsan
       - name: Run deterministic OOM, EIO, and out-of-order power-loss suites
         run: make fault
+      - name: Run production soak suite (mixed workload, SIGKILL during compact, RLIMIT_FSIZE)
+        run: make soak
 
   linux-clang-fuzz:
     runs-on: ubuntu-latest

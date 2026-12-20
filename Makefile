@@ -49,9 +49,10 @@ FAULT_BIN  := fault_cbtree
 FUZZ_DEC   := fuzz_cbtree_decode
 FUZZ_API   := fuzz_cbtree_api
 BENCH_BIN  := bench_cbtree
+SOAK_BIN   := soak_cbtree
 REDIS_BIN  := cbtree-redis
 
-.PHONY: all lib server install uninstall test test-tsan chaos chaos-tsan fault fuzz fuzz-smoke bench proof clean
+.PHONY: all lib server install uninstall test test-tsan chaos chaos-tsan fault fuzz fuzz-smoke bench soak proof clean
 
 all: lib
 
@@ -130,6 +131,9 @@ $(FUZZ_API): cbtree.c cbtree.h examples/fuzz_cbtree_api.c
 $(BENCH_BIN): $(STATIC_LIB) cbtree.h examples/bench_cbtree.c
 	$(CC) $(CFLAGS) examples/bench_cbtree.c $(STATIC_LIB) -o $(BENCH_BIN)
 
+$(SOAK_BIN): $(STATIC_LIB) cbtree.h examples/soak_cbtree.c
+	$(CC) $(CFLAGS) examples/soak_cbtree.c $(STATIC_LIB) -o $(SOAK_BIN)
+
 $(REDIS_BIN): $(STATIC_LIB) cbtree.h examples/redis_server.c
 	$(CC) $(CFLAGS) examples/redis_server.c $(STATIC_LIB) -o $(REDIS_BIN)
 
@@ -164,8 +168,12 @@ bench: $(BENCH_BIN)
 	mkdir -p /tmp/opencode
 	./$(BENCH_BIN)
 
+soak: $(SOAK_BIN)
+	mkdir -p /tmp/opencode
+	./$(SOAK_BIN) --seconds 10 --crash-rounds 6
+
 proof:
 	lean proofs/CbtreeProofs.lean
 
 clean:
-	rm -f cbtree.o $(STATIC_LIB) $(SHARED_LIB) $(SONAME_LIB) $(PKG_CONFIG) $(TEST_BIN) $(TSAN_BIN) $(CHAOS_BIN) $(CHAOS_TSAN) $(FAULT_BIN) $(FUZZ_DEC) $(FUZZ_API) $(BENCH_BIN) $(REDIS_BIN)
+	rm -f cbtree.o $(STATIC_LIB) $(SHARED_LIB) $(SONAME_LIB) $(PKG_CONFIG) $(TEST_BIN) $(TSAN_BIN) $(CHAOS_BIN) $(CHAOS_TSAN) $(FAULT_BIN) $(FUZZ_DEC) $(FUZZ_API) $(BENCH_BIN) $(SOAK_BIN) $(REDIS_BIN)
