@@ -103,10 +103,13 @@ make test-tsan   # 79 tests under ThreadSanitizer (0 data races)
 make chaos       # 5 chaos fault-injection suites under ASan + UBSan
 make chaos-tsan  # 5 chaos suites under ThreadSanitizer (0 data races)
 make fault       # deterministic OOM, EIO, ENOSPC & 512B-sector power-loss simulator
+make soak        # multi-worker mixed workload + SIGKILL + RLIMIT_FSIZE burn-in soak
 make fuzz-smoke  # libFuzzer byte-level decoder + 56-API differential smoke run (Clang)
 make bench       # builds and runs bench_cbtree
 make proof       # checks proofs/CbtreeProofs.lean with Lean 4
 ```
+
+See [docs/ops.md](docs/ops.md) for the production operations & runbook (monitoring/alerting, backup/restore, compaction scheduling, `dm-flakey` burn-in, and `cbtree-redis` deployment).
 
 ---
 

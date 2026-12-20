@@ -1135,7 +1135,7 @@ typedef struct {
     pthread_cond_t sync_cv;
     uint64_t durable_lsn;
     bool sync_in_progress;
-    uint64_t fsync_ewma_ns; /* Smoothed group-commit fdatasync latency (accessed by the sync leader only) */
+    _Atomic uint64_t fsync_ewma_ns; /* Smoothed group-commit fdatasync latency */
     bool read_only;
     _Atomic bool io_failed; /* Poisoned on fdatasync failure (fsyncgate protection) */
     uint64_t reset_seq;     /* Bumped whenever the index is cleared (frame offsets may be reused) */
@@ -1500,8 +1500,9 @@ static CbtreeStatus bt_wal_wait_durable(BtWAL *w, uint64_t target_lsn) {
         if (infl > cur_conc) cur_conc = infl;
         if (conc > 1 || cur_conc > 1) {
             long wait_ns = (conc >= 4 || cur_conc >= 4) ? 150000L : 60000L;
-            if (w->fsync_ewma_ns > 0 && (long)(w->fsync_ewma_ns / 4) < wait_ns) {
-                wait_ns = (long)(w->fsync_ewma_ns / 4);
+            uint64_t ewma = atomic_load_explicit(&w->fsync_ewma_ns, memory_order_relaxed);
+            if (ewma > 0 && (long)(ewma / 4) < wait_ns) {
+                wait_ns = (long)(ewma / 4);
             }
             if (wait_ns >= 1000) {
                 struct timespec ts = {.tv_sec = 0, .tv_nsec = wait_ns};
@@ -1518,8 +1519,10 @@ static CbtreeStatus bt_wal_wait_durable(BtWAL *w, uint64_t target_lsn) {
         int saved_errno = err != 0 ? errno : 0;
         clock_gettime(CLOCK_MONOTONIC, &f1);
         uint64_t lat = (uint64_t)(f1.tv_sec - f0.tv_sec) * 1000000000ULL + (uint64_t)f1.tv_nsec - (uint64_t)f0.tv_nsec;
-        w->fsync_ewma_ns = w->fsync_ewma_ns ? (w->fsync_ewma_ns * 7 + lat) / 8 : lat;
-        if (err == 0) metrics_record_sync(w->metrics, lat, w->fsync_ewma_ns);
+        uint64_t prev_ewma = atomic_load_explicit(&w->fsync_ewma_ns, memory_order_relaxed);
+        uint64_t new_ewma = prev_ewma ? (prev_ewma * 7 + lat) / 8 : lat;
+        atomic_store_explicit(&w->fsync_ewma_ns, new_ewma, memory_order_relaxed);
+        if (err == 0) metrics_record_sync(w->metrics, lat, new_ewma);
 
         pthread_mutex_lock(&w->sync_mu);
         w->sync_in_progress = false;
@@ -2068,7 +2071,7 @@ static CbtreeStatus bt_wal_write_txn(BtWAL *w, uint64_t lsn, CbtreeOpType op,
     if (do_sync) {
         clock_gettime(CLOCK_MONOTONIC, &f1);
         uint64_t lat = (uint64_t)(f1.tv_sec - f0.tv_sec) * 1000000000ULL + (uint64_t)f1.tv_nsec - (uint64_t)f0.tv_nsec;
-        metrics_record_sync(w->metrics, lat, w->fsync_ewma_ns);
+        metrics_record_sync(w->metrics, lat, atomic_load_explicit(&w->fsync_ewma_ns, memory_order_relaxed));
     }
     if (w->metrics) atomic_fetch_add_explicit(&w->metrics->wal_bytes_written, (uint64_t)pos, memory_order_relaxed);
 
@@ -2144,7 +2147,7 @@ static CbtreeStatus bt_wal_append_logical_prepacked(BtWAL *w, uint64_t lsn, size
     if (do_sync) {
         clock_gettime(CLOCK_MONOTONIC, &f1);
         uint64_t lat = (uint64_t)(f1.tv_sec - f0.tv_sec) * 1000000000ULL + (uint64_t)f1.tv_nsec - (uint64_t)f0.tv_nsec;
-        metrics_record_sync(w->metrics, lat, w->fsync_ewma_ns);
+        metrics_record_sync(w->metrics, lat, atomic_load_explicit(&w->fsync_ewma_ns, memory_order_relaxed));
     }
 
     w->valid_end = start_offset + (int64_t)total_bytes;
@@ -2233,7 +2236,7 @@ static CbtreeStatus bt_wal_append_logical_batch(BtWAL *w, uint64_t lsn,
     if (do_sync) {
         clock_gettime(CLOCK_MONOTONIC, &f1);
         uint64_t lat = (uint64_t)(f1.tv_sec - f0.tv_sec) * 1000000000ULL + (uint64_t)f1.tv_nsec - (uint64_t)f0.tv_nsec;
-        metrics_record_sync(w->metrics, lat, w->fsync_ewma_ns);
+        metrics_record_sync(w->metrics, lat, atomic_load_explicit(&w->fsync_ewma_ns, memory_order_relaxed));
     }
 
     w->valid_end = start_offset + (int64_t)total_bytes;
@@ -2300,7 +2303,7 @@ static CbtreeStatus bt_wal_sync(BtWAL *w) {
     if (fdatasync(w->fd) == 0) {
         clock_gettime(CLOCK_MONOTONIC, &f1);
         uint64_t lat = (uint64_t)(f1.tv_sec - f0.tv_sec) * 1000000000ULL + (uint64_t)f1.tv_nsec - (uint64_t)f0.tv_nsec;
-        metrics_record_sync(w->metrics, lat, w->fsync_ewma_ns);
+        metrics_record_sync(w->metrics, lat, atomic_load_explicit(&w->fsync_ewma_ns, memory_order_relaxed));
         return CBTREE_OK;
     }
     wal_poison_with(w, errno, "bt_wal_sync fdatasync failed");

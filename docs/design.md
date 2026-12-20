@@ -10,14 +10,16 @@ This document describes the internal data structures, on-disk file formats, conc
 cbtree/
 ├── cbtree.h                 # Single public C/C++ header (56 exported cbtree_* symbols)
 ├── cbtree.c                 # Amalgamated C11 implementation (zero third-party deps)
-├── Makefile                 # Targets: lib, server, install, test, test-tsan, chaos, chaos-tsan, fault, fuzz-smoke, bench, proof
+├── Makefile                 # Targets: lib, server, install, test, test-tsan, chaos, chaos-tsan, fault, soak, fuzz-smoke, bench, proof
 ├── .github/workflows/ci.yml # CI matrix: Linux GCC/Clang (ASan/TSan/Chaos/Fault/libFuzzer), Lean 4, macOS ARM64
 ├── docs/
 │   ├── design.md            # This engineering design specification
+│   ├── ops.md               # Production operations, alerting, backup/compact & burn-in runbook
 │   └── paper.md             # Architecture & experimental evaluation paper
 ├── examples/
 │   ├── redis_server.c       # Multi-threaded RESP2 server (cbtree-redis)
 │   ├── bench_cbtree.c       # Parameterized micro & durability benchmark
+│   ├── soak_cbtree.c        # Multi-worker mixed workload, SIGKILL & RLIMIT_FSIZE soak suite
 │   ├── test_cbtree.c        # 79 unit, crash, concurrency & 56-API boundary tests
 │   ├── chaos_cbtree.c       # 5 chaos fault-injection suites
 │   ├── fault_cbtree.c       # Deterministic OOM/EIO/ENOSPC sweep & out-of-order 512B-sector power-loss simulator
