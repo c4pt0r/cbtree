@@ -79,6 +79,11 @@ static inline int bt_macos_fdatasync(int fd) {
 #else
 #define CBTREE_HAVE_PCLMUL 0
 #endif
+#if CBTREE_HAVE_PCLMUL && defined(__AVX2__) && defined(__AVX512F__) && defined(__VPCLMULQDQ__)
+#define CBTREE_HAVE_VPCLMUL 1
+#else
+#define CBTREE_HAVE_VPCLMUL 0
+#endif
 
 
 /* ==========================================================================
@@ -533,10 +538,58 @@ static uint32_t crc32_pclmul(uint32_t crc, const uint8_t *p, size_t len) {
     const __m128i mu_p = _mm_set_epi64x((long long)0x1db710641ULL, (long long)0x1f7011641ULL);
     const __m128i mask32 = _mm_set_epi32(0, 0, 0, (int)0xFFFFFFFFU);
 
+    __m128i x3;
+#if CBTREE_HAVE_VPCLMUL
+    if (len >= 256) {
+        /* AVX-512 VPCLMULQDQ: four 64-byte accumulators fold 256 bytes per iteration, then reduce
+         * to one 128-bit lane and finish below exactly like the 128-bit path (same CRC). Folding
+         * constants are bit-reflected x^(D+32) mod P (low) and x^(D-32) mod P (high), shifted <<1. */
+        const __m512i k2048 = _mm512_broadcast_i32x4(
+            _mm_set_epi64x((long long)0x1322d1430ULL, (long long)0x11542778aULL));
+        const __m512i k512 = _mm512_broadcast_i32x4(k1k2);
+        const __m128i k384 = _mm_set_epi64x((long long)0x174359406ULL, (long long)0x03db1ecdcULL);
+        const __m128i k256 = _mm_set_epi64x((long long)0x15a546366ULL, (long long)0x0f1da05aaULL);
+#define CBTREE_FOLD512(x, k, d) \
+    _mm512_ternarylogic_epi64(_mm512_clmulepi64_epi128((x), (k), 0x00), \
+                              _mm512_clmulepi64_epi128((x), (k), 0x11), (d), 0x96)
+        __m512i z0 = _mm512_loadu_si512((const void *)(p + 0));
+        __m512i z1 = _mm512_loadu_si512((const void *)(p + 64));
+        __m512i z2 = _mm512_loadu_si512((const void *)(p + 128));
+        __m512i z3 = _mm512_loadu_si512((const void *)(p + 192));
+        z0 = _mm512_xor_si512(z0, _mm512_inserti32x4(_mm512_setzero_si512(), _mm_cvtsi32_si128((int)crc), 0));
+        p += 256;
+        len -= 256;
+        while (len >= 256) {
+            z0 = CBTREE_FOLD512(z0, k2048, _mm512_loadu_si512((const void *)(p + 0)));
+            z1 = CBTREE_FOLD512(z1, k2048, _mm512_loadu_si512((const void *)(p + 64)));
+            z2 = CBTREE_FOLD512(z2, k2048, _mm512_loadu_si512((const void *)(p + 128)));
+            z3 = CBTREE_FOLD512(z3, k2048, _mm512_loadu_si512((const void *)(p + 192)));
+            p += 256;
+            len -= 256;
+        }
+        z1 = CBTREE_FOLD512(z0, k512, z1);
+        z2 = CBTREE_FOLD512(z1, k512, z2);
+        z3 = CBTREE_FOLD512(z2, k512, z3);
+        while (len >= 64) {
+            z3 = CBTREE_FOLD512(z3, k512, _mm512_loadu_si512((const void *)p));
+            p += 64;
+            len -= 64;
+        }
+#undef CBTREE_FOLD512
+        __m128i l0 = _mm512_extracti32x4_epi32(z3, 0);
+        __m128i l1 = _mm512_extracti32x4_epi32(z3, 1);
+        __m128i l2 = _mm512_extracti32x4_epi32(z3, 2);
+        x3 = _mm512_extracti32x4_epi32(z3, 3);
+        x3 = _mm_xor_si128(x3, fold_vec(l0, k384));
+        x3 = _mm_xor_si128(x3, fold_vec(l1, k256));
+        x3 = _mm_xor_si128(x3, fold_vec(l2, k3k4));
+    } else
+#endif
+    {
     __m128i x0 = _mm_loadu_si128((const __m128i *)(p + 0));
     __m128i x1 = _mm_loadu_si128((const __m128i *)(p + 16));
     __m128i x2 = _mm_loadu_si128((const __m128i *)(p + 32));
-    __m128i x3 = _mm_loadu_si128((const __m128i *)(p + 48));
+    x3 = _mm_loadu_si128((const __m128i *)(p + 48));
 
     x0 = _mm_xor_si128(x0, _mm_cvtsi32_si128((int)crc));
     p += 64;
@@ -556,6 +609,7 @@ static uint32_t crc32_pclmul(uint32_t crc, const uint8_t *p, size_t len) {
     x1 = _mm_xor_si128(x1, fold_vec(x0, k3k4));
     x2 = _mm_xor_si128(x2, fold_vec(x1, k3k4));
     x3 = _mm_xor_si128(x3, fold_vec(x2, k3k4));
+    }
 
     /* Fold remaining 16-byte chunks */
     while (len >= 16) {
@@ -1026,6 +1080,7 @@ typedef struct {
     /* Group commit synchronization (allows concurrent writers to share one fdatasync) */
     _Atomic uint64_t written_lsn;
     _Atomic uint32_t active_sync_threads;
+    _Atomic uint32_t inflight_batches; /* durable put_batch callers between entry and durability */
     pthread_mutex_t sync_mu;
     pthread_cond_t sync_cv;
     uint64_t durable_lsn;
@@ -1326,6 +1381,7 @@ static CbtreeStatus bt_wal_open(const char *path, bool read_only, BtWAL **out_wa
     w->read_only = read_only;
     atomic_init(&w->written_lsn, 0);
     atomic_init(&w->active_sync_threads, 0);
+    atomic_init(&w->inflight_batches, 0);
     pthread_mutex_init(&w->sync_mu, NULL);
     pthread_cond_init(&w->sync_cv, NULL);
     *out_wal = w;
@@ -1381,6 +1437,8 @@ static CbtreeStatus bt_wal_wait_durable(BtWAL *w, uint64_t target_lsn) {
 
         /* Adaptive micro-coalescing when multiple writers are concurrently active. */
         uint32_t cur_conc = atomic_load_explicit(&w->active_sync_threads, memory_order_relaxed);
+        uint32_t infl = atomic_load_explicit(&w->inflight_batches, memory_order_relaxed);
+        if (infl > cur_conc) cur_conc = infl;
         if (conc > 1 || cur_conc > 1) {
             long wait_ns = (conc >= 4 || cur_conc >= 4) ? 150000L : 60000L;
             if (w->fsync_ewma_ns > 0 && (long)(w->fsync_ewma_ns / 4) < wait_ns) {
@@ -5978,8 +6036,9 @@ static CbtreeStatus bt_pager_peek_next(BtPager *p, const BtNode *leaf, CbtreePag
         if (leaf) return pin_next_leaf_locked(p, leaf, out_next); /* caches and swizzles */
         BtNode *n = NULL;
         CbtreeStatus st = pager_pin_node_locked(p, next_id, NULL, &n);
-        /* A cold load may drop cache_mu: the link must still be current afterwards. */
-        if (st == CBTREE_OK && atomic_load_explicit(&p->publish_seq, memory_order_relaxed) != src_pub) {
+        /* A cold load may drop cache_mu: the link must still be current afterwards.
+         * Even a failed pin can be a stale page ID after compaction shrank the file. */
+        if (atomic_load_explicit(&p->publish_seq, memory_order_relaxed) != src_pub) {
             st = (CbtreeStatus)CBTREE_INTERNAL_RETRY;
         }
         if (st == CBTREE_OK && n->type == CBTREE_PAGE_FREE) st = (CbtreeStatus)CBTREE_INTERNAL_RETRY;
@@ -6223,7 +6282,16 @@ static inline uint64_t read_attempt_begin(BtPager *p) {
  * WAL index update + publish + seq bump share one cache_mu section, so a freed page observed while
  * publish_seq is unchanged means the published tree itself references a FREE page (corruption). */
 static inline bool read_attempt_should_retry(BtPager *p, uint64_t seq0) {
-    if (atomic_load_explicit(&p->publish_seq, memory_order_acquire) != seq0) {
+    /* A reader can encounter INTERNAL_RETRY while a cache publish is still in progress,
+     * before publish_seq is bumped at the end. Treat an unstable cache seqlock as transient too. */
+    uint64_t cache0 = atomic_load_explicit(&p->cache_seq, memory_order_acquire);
+    if (cache0 & 1) {
+        sched_yield();
+        return true;
+    }
+    uint64_t pub = atomic_load_explicit(&p->publish_seq, memory_order_acquire);
+    uint64_t cache1 = atomic_load_explicit(&p->cache_seq, memory_order_acquire);
+    if (cache0 != cache1 || (cache1 & 1) || pub != seq0) {
         sched_yield();
         return true;
     }
@@ -7753,9 +7821,12 @@ typedef struct PutReq {
 
 struct CbtreeDB {
     BtPager *pager;
-    pthread_mutex_t write_mu;
     _Atomic bool tx_active;
-    _Atomic(PutReq *) put_q; /* durable puts queued for combining (LIFO stack) */
+    /* write_mu and put_q get cache lines of their own: waiting writers retry trylock / CAS on
+     * them, which must not evict the fields the lock holder reads on every put. */
+    alignas(64) pthread_mutex_t write_mu;
+    alignas(64) _Atomic(PutReq *) put_q; /* durable puts queued for combining (LIFO stack) */
+    alignas(64) char put_q_pad_end_;
     pthread_mutex_t put_mu;  /* parks waiters of queued puts (never held with write_mu waits) */
     pthread_cond_t put_cv;   /* broadcast after each combining round and unlock */
 };
@@ -7785,6 +7856,10 @@ struct CbtreeTx {
     CbtreeDB *db;
     BtTxState ts;
     bool finished;
+    /* Logical-dirty pages existed at begin: the tx records its puts/deletes in `log` so commit can
+     * append them as one logical WALL record instead of a checkpoint (physical WALF must not follow
+     * WALL in one epoch). NULL otherwise, or once recording failed / was bypassed. */
+    struct CbtreeWriteBatch *log;
     /* First error of a put/delete that may have changed the tx's staged pages partway (e.g. an
      * old overflow chain freed before an allocation failed): the tx can no longer commit. */
     CbtreeStatus failed;
@@ -9194,8 +9269,16 @@ static CbtreeStatus tree_put_ex(BtTxState *ts, const uint8_t *key, size_t key_le
         ts->meta.entry_count++;
 
         /* Keep per-node prefix_len & key_prefixes[] strictly consistent. */
-        if (old_count == 1 ||
-            (leaf->prefix_len > 0 && (idx == 0 || idx == old_count))) {
+        bool full_recompute = old_count == 1;
+        if (!full_recompute && leaf->prefix_len > 0 && (idx == 0 || idx == old_count)) {
+            /* A new first/last key can only shorten the common prefix (keys are sorted): when it
+             * keeps it, the other keys' prefixes and hash tags are unchanged, so an ascending
+             * load does not re-derive the whole leaf on every append. */
+            uint32_t last = leaf->count - 1;
+            full_recompute = bt_common_prefix_len(leaf->keys[0], leaf->key_lens[0], leaf->keys[last],
+                                                  leaf->key_lens[last]) != leaf->prefix_len;
+        }
+        if (full_recompute) {
             bt_node_recompute_prefix(leaf);
         } else {
             leaf->key_prefixes[idx] = bt_key_prefix_at(kcopy, key_len, leaf->prefix_len);
@@ -10095,7 +10178,7 @@ CbtreeStatus cbtree_open(const char *db_path, const CbtreeOptions *opts, CbtreeD
         }
     }
 
-    CbtreeDB *db = calloc(1, sizeof(CbtreeDB));
+    CbtreeDB *db = bt_calloc_aligned64(sizeof(CbtreeDB));
     if (!db) {
         bt_pager_close(pager);
         return CBTREE_ERR_NOMEM;
@@ -10574,7 +10657,7 @@ static void put_combine_locked(CbtreeDB *db) {
                 PutReq *rest = put_coalesce_logical_locked(db, fifo);
                 if (rest == fifo) break;
                 fifo = rest;
-            } else if (fifo->next) {
+            } else if (fifo->next && !db->pager->opts.disable_sync) {
                 PutReq *rest = put_coalesce_locked(db, fifo);
                 if (rest == fifo) break; /* failed, nothing applied: one by one below */
                 fifo = rest;
@@ -10755,7 +10838,14 @@ static bool try_flat_leaf_put(BtTxState *ts, BtNode *leaf,
     leaf->count = (uint16_t)(old_count + 1);
     ts->meta.entry_count++;
 
-    if (old_count == 1 || (old_plen > 0 && (idx == 0 || idx == old_count))) {
+    bool full_recompute = old_count == 1;
+    if (!full_recompute && old_plen > 0 && (idx == 0 || idx == old_count)) {
+        /* See tree_put_ex: recompute only if the new first/last key changed the common prefix. */
+        const BtLeafSlot *f = &leaf->slots[0], *l = &leaf->slots[old_count];
+        full_recompute = bt_common_prefix_len(leaf->arena + f->k_off, f->k_len, leaf->arena + l->k_off, l->k_len) !=
+                         old_plen;
+    }
+    if (full_recompute) {
         bt_node_recompute_prefix(leaf);
     } else {
         leaf->key_prefixes[idx] = bt_key_prefix_at(kptr, kl, old_plen);
@@ -10771,10 +10861,33 @@ static CbtreeStatus tx_unflatten_node(BtTxState *ts, BtNode *leaf) {
     return tx_slot_put(ts, leaf->id, mut, true);
 }
 
+static void tx_log_drop(CbtreeTx *tx);
+
+static CbtreeStatus put_batch_impl(CbtreeDB *db,
+                                   const void *const *keys, const size_t *key_lens,
+                                   const void *const *vals, const size_t *val_lens,
+                                   size_t count);
+
 CbtreeStatus cbtree_put_batch(CbtreeDB *db,
                               const void *const *keys, const size_t *key_lens,
                               const void *const *vals, const size_t *val_lens,
                               size_t count) {
+    if (!db || db->pager->opts.disable_sync || !db->pager->wal) {
+        return put_batch_impl(db, keys, key_lens, vals, val_lens, count);
+    }
+    /* Visible to the group-commit leader so it waits briefly for other batches still being
+     * applied under write_mu instead of flushing alone. */
+    BtWAL *w = db->pager->wal;
+    atomic_fetch_add_explicit(&w->inflight_batches, 1, memory_order_relaxed);
+    CbtreeStatus st = put_batch_impl(db, keys, key_lens, vals, val_lens, count);
+    atomic_fetch_sub_explicit(&w->inflight_batches, 1, memory_order_relaxed);
+    return st;
+}
+
+static CbtreeStatus put_batch_impl(CbtreeDB *db,
+                                   const void *const *keys, const size_t *key_lens,
+                                   const void *const *vals, const size_t *val_lens,
+                                   size_t count) {
     if (!db) return CBTREE_ERR_INVALID_ARG;
     CbtreeStatus wck = db_check_writable(db);
     if (wck != CBTREE_OK) return wck;
@@ -10798,6 +10911,7 @@ CbtreeStatus cbtree_put_batch(CbtreeDB *db,
         CbtreeTx *tx = NULL;
         CbtreeStatus st = cbtree_begin(db, &tx);
         if (st != CBTREE_OK) return st;
+        tx_log_drop(tx); /* staged below without recording: overflow values commit physically */
         tx->ts.borrow_overflow_vals = true; /* caller's vals[] remain valid until commit returns */
         /* One EBR guard for the whole loop (cbtree_tx_put() would take one per key). */
         int ebr_slot = bt_ebr_enter(&db->pager->ebr);
@@ -12228,15 +12342,22 @@ static CBTREE_NOINLINE void gv_emit_slow(CbtreeDB *db, const void *key, size_t k
             fn(ud, out_idx, CBTREE_OK, stack_buf, vl);
             return;
         }
+        /* The whole chain was just read and checked and the value is longer than 4 KiB: a
+         * get_into into the same 4 KiB buffer would read the chain again only to say so too. */
+        if (st == CBTREE_ERR_BUFFER_TOO_SMALL) goto full_read;
     }
+    {
+        size_t vl = 0;
+        CbtreeStatus st = cbtree_get_into(db, key, klen, stack_buf, sizeof(stack_buf), &vl);
+        if (CBTREE_LIKELY(st != CBTREE_ERR_BUFFER_TOO_SMALL)) {
+            fn(ud, out_idx, st, st == CBTREE_OK ? stack_buf : NULL, st == CBTREE_OK ? vl : 0);
+            return;
+        }
+    }
+full_read:;
     size_t vl = 0;
-    CbtreeStatus st = cbtree_get_into(db, key, klen, stack_buf, sizeof(stack_buf), &vl);
-    if (CBTREE_LIKELY(st != CBTREE_ERR_BUFFER_TOO_SMALL)) {
-        fn(ud, out_idx, st, st == CBTREE_OK ? stack_buf : NULL, st == CBTREE_OK ? vl : 0);
-        return;
-    }
     uint8_t *v = NULL;
-    st = cbtree_get(db, key, klen, &v, &vl);
+    CbtreeStatus st = cbtree_get(db, key, klen, &v, &vl);
     fn(ud, out_idx, st, st == CBTREE_OK ? v : NULL, st == CBTREE_OK ? vl : 0);
     free(v);
 }
@@ -12678,6 +12799,35 @@ CbtreeStatus cbtree_verify(CbtreeDB *db, char *err_buf, size_t err_buf_len) {
 
 /* ==================== Explicit Transactions ==================== */
 
+struct CbtreeWriteBatch;
+CbtreeWriteBatch *cbtree_batch_new(void);
+static CbtreeStatus batch_append_op(CbtreeWriteBatch *b, uint8_t op, const void *key, size_t klen,
+                                    const void *val, size_t vlen);
+static CbtreeStatus bt_wal_append_write_batch(BtWAL *w, uint64_t lsn, const CbtreeWriteBatch *b);
+
+/* Caller holds write_mu. Like batch_commit_locked: checkpoint up front only when the logical
+ * dirty set is close to the No-Steal budget, so a logical tx commit still has room. */
+static CbtreeStatus tx_begin_prepare_locked(CbtreeDB *db) {
+    BtPager *p = db->pager;
+    if (p->logical_dirty_count > 0 && p->logical_dirty_count * 4 >= (size_t)p->cache.cap * 3) {
+        return bt_pager_checkpoint(p);
+    }
+    return CBTREE_OK;
+}
+
+#define CBTREE_TX_LOG_MAX_BYTES (64U * 1024U * 1024U)
+
+/* Stops recording: commit then takes the checkpoint + physical path. */
+static void tx_log_drop(CbtreeTx *tx) {
+    if (tx->log) {
+        cbtree_batch_free(tx->log);
+        tx->log = NULL;
+    }
+}
+
+static void tx_log_op(CbtreeTx *tx, uint8_t op, const void *key, size_t klen, const void *val, size_t vlen);
+static CbtreeStatus tx_commit_locked(CbtreeTx *tx, uint64_t *out_sync_lsn);
+
 CbtreeStatus cbtree_begin(CbtreeDB *db, CbtreeTx **out_tx) {
     if (!db || !out_tx) return CBTREE_ERR_INVALID_ARG;
     CbtreeStatus wck = db_check_writable(db);
@@ -12687,13 +12837,13 @@ CbtreeStatus cbtree_begin(CbtreeDB *db, CbtreeTx **out_tx) {
         pthread_mutex_unlock(&db->write_mu);
         return CBTREE_ERR_TX_ACTIVE;
     }
-    /* Preserve WAL recovery invariant: never emit physical WALF after logical WALL in the same epoch. */
-    if (db->pager->logical_dirty_count > 0) {
-        CbtreeStatus cst = bt_pager_checkpoint(db->pager);
-        if (cst != CBTREE_OK) {
-            pthread_mutex_unlock(&db->write_mu);
-            return cst;
-        }
+    /* Preserve WAL recovery invariant: never emit physical WALF after logical WALL in the same epoch.
+     * With logical-dirty pages the tx records its ops and commits them logically (tx_commit_locked);
+     * only a nearly full No-Steal budget still checkpoints here. */
+    CbtreeStatus cst = tx_begin_prepare_locked(db);
+    if (cst != CBTREE_OK) {
+        pthread_mutex_unlock(&db->write_mu);
+        return cst;
     }
 
     CbtreeTx *tx = calloc(1, sizeof(CbtreeTx));
@@ -12701,8 +12851,11 @@ CbtreeStatus cbtree_begin(CbtreeDB *db, CbtreeTx **out_tx) {
         pthread_mutex_unlock(&db->write_mu);
         return CBTREE_ERR_NOMEM;
     }
+    /* Optional: without the log (allocation failed), commit checkpoints first as it used to. */
+    if (db->pager->logical_dirty_count > 0) tx->log = cbtree_batch_new();
     CbtreeStatus st = bt_tx_state_init(&tx->ts, db->pager);
     if (st != CBTREE_OK) {
+        tx_log_drop(tx);
         free(tx);
         pthread_mutex_unlock(&db->write_mu);
         return st;
@@ -12726,6 +12879,7 @@ CbtreeStatus cbtree_tx_put(CbtreeTx *tx, const void *key, size_t key_len, const 
     st = tree_put(&tx->ts, (const uint8_t *)key, key_len, (const uint8_t *)val, val_len);
     bt_ebr_exit(ebr, slot);
     if (st != CBTREE_OK) tx->failed = st;
+    else tx_log_op(tx, 1, key, key_len, val, val_len);
     return st;
 }
 
@@ -12754,6 +12908,7 @@ CbtreeStatus cbtree_tx_delete(CbtreeTx *tx, const void *key, size_t key_len, boo
     CbtreeStatus st = tree_delete(&tx->ts, (const uint8_t *)key, key_len, &deleted);
     bt_ebr_exit(ebr, slot);
     if (st != CBTREE_OK) tx->failed = st;
+    else if (deleted) tx_log_op(tx, 2, key, key_len, NULL, 0);
     if (out_deleted) *out_deleted = deleted;
     return st;
 }
@@ -12856,9 +13011,10 @@ CbtreeStatus cbtree_tx_commit(CbtreeTx *tx) {
     uint64_t sync_lsn = 0;
     /* No EBR guard: the commit only publishes tx-owned nodes and looks up cached ones under
      * cache_mu, and a guard here would stall reclamation for the whole publish. */
-    CbtreeStatus st = bt_tx_state_commit(&tx->ts, CBTREE_OP_BATCH, &sync_lsn);
+    CbtreeStatus st = tx_commit_locked(tx, &sync_lsn);
     db->tx_active = false;
     bt_tx_state_destroy(&tx->ts);
+    tx_log_drop(tx);
     free(tx);
     pthread_mutex_unlock(&db->write_mu);
     if (st == CBTREE_OK && sync_lsn > 0) {
@@ -12876,6 +13032,7 @@ void cbtree_tx_rollback(CbtreeTx *tx) {
         bt_tx_state_destroy(&tx->ts);
         pthread_mutex_unlock(&db->write_mu);
     }
+    tx_log_drop(tx);
     free(tx);
 }
 
@@ -12892,20 +13049,21 @@ CbtreeStatus cbtree_try_begin(CbtreeDB *db, CbtreeTx **out_tx) {
         pthread_mutex_unlock(&db->write_mu);
         return CBTREE_ERR_TX_ACTIVE;
     }
-    if (db->pager->logical_dirty_count > 0) {
-        CbtreeStatus cst = bt_pager_checkpoint(db->pager);
-        if (cst != CBTREE_OK) {
-            pthread_mutex_unlock(&db->write_mu);
-            return cst;
-        }
+    CbtreeStatus cst = tx_begin_prepare_locked(db);
+    if (cst != CBTREE_OK) {
+        pthread_mutex_unlock(&db->write_mu);
+        return cst;
     }
     CbtreeTx *tx = calloc(1, sizeof(CbtreeTx));
     if (!tx) {
         pthread_mutex_unlock(&db->write_mu);
         return CBTREE_ERR_NOMEM;
     }
+    /* Optional: without the log (allocation failed), commit checkpoints first as it used to. */
+    if (db->pager->logical_dirty_count > 0) tx->log = cbtree_batch_new();
     CbtreeStatus st = bt_tx_state_init(&tx->ts, db->pager);
     if (st != CBTREE_OK) {
+        tx_log_drop(tx);
         free(tx);
         pthread_mutex_unlock(&db->write_mu);
         return st;
@@ -13169,6 +13327,69 @@ static CbtreeStatus bt_wal_append_write_batch(BtWAL *w, uint64_t lsn, const Cbtr
     return CBTREE_OK;
 }
 
+/* Records one tx op for a logical commit; anything the WALL record cannot carry drops the log.
+ * The cap counts the key and value bytes, the op array at its capacity after this op (it grows
+ * like batch_append_op's) and the WALL record's 7-byte header per op. A tx that has staged as
+ * many pages as the cache holds drops the log too: its commit takes the checkpoint path. */
+static void tx_log_op(CbtreeTx *tx, uint8_t op, const void *key, size_t klen, const void *val, size_t vlen) {
+    CbtreeWriteBatch *b = tx->log;
+    if (!b) return;
+    BtPager *p = tx->db->pager;
+    size_t ops = b->count + 1;
+    size_t ops_cap = ops <= b->cap ? b->cap : (b->cap == 0 ? 32 : b->cap * 2);
+    size_t bytes = b->buf_len + klen + vlen + ops_cap * sizeof(BtBatchOp) + ops * 7U;
+    if ((op == 1 && needs_overflow(p->page_size, klen, vlen)) || bytes > CBTREE_TX_LOG_MAX_BYTES ||
+        tx->ts.slot_count >= (size_t)p->cache.cap ||
+        batch_append_op(b, op, key, klen, val, vlen) != CBTREE_OK) {
+        tx_log_drop(tx);
+    }
+}
+
+/* Caller holds write_mu with tx->ts staged. Commits the tx; when logical-dirty pages exist it must
+ * not write physical frames after their WALL records, so it either appends the recorded ops as one
+ * logical record (replayed in order with the other logical batches) or checkpoints first. */
+static CbtreeStatus tx_commit_locked(CbtreeTx *tx, uint64_t *out_sync_lsn) {
+    BtPager *p = tx->db->pager;
+    BtTxState *ts = &tx->ts;
+    *out_sync_lsn = 0;
+    if (p->logical_dirty_count == 0) return bt_tx_state_commit(ts, CBTREE_OP_BATCH, out_sync_lsn);
+    if (!ts->has_op) return CBTREE_OK;
+
+    bool logical = tx->log != NULL && tx->log->count > 0;
+    if (logical) {
+        size_t new_dirty = 0, total_dirty = 0;
+        cache_lock(p);
+        for (size_t k = 0; k < ts->slot_count; k++) {
+            BtTxSlot *sl = &ts->slots[ts->used_pos[k]];
+            if (sl->node && sl->node->is_dirty) {
+                total_dirty++;
+                if (!logical_dirty_has(p, sl->id)) new_dirty++;
+            }
+        }
+        cache_unlock(p);
+        if (total_dirty >= (size_t)p->cache.cap || p->logical_dirty_count + new_dirty >= (size_t)p->cache.cap) {
+            logical = false;
+        }
+    }
+    if (logical) {
+        uint64_t next_lsn = p->meta.last_lsn + 1;
+        CbtreeStatus st = bt_tx_state_prepare_logical(ts);
+        if (st == CBTREE_OK) st = bt_wal_append_write_batch(p->wal, next_lsn, tx->log);
+        if (st == CBTREE_OK) st = bt_tx_state_publish_logical(ts, next_lsn);
+        if (st != CBTREE_OK) return st;
+        bool ckpt_done = false;
+        st = pager_auto_checkpoint(p, &ckpt_done);
+        if (st == CBTREE_OK && !ckpt_done && !p->opts.disable_sync) *out_sync_lsn = next_lsn;
+        return st;
+    }
+    CbtreeStatus st = bt_pager_checkpoint(p);
+    if (st != CBTREE_OK) return st;
+    ts->meta.checkpoint_epoch = p->meta.checkpoint_epoch;
+    ts->meta.checkpoint_lsn = p->meta.checkpoint_lsn;
+    return bt_tx_state_commit(ts, CBTREE_OP_BATCH, out_sync_lsn);
+}
+
+
 /* Applies a validated, overflow-free `batch` through the compact logical WAL (caller holds write_mu
  * and no explicit tx is active). Falls back to one physical WALF commit when the dirty pages would
  * exceed the No-Steal budget. `*out_first_deleted` reports whether op 0 removed a key. */
@@ -13282,6 +13503,7 @@ CbtreeStatus cbtree_batch_commit(CbtreeDB *db, const CbtreeWriteBatch *batch) {
         CbtreeTx *tx = NULL;
         CbtreeStatus st = cbtree_begin(db, &tx);
         if (st != CBTREE_OK) return st;
+        tx_log_drop(tx); /* staged below without recording: overflow values commit physically */
         /* One EBR guard for the whole loop (the cbtree_tx_* calls would take one per op). */
         int ebr_slot = bt_ebr_enter(&db->pager->ebr);
         for (size_t i = 0; i < batch->count && st == CBTREE_OK; i++) {
@@ -14187,15 +14409,67 @@ CbtreeStatus cbtree_backup(CbtreeDB *db, const char *dst_path) {
     return st;
 }
 
+/* Compaction copies the sorted scan output into the new file in chunks through
+ * cbtree_put_batch instead of one commit per key. A chunk without overflow values is one logical
+ * WAL record; a chunk with any goes through cbtree_begin and commits as one physical transaction,
+ * after a checkpoint if logical-dirty pages exist (most chunks when values overflow often). Scan
+ * pointers are only valid inside the callback, so each pair is copied into `buf`. */
+#define COMPACT_CHUNK_KEYS 4096u
+#define COMPACT_CHUNK_BYTES (4u * 1024u * 1024u)
+
 typedef struct {
     CbtreeDB *dst;
     CbtreeStatus err;
+    uint8_t *buf;
+    size_t buf_len, buf_cap;
+    size_t n;
+    size_t k_off[COMPACT_CHUNK_KEYS], v_off[COMPACT_CHUNK_KEYS];
+    size_t k_len[COMPACT_CHUNK_KEYS], v_len[COMPACT_CHUNK_KEYS];
+    const void *kp[COMPACT_CHUNK_KEYS], *vp[COMPACT_CHUNK_KEYS];
 } CompactCtx;
+
+static CbtreeStatus compact_flush(CompactCtx *cc) {
+    if (cc->n == 0) return CBTREE_OK;
+    for (size_t i = 0; i < cc->n; i++) {
+        cc->kp[i] = cc->buf + cc->k_off[i];
+        cc->vp[i] = cc->buf + cc->v_off[i];
+    }
+    CbtreeStatus st = cbtree_put_batch(cc->dst, cc->kp, cc->k_len, cc->vp, cc->v_len, cc->n);
+    cc->n = 0;
+    cc->buf_len = 0;
+    return st;
+}
 
 static bool compact_scan_cb(const uint8_t *k, size_t kl, const uint8_t *v, size_t vl, void *ud) {
     CompactCtx *cc = (CompactCtx *)ud;
-    cc->err = cbtree_put(cc->dst, k, kl, v, vl);
-    return cc->err == CBTREE_OK;
+    if (kl + vl > COMPACT_CHUNK_BYTES) {
+        /* Large (overflow) value: flush what is buffered, then copy this pair on its own. */
+        cc->err = compact_flush(cc);
+        if (cc->err == CBTREE_OK) cc->err = cbtree_put(cc->dst, k, kl, v, vl);
+        return cc->err == CBTREE_OK;
+    }
+    if (cc->n == COMPACT_CHUNK_KEYS || cc->buf_len + kl + vl > COMPACT_CHUNK_BYTES) {
+        cc->err = compact_flush(cc);
+        if (cc->err != CBTREE_OK) return false;
+    }
+    if (!cc->buf) {
+        cc->buf = malloc(COMPACT_CHUNK_BYTES);
+        if (!cc->buf) {
+            cc->err = CBTREE_ERR_NOMEM;
+            return false;
+        }
+        cc->buf_cap = COMPACT_CHUNK_BYTES;
+    }
+    cc->k_off[cc->n] = cc->buf_len;
+    cc->k_len[cc->n] = kl;
+    if (kl) memcpy(cc->buf + cc->buf_len, k, kl);
+    cc->buf_len += kl;
+    cc->v_off[cc->n] = cc->buf_len;
+    cc->v_len[cc->n] = vl;
+    if (vl) memcpy(cc->buf + cc->buf_len, v, vl);
+    cc->buf_len += vl;
+    cc->n++;
+    return true;
 }
 
 CbtreeStatus cbtree_compact(CbtreeDB *db) {
@@ -14225,6 +14499,13 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
     snprintf(tmp_wal_path, sizeof(tmp_wal_path), "%s.wal", tmp_db_path);
     unlink(tmp_db_path);
     unlink(tmp_wal_path);
+    {
+        /* A crashed earlier compaction may have left the temp DB's doublewrite file: replaying it
+         * into the fresh temp DB would restore that old copy's contents. */
+        char tmp_dw_path[550];
+        snprintf(tmp_dw_path, sizeof(tmp_dw_path), "%s.dw", tmp_db_path);
+        unlink(tmp_dw_path);
+    }
 
     CbtreeOptions copts = p->opts;
     copts.page_size = p->page_size;
@@ -14241,13 +14522,25 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
     }
 
     /* Stream all live KV pairs into compact temporary DB. */
-    CompactCtx cctx = {.dst = tmp_db, .err = CBTREE_OK};
+    CompactCtx *cctx = calloc(1, sizeof(*cctx));
+    if (!cctx) {
+        cbtree_close(tmp_db);
+        unlink(tmp_wal_path);
+        unlink(tmp_db_path);
+        pthread_mutex_unlock(&db->write_mu);
+        return CBTREE_ERR_NOMEM;
+    }
+    cctx->dst = tmp_db;
+    cctx->err = CBTREE_OK;
     int ebr_slot = bt_ebr_enter(&p->ebr);
     ReadCtx rctx = {.pager = p, .ts = NULL};
     /* write_mu is held: no concurrent commit can free pages, so no resume state is needed. */
-    st = tree_scan_impl(&rctx, NULL, 0, NULL, 0, NULL, 0, 0, compact_scan_cb, &cctx, NULL);
+    st = tree_scan_impl(&rctx, NULL, 0, NULL, 0, NULL, 0, 0, compact_scan_cb, cctx, NULL);
     bt_ebr_exit(&p->ebr, ebr_slot);
-    if (st == CBTREE_OK) st = cctx.err;
+    if (st == CBTREE_OK) st = cctx->err;
+    if (st == CBTREE_OK) st = compact_flush(cctx);
+    free(cctx->buf);
+    free(cctx);
 
     if (st == CBTREE_OK) {
         tmp_db->pager->opts.disable_sync = p->opts.disable_sync;
