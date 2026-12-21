@@ -189,7 +189,8 @@ static void fuzz_doublewrite(const uint8_t *data, size_t size, uint32_t ps, bool
     memset(&fake, 0, sizeof(fake));
     snprintf(fake.db_path, sizeof(fake.db_path), "%s", db_path);
     fake.db_fd = dfd;
-    (void)pager_recover_doublewrite(&fake, read_only);
+    bool meta_synced;
+    (void)pager_recover_doublewrite(&fake, read_only, &meta_synced);
 
     close(dfd);
     unlink(dw_path);

@@ -22,7 +22,7 @@ cbtree/
 │   ├── soak_cbtree.c        # Multi-worker mixed workload, SIGKILL & RLIMIT_FSIZE soak suite
 │   ├── test_cbtree.c        # 79 unit, crash, concurrency & 56-API boundary tests
 │   ├── chaos_cbtree.c       # 5 chaos fault-injection suites
-│   ├── fault_cbtree.c       # Deterministic OOM/EIO/ENOSPC sweep & out-of-order 512B-sector power-loss simulator
+│   ├── fault_cbtree.c       # Deterministic OOM/EIO/ENOSPC/io_uring sweeps & out-of-order 512B-sector power-loss simulator
 │   ├── fuzz_cbtree_decode.c # libFuzzer byte-level parser harness (meta/page/WAL/DW)
 │   ├── fuzz_cbtree_api.c    # libFuzzer stateful differential harness across all 56 public APIs
 │   └── bench_seq_load.c     # Sequential ascending-key cbtree_put_batch benchmark
@@ -345,6 +345,12 @@ Recovery on cbtree_open():
      crash during a background checkpoint also leaves salt E+2 (the active file) next to it; then
      E+1 is the frozen WAL and both are replayed, E+1 first. Any non-empty WAL at salt >= E+2 without
      a matching frozen E+1 file is CBTREE_ERR_CORRUPT_WAL. Files with salt <= E are stale.
+     After a failed Phase 4 writeback, Linux can leave epoch E cached but clean. A later
+     fdatasync alone need not persist it. When either decoded matching header is stale,
+     durable read-write recovery rewrites the metadata bytes read from Page 0 and calls
+     fdatasync before changing either WAL (including trimming a tail), unless doublewrite
+     replay already wrote and synced Page 0. A rewrite or sync failure returns CBTREE_ERR_IO
+     with both WALs intact. Read-only and disable_sync opens skip this barrier.
   4. Scan each live WAL with its salt:
      - WALF frames: validate CRC32 & commit boundary; index latest physical page offsets (lookups
        try the E+2 index first).

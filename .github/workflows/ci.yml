@@ -25,6 +25,8 @@ jobs:
         run: make fault
       - name: Run production soak suite (mixed workload, SIGKILL during compact, RLIMIT_FSIZE)
         run: make soak
+      - name: Run Redis server TCP batching & fault tests (GCC)
+        run: make test-server
 
   linux-clang-fuzz:
     runs-on: ubuntu-latest
@@ -39,6 +41,7 @@ jobs:
           make server CC=clang
           make test CC=clang
           make test-tsan CC=clang
+          make test-server CC=clang
       - name: Run libFuzzer smoke tests (byte-level decoders + 56-API differential)
         run: make fuzz-smoke FUZZ_SECONDS=15
 
