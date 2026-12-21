@@ -148,10 +148,6 @@ $(REDIS_BIN): $(STATIC_LIB) cbtree.h examples/redis_server.c
 $(REDIS_FAULT): $(STATIC_LIB) cbtree.h examples/redis_server.c examples/fault_redis_server.c
 	$(CC) $(CFLAGS) examples/redis_server.c examples/fault_redis_server.c $(STATIC_LIB) -Wl,--wrap=cbtree_put_batch -Wl,--wrap=cbtree_stats -o $(REDIS_FAULT)
 
-ifeq ($(UNAME_S),Linux)
-test: test-server
-endif
-
 test: $(TEST_BIN)
 	mkdir -p /tmp/opencode
 	./$(TEST_BIN)

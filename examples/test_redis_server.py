@@ -83,7 +83,6 @@ class RedisServerTest(ServerTest):
         self.pipeline(b'SET a old\r\n' + resp_set(b'', b'x') + resp_set(key, b'') + bad +
                       b'SET a last\r\nGET a\r\nGET ' + key + b'\r\n',
                       OK + EMPTY + OK + LARGE + OK + b'$4\r\nlast\r\n$0\r\n\r\n')
-        self.pipeline(resp_set(b'', b'x') + bad, EMPTY + LARGE)
 
     def test_two_clients(self):
         trace = tempfile.TemporaryFile()
@@ -119,10 +118,23 @@ class RedisServerTest(ServerTest):
         self.fail('did not see both shared SET orders: %r' % orders)
 
     def test_failed_retry(self):
-        self.start_server()
+        # Trace to a pipe: RLIMIT_FSIZE also limits writes to regular trace files.
+        self.start_server('./fault_redis_server', trace=subprocess.PIPE)
+        trace = self.server.stderr
+        self.addCleanup(trace.close)
+        os.set_blocking(trace.fileno(), False)
+
+        def batches():
+            return [line for line in (trace.read() or b'').splitlines() if line.startswith(b'batch ')]
+
+        bad = b'SET ' + b'k' * 233 + b' bad\r\n'
+        self.pipeline(resp_set(b'', b'x') + bad, EMPTY + LARGE)
+        self.assertEqual(batches(), [b'batch 2'])  # no empty write
+
         resource.prlimit(self.server.pid, resource.RLIMIT_FSIZE, (1, 1))
         self.pipeline(b'SET a new\r\n' + resp_set(b'', b'x') + b'GET a\r\n',
                       b'-ERR I/O error\r\n' + EMPTY + b'$-1\r\n')
+        self.assertEqual(batches(), [b'batch 2', b'batch 1'])
 
     def test_batch_errors(self):
         self.start_server('./fault_redis_server', fault=True)

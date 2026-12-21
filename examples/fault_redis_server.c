@@ -10,6 +10,7 @@ CbtreeStatus __wrap_cbtree_put_batch(CbtreeDB *db, const void *const *keys, cons
                                      const void *const *vals, const size_t *vlens, size_t count) {
     static bool failed;
     if (!getenv("CBTREE_TEST_FAULT")) {
+        fprintf(stderr, "batch %zu\n", count);
         if (count == 2) fprintf(stderr, "%zu %zu\n", klens[0], klens[1]);
     } else if (!failed) {
         failed = true;
