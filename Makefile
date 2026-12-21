@@ -51,14 +51,22 @@ FUZZ_API   := fuzz_cbtree_api
 BENCH_BIN  := bench_cbtree
 SOAK_BIN   := soak_cbtree
 REDIS_BIN  := cbtree-redis
+REDIS_FAULT := fault_redis_server
 
-.PHONY: all lib server install uninstall test test-tsan chaos chaos-tsan fault fuzz fuzz-smoke bench soak proof clean
+.PHONY: all lib server test-server test-server-large install uninstall test test-tsan chaos chaos-tsan fault fuzz fuzz-smoke bench soak proof clean
 
 all: lib
 
 lib: $(STATIC_LIB) $(SHARED_LIB)
 
 server: $(REDIS_BIN)
+
+test-server: $(REDIS_BIN) $(REDIS_FAULT)
+	python3 examples/test_redis_server.py RedisServerTest
+
+# Opt-in: the server buffers a full 1 GiB inline value.
+test-server-large: $(REDIS_BIN)
+	python3 examples/test_redis_server.py LargeValueTest
 
 cbtree.o: cbtree.c cbtree.h
 	$(CC) $(CFLAGS) -c cbtree.c -o cbtree.o
@@ -137,6 +145,13 @@ $(SOAK_BIN): $(STATIC_LIB) cbtree.h examples/soak_cbtree.c
 $(REDIS_BIN): $(STATIC_LIB) cbtree.h examples/redis_server.c
 	$(CC) $(CFLAGS) examples/redis_server.c $(STATIC_LIB) -o $(REDIS_BIN)
 
+$(REDIS_FAULT): $(STATIC_LIB) cbtree.h examples/redis_server.c examples/fault_redis_server.c
+	$(CC) $(CFLAGS) examples/redis_server.c examples/fault_redis_server.c $(STATIC_LIB) -Wl,--wrap=cbtree_put_batch -Wl,--wrap=cbtree_stats -o $(REDIS_FAULT)
+
+ifeq ($(UNAME_S),Linux)
+test: test-server
+endif
+
 test: $(TEST_BIN)
 	mkdir -p /tmp/opencode
 	./$(TEST_BIN)
@@ -176,4 +191,4 @@ proof:
 	lean proofs/CbtreeProofs.lean
 
 clean:
-	rm -f cbtree.o $(STATIC_LIB) $(SHARED_LIB) $(SONAME_LIB) $(PKG_CONFIG) $(TEST_BIN) $(TSAN_BIN) $(CHAOS_BIN) $(CHAOS_TSAN) $(FAULT_BIN) $(FUZZ_DEC) $(FUZZ_API) $(BENCH_BIN) $(SOAK_BIN) $(REDIS_BIN)
+	rm -f cbtree.o $(STATIC_LIB) $(SHARED_LIB) $(SONAME_LIB) $(PKG_CONFIG) $(TEST_BIN) $(TSAN_BIN) $(CHAOS_BIN) $(CHAOS_TSAN) $(FAULT_BIN) $(FUZZ_DEC) $(FUZZ_API) $(BENCH_BIN) $(SOAK_BIN) $(REDIS_BIN) $(REDIS_FAULT)
