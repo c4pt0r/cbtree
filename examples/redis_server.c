@@ -700,6 +700,42 @@ static const char g_ok_bulk[32 * 5 + 1] =
     "+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n"
     "+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n";
 
+/* Validation failed before any writes. Filter valid SETs in order so they
+ * commit in one batch while preserving each connection's reply sequence. */
+static void worker_retry_sets(CbtreeDB *db, WorkerBatch *wb) {
+    CbtreeStatus status[WB_CAP];
+    CbtreeStats stats;
+    size_t count = 0;
+    CbtreeStatus st = cbtree_stats(db, &stats);
+    if (st != CBTREE_OK) {
+        for (size_t i = 0; i < wb->cnt; i++) dbuf_append_err(&wb->conns[i]->wbuf, cbtree_status_str(st));
+        return;
+    }
+    size_t max_key = cbtree_max_key_size(stats.page_size);
+    for (size_t i = 0; i < wb->cnt; i++) {
+        /* Both parsers return slices of rbuf. Unlike RESP bulk strings,
+         * inline values can exceed validate_kv()'s limit with a large --max-buf. */
+        if (wb->klens[i] == 0) status[i] = CBTREE_ERR_KEY_EMPTY;
+        else if (wb->klens[i] > max_key) status[i] = CBTREE_ERR_KEY_TOO_LARGE;
+        else if (wb->vlens[i] > 0x3FFFFFFFU) status[i] = CBTREE_ERR_VALUE_TOO_LARGE;
+        else {
+            status[i] = CBTREE_OK;
+            wb->keys[count] = wb->keys[i];
+            wb->klens[count] = wb->klens[i];
+            wb->vals[count] = wb->vals[i];
+            wb->vlens[count] = wb->vlens[i];
+            count++;
+        }
+    }
+    if (count) st = cbtree_put_batch(db, wb->keys, wb->klens, wb->vals, wb->vlens, count);
+    for (size_t i = 0; i < wb->cnt; i++) {
+        DynBuf *out = &wb->conns[i]->wbuf;
+        CbtreeStatus result = status[i] == CBTREE_OK ? st : status[i];
+        if (result == CBTREE_OK) dbuf_append_str(out, "+OK\r\n");
+        else dbuf_append_err(out, cbtree_status_str(result));
+    }
+}
+
 static void worker_batch_flush(CbtreeDB *db, WorkerBatch *wb) {
     worker_get_flush(db, wb);
     if (wb->cnt == 0) return;
@@ -723,6 +759,10 @@ static void worker_batch_flush(CbtreeDB *db, WorkerBatch *wb) {
             }
             i = j;
         }
+    } else if (wb->cnt > 1 &&
+               (st == CBTREE_ERR_KEY_EMPTY || st == CBTREE_ERR_KEY_TOO_LARGE ||
+                st == CBTREE_ERR_VALUE_TOO_LARGE)) {
+        worker_retry_sets(db, wb);
     } else {
         const char *emsg = cbtree_status_str(st);
         for (size_t i = 0; i < wb->cnt; i++) {
