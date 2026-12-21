@@ -22,7 +22,7 @@ cbtree/
 │   ├── soak_cbtree.c        # Multi-worker mixed workload, SIGKILL & RLIMIT_FSIZE soak suite
 │   ├── test_cbtree.c        # 79 unit, crash, concurrency & 56-API boundary tests
 │   ├── chaos_cbtree.c       # 5 chaos fault-injection suites
-│   ├── fault_cbtree.c       # Deterministic OOM/EIO/ENOSPC sweep & out-of-order 512B-sector power-loss simulator
+│   ├── fault_cbtree.c       # Deterministic OOM/EIO/ENOSPC/io_uring sweeps & out-of-order 512B-sector power-loss simulator
 │   ├── fuzz_cbtree_decode.c # libFuzzer byte-level parser harness (meta/page/WAL/DW)
 │   ├── fuzz_cbtree_api.c    # libFuzzer stateful differential harness across all 56 public APIs
 │   └── bench_seq_load.c     # Sequential ascending-key cbtree_put_batch benchmark

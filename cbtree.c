@@ -404,33 +404,51 @@ static void bt_uring_destroy(BtIoUring *u) {
     u->ring_fd = -1;
 }
 
-static int bt_uring_submit_and_wait(BtIoUring *u, uint32_t count) {
+/* Submits `count` queued IORING_OP_WRITE SQEs (whose user_data carries the expected byte length)
+ * and waits for their completions. Returns 0 when every write completed with its full length.
+ * Sets *out_ring_err on any io_uring_enter failure (unsubmitted SQEs or unreaped CQEs may remain,
+ * so the caller must destroy the ring); sets *out_in_flight to the number of submitted writes whose
+ * CQEs could not be reaped (their staging buffer must not be reused or freed). */
+static int bt_uring_submit_and_wait(BtIoUring *u, uint32_t count,
+                                    uint32_t *out_in_flight, bool *out_ring_err) {
+    *out_in_flight = 0;
+    *out_ring_err = false;
     if (count == 0) return 0;
     uint32_t submitted = 0;
+    bool ring_err = false;
+    int err_no = 0;
     while (submitted < count) {
         long r = syscall(__NR_io_uring_enter, u->ring_fd, count - submitted,
                          count - submitted, IORING_ENTER_GETEVENTS, NULL, 0);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) {
+            if (r == 0) errno = EIO;
+            err_no = errno;
+            ring_err = true;
+            break;
         }
         submitted += (uint32_t)r;
     }
     int status = 0;
     uint32_t reaped = 0;
     uint32_t head = atomic_load_explicit((_Atomic uint32_t *)u->cq_head, memory_order_relaxed);
-    while (reaped < count) {
+    while (reaped < submitted) {
         uint32_t tail = atomic_load_explicit((_Atomic uint32_t *)u->cq_tail, memory_order_acquire);
         if (head == tail) {
-            long r = syscall(__NR_io_uring_enter, u->ring_fd, 0, count - reaped,
+            long r = syscall(__NR_io_uring_enter, u->ring_fd, 0, submitted - reaped,
                              IORING_ENTER_GETEVENTS, NULL, 0);
-            if (r < 0 && errno != EINTR) return -1;
+            if (r < 0 && errno != EINTR) {
+                if (err_no == 0) err_no = errno;
+                ring_err = true;
+                break;
+            }
             continue;
         }
-        while (head != tail && reaped < count) {
+        while (head != tail && reaped < submitted) {
             struct io_uring_cqe *cqe = &u->cqes[head & *u->cq_mask];
             /* Strict check: reject both negative errors and partial/short writes. */
             if (cqe->res < 0 || (uint64_t)cqe->res != cqe->user_data) {
+                if (err_no == 0) err_no = cqe->res < 0 ? -cqe->res : EIO;
                 status = -1;
             }
             head++;
@@ -438,7 +456,13 @@ static int bt_uring_submit_and_wait(BtIoUring *u, uint32_t count) {
         }
         atomic_store_explicit((_Atomic uint32_t *)u->cq_head, head, memory_order_release);
     }
-    return status;
+    *out_in_flight = submitted - reaped;
+    *out_ring_err = ring_err;
+    if (ring_err || status != 0) {
+        errno = err_no ? err_no : EIO;
+        return -1;
+    }
+    return 0;
 }
 
 /* Submits `count` queued IORING_OP_READ SQEs (whose user_data carries caller index 0..max_idx-1)
@@ -6827,6 +6851,9 @@ static CbtreeStatus checkpoint_flush_range(BtPager *p, const CkptJob *job, const
         if (stage) {
             size_t i = 0;
             bool ok = true;
+            bool ring_err = false;
+            uint32_t in_flight = 0;
+            int err_no = 0;
             while (i < id_count && ok) {
                 uint32_t sq_tail = atomic_load_explicit((_Atomic uint32_t *)p->uring.sq_tail, memory_order_relaxed);
                 uint32_t sq_mask = *p->uring.sq_mask;
@@ -6864,14 +6891,20 @@ static CbtreeStatus checkpoint_flush_range(BtPager *p, const CkptJob *job, const
                 }
                 if (ok && submitted > 0) {
                     atomic_store_explicit((_Atomic uint32_t *)p->uring.sq_tail, sq_tail, memory_order_release);
-                    if (bt_uring_submit_and_wait(&p->uring, submitted) != 0) {
+                    if (bt_uring_submit_and_wait(&p->uring, submitted, &in_flight, &ring_err) != 0) {
+                        err_no = errno;
                         ok = false;
                     }
                 }
             }
-            free(stage);
+            /* On ring error drop the unusable ring (unsubmitted SQEs or unreaped CQEs may remain).
+             * If any submitted write could not be reaped, abandon (leak) stage so heap reuse
+             * cannot overwrite buffers still referenced by the kernel. */
+            if (ring_err) bt_uring_destroy(&p->uring);
+            if (in_flight == 0) free(stage);
             if (!ok) {
                 if (st == CBTREE_OK) {
+                    errno = err_no;
                     wal_poison(p->wal); /* DB write failed (not a page-load error) */
                     st = CBTREE_ERR_IO;
                 }
@@ -7020,8 +7053,8 @@ static void pager_recycle_spare(BtPager *p) {
  * flushes every dirty page (of the active WAL and of a frozen one a failed background checkpoint or
  * recovery left behind) and resets the active WAL in place. */
 static CbtreeStatus bt_pager_checkpoint(BtPager *p) {
-    if (wal_poisoned(p->wal)) return CBTREE_ERR_IO;
     pager_ckpt_wait_idle(p);
+    if (wal_poisoned(p->wal)) return CBTREE_ERR_IO;
     CkptJob job = {0};
     cache_lock(p);
     p->meta.checkpoint_epoch = atomic_load_explicit(&p->ckpt_epoch, memory_order_relaxed);
@@ -13334,6 +13367,10 @@ CbtreeStatus cbtree_sync(CbtreeDB *db) {
     /* Wait for any active background checkpoint so a no-sync rotated frozen WAL cannot be left
      * unsynced while the newer WAL becomes durable (which would cause CORRUPT_WAL on restart). */
     pager_ckpt_wait_idle(p);
+    if (wal_poisoned(p->wal)) {
+        pthread_mutex_unlock(&db->write_mu);
+        return CBTREE_ERR_IO;
+    }
     int err = 0;
     if (p->wal && p->wal->fd >= 0) {
         if (fdatasync(p->wal->fd) != 0) err = 1;
