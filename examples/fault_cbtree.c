@@ -68,6 +68,7 @@ static _Thread_local bool tl_eio_armed = false;
 static _Thread_local int tl_eio_count = 0;
 static _Thread_local int tl_eio_fail_at = 0; /* >0: fail exact k-th write/sync syscall */
 static _Thread_local bool tl_eio_sync_only = false;
+static _Thread_local bool tl_force_fallback = false;
 static _Thread_local int tl_eio_errno = EIO;
 static _Thread_local int tl_fdatasync_count = 0;
 static _Thread_local int tl_dir_fsync_count = 0;
@@ -219,6 +220,7 @@ ssize_t __wrap_pwritev2(int fd, const struct iovec *iov, int iovcnt, off_t offse
 #ifdef RWF_DSYNC
     if (flags & RWF_DSYNC) is_dsync = true;
 #endif
+    if (tl_force_fallback && is_dsync) { errno = EOPNOTSUPP; return -1; }
     if (eio_should_fail(is_dsync)) { errno = tl_eio_errno; return -1; }
     ssize_t r = __real_pwritev2(fd, iov, iovcnt, offset, flags);
     if (r > 0 && g_pl_recording) {
@@ -291,16 +293,20 @@ static void verify_live(CbtreeDB *db, const char *ctx) {
     }
 }
 
-static void seed_db(const char *path, const CbtreeOptions *o, int nkeys) {
-    clean_db(path);
-    CbtreeDB *db = NULL;
-    FAULT_OK(cbtree_open(path, o, &db));
+static void put_seeds(CbtreeDB *db, int nkeys) {
     for (int i = 0; i < nkeys; i++) {
         char k[24], v[32];
         snprintf(k, sizeof(k), "seed:%04d", i);
         snprintf(v, sizeof(v), "sval:%04d", i);
         FAULT_OK(cbtree_put(db, k, strlen(k), v, strlen(v)));
     }
+}
+
+static void seed_db(const char *path, const CbtreeOptions *o, int nkeys) {
+    clean_db(path);
+    CbtreeDB *db = NULL;
+    FAULT_OK(cbtree_open(path, o, &db));
+    put_seeds(db, nkeys);
     FAULT_OK(cbtree_checkpoint(db));
     FAULT_OK(cbtree_close(db));
 }
@@ -581,7 +587,8 @@ static void check_dw_recovery(const char *path, const char *dw_path, const Cbtre
     if (o->disable_sync) {
         FAULT_ASSERT(tl_fdatasync_count == 0 && tl_dir_fsync_count == 0);
     } else {
-        FAULT_ASSERT(tl_fdatasync_count >= 2 && tl_dir_fsync_count >= 1);
+        /* Replay syncs data and Page 0. WAL recovery must not sync Page 0 again. */
+        FAULT_ASSERT(tl_fdatasync_count == 2 && tl_dir_fsync_count >= 1);
     }
     FAULT_ASSERT(access(dw_path, F_OK) != 0 && errno == ENOENT);
     verify_live(db, "dw recovery");
@@ -631,6 +638,268 @@ static void run_dw_recovery_eio_tests(const char *path, const CbtreeOptions *o, 
     CbtreeOptions ns = *o;
     ns.disable_sync = true;
     check_dw_recovery(path, dw_path, &ns);
+}
+
+/* Fail Phase 4 after Page 0 has reached the page cache. For a background checkpoint
+ * let the triggering put finish before poisoning its handle. */
+static _Atomic bool put_done, meta_pending;
+
+static void fail_meta_sync(int stage) {
+    if (stage == 2) {
+        atomic_store(&meta_pending, true);
+        for (int i = 0; i < 10000 && !atomic_load(&put_done); i++) usleep(1000);
+        FAULT_ASSERT(atomic_load(&put_done));
+    }
+    if (stage != 4) return;
+    tl_force_fallback = true;
+    tl_eio_count = 0;
+    tl_eio_fail_at = 1;
+    tl_eio_sync_only = true;
+    tl_eio_armed = true;
+}
+
+static uint32_t wal_checksum(const char *path) {
+    int fd = open(path, O_RDONLY);
+    struct stat st;
+    FAULT_ASSERT(fd >= 0 && !fstat(fd, &st) && st.st_size >= 32);
+    size_t len = (size_t)st.st_size;
+    uint8_t *buf = malloc(len);
+    FAULT_ASSERT(buf && pread(fd, buf, len, 0) == (ssize_t)len);
+    close(fd);
+    uint32_t crc = cbtree_crc32(buf, len);
+    free(buf);
+    return crc;
+}
+
+static void check_meta_sync_retry(const char *path, CbtreeOptions o, bool background, bool no_sync) {
+    clean_db(path);
+    CbtreeDB *db = NULL;
+    o.wal_prealloc_bytes = 0;
+    o.disable_background_checkpoint = !background;
+    o.auto_checkpoint_frames = background ? 8 : -1;
+    FAULT_OK(cbtree_open(path, &o, &db));
+    uint8_t disk[512];
+    int fd = open(path, O_RDWR);
+    FAULT_ASSERT(fd >= 0 && pread(fd, disk, sizeof(disk), 0) == (ssize_t)sizeof(disk));
+    close(fd);
+    atomic_store(&put_done, false);
+    atomic_store(&meta_pending, false);
+    atomic_store(&cbtree_test_ckpt_hook, fail_meta_sync);
+    /* Four two-frame puts trigger exactly one rotation. Don't write into backpressure. */
+    put_seeds(db, 4);
+    if (background) {
+        atomic_store(&put_done, true);
+        for (int i = 0; i < 10000 && !atomic_load(&meta_pending); i++) usleep(1000);
+        FAULT_ASSERT(atomic_load(&meta_pending));
+    } else {
+        FAULT_ASSERT(cbtree_checkpoint(db) == CBTREE_ERR_IO);
+        tl_eio_armed = tl_force_fallback = false;
+    }
+    FAULT_OK(cbtree_close(db));
+    atomic_store(&cbtree_test_ckpt_hook, NULL);
+
+    /* Switch to append mode. Even trimming an unused tail must wait for the DB sync. */
+    o.wal_prealloc_bytes = CBTREE_WAL_PREALLOC_NONE;
+    o.disable_background_checkpoint = true;
+    char wal[320], old[320], tmp[320];
+    snprintf(wal, sizeof(wal), "%s.wal", path);
+    snprintf(old, sizeof(old), "%s.wal-old", path);
+    snprintf(tmp, sizeof(tmp), "%s.swap", path);
+    for (int layout = 0; layout < (background ? 2 : 1); layout++) {
+        if (layout) {
+            FAULT_ASSERT(!rename(wal, tmp) && !rename(old, wal) && !rename(tmp, old));
+        }
+        uint32_t crc = wal_checksum(wal), old_crc = background ? wal_checksum(old) : 0;
+        o.read_only = true;
+        tl_fdatasync_count = 0;
+        FAULT_OK(cbtree_open(path, &o, &db));
+        FAULT_ASSERT(tl_fdatasync_count == 0);
+        check_seeds(db, 4);
+        FAULT_OK(cbtree_close(db));
+        o.read_only = false;
+        for (int nth = 1; nth <= 2; nth++) {
+            tl_fdatasync_count = tl_eio_count = 0;
+            tl_eio_fail_at = nth;
+            tl_eio_sync_only = false;
+            tl_eio_armed = true;
+            FAULT_ASSERT(cbtree_open(path, &o, &db) == CBTREE_ERR_IO && db == NULL);
+            tl_eio_armed = false;
+            FAULT_ASSERT(tl_fdatasync_count == nth - 1);
+            FAULT_ASSERT(wal_checksum(wal) == crc);
+            if (background) FAULT_ASSERT(wal_checksum(old) == old_crc);
+        }
+    }
+    /* Model a clean cached Page 0 after writeback EIO. Only new writes followed by
+     * a successful sync reach disk; a bare fdatasync leaves the old epoch there. */
+    snprintf(g_pl_prefix, sizeof(g_pl_prefix), "%s", path);
+    g_pl_recording = true;
+    o.disable_sync = no_sync;
+    tl_fdatasync_count = 0;
+    FAULT_OK(cbtree_open(path, &o, &db));
+    FAULT_ASSERT(tl_fdatasync_count == (no_sync ? 0 : 1));
+    check_seeds(db, 4);
+    verify_live(db, "meta sync retry");
+    FAULT_OK(cbtree_close(db));
+    uint8_t pending[512];
+    memcpy(pending, disk, sizeof(disk));
+    for (size_t i = 0; i < g_pl_len; i++) {
+        PlRecord *r = &g_pl_log[i];
+        if (r->file_id != PL_FILE_DB) continue;
+        FAULT_ASSERT(!no_sync);
+        if (r->type == PL_REC_SYNC) memcpy(disk, pending, sizeof(disk));
+        if (r->type == PL_REC_WRITE && r->offset == 0) memcpy(pending, r->data, r->len);
+    }
+    pl_reset();
+    if (!no_sync) {
+        fd = open(path, O_RDWR);
+        FAULT_ASSERT(fd >= 0 && pwrite(fd, disk, sizeof(disk), 0) == (ssize_t)sizeof(disk));
+        close(fd);
+        FAULT_OK(cbtree_open(path, &o, &db));
+        check_seeds(db, 4);
+        verify_live(db, "meta eviction");
+        FAULT_OK(cbtree_close(db));
+    }
+}
+
+static void seed_prealloc_wal(const char *path, CbtreeOptions o, bool alternate, int64_t *end, uint8_t hdr[32]) {
+    char wal[320], old[320];
+    snprintf(wal, sizeof(wal), "%s.wal", path);
+    snprintf(old, sizeof(old), "%s.wal-old", path);
+    clean_db(path);
+    CbtreeDB *db = NULL;
+    o.wal_prealloc_bytes = 65536;
+    FAULT_OK(cbtree_open(path, &o, &db));
+    put_seeds(db, 1);
+    CbtreeWALInfo info;
+    FAULT_OK(cbtree_wal_info(db, &info));
+    if (end) *end = info.valid_end_offset;
+    cbtree_wal_info_free(&info);
+    FAULT_OK(cbtree_close(db));
+    int fd = open(wal, O_RDONLY);
+    FAULT_ASSERT(fd >= 0 && read(fd, hdr, 32) == 32);
+    close(fd);
+    if (alternate) FAULT_ASSERT(rename(wal, old) == 0);
+}
+
+static void write_bytes_file(const char *path, const uint8_t *buf, size_t len) {
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    FAULT_ASSERT(fd >= 0 && write(fd, buf, len) == (ssize_t)len);
+    close(fd);
+}
+
+/* Live WALs trim tails without a DB sync (or checkpoint when preallocated).
+ * Foreign WALs and WAL-less backups need no DB sync. */
+static void check_live_wal(const char *path, const char *backup, CbtreeOptions o, bool alternate, int *total_eio) {
+    char wal[320], old[320];
+    snprintf(wal, sizeof(wal), "%s.wal", path);
+    snprintf(old, sizeof(old), "%s.wal-old", path);
+    CbtreeDB *db = NULL;
+    CbtreeWALInfo info;
+    int64_t end = 0;
+    uint8_t hdr[32];
+
+    /* 1. Append-mode reopen trims a live preallocated WAL under either name without a DB sync. */
+    seed_prealloc_wal(path, o, alternate, &end, hdr);
+    CbtreeOptions append = o;
+    append.wal_prealloc_bytes = CBTREE_WAL_PREALLOC_NONE;
+    tl_fdatasync_count = 0;
+    FAULT_OK(cbtree_open(path, &append, &db));
+    FAULT_ASSERT(tl_fdatasync_count == 0);
+    FAULT_OK(cbtree_wal_info(db, &info));
+    FAULT_ASSERT(info.file_size == end && info.committed_txns == 1);
+    cbtree_wal_info_free(&info);
+    check_seeds(db, 1);
+    FAULT_OK(cbtree_close(db));
+
+    /* A failed fsync after trimming either live tail must still fail the open. */
+    seed_prealloc_wal(path, o, alternate, NULL, hdr);
+    write_bytes_file(alternate ? wal : old, hdr, sizeof(hdr));
+    tl_fdatasync_count = tl_eio_count = 0;
+    tl_eio_fail_at = 1;
+    tl_eio_sync_only = tl_eio_armed = true;
+    FAULT_ASSERT(cbtree_open(path, &append, &db) == CBTREE_ERR_IO && db == NULL);
+    tl_eio_armed = false;
+    FAULT_ASSERT(tl_fdatasync_count == 0);
+    *total_eio += 1;
+
+    /* A failed allocation while scanning a live WAL must fail the open rather than drop keys. */
+    if (alternate) {
+        seed_prealloc_wal(path, o, true, NULL, hdr);
+        tl_oom_count = 0; tl_oom_fail_at = 0; tl_oom_armed = true;
+        FAULT_OK(cbtree_open(path, &append, &db));
+        tl_oom_armed = false;
+        int n = tl_oom_count;
+        FAULT_OK(cbtree_close(db));
+        for (int k = 1; k <= n; k++) {
+            seed_prealloc_wal(path, o, true, NULL, hdr);
+            tl_oom_count = 0; tl_oom_fail_at = k; tl_oom_armed = true;
+            CbtreeStatus st = cbtree_open(path, &append, &db);
+            tl_oom_armed = false;
+            if (st == CBTREE_OK) {
+                check_seeds(db, 1);
+                FAULT_OK(cbtree_close(db));
+            } else FAULT_ASSERT(db == NULL);
+        }
+    }
+
+    /* 2. Preallocated reopen keeps the extent and checkpoints the live tail instead of trimming.
+     * A backup gets a fresh db_id: opening without a WAL or beside a foreign WAL needs no DB sync. */
+    seed_prealloc_wal(path, o, alternate, NULL, hdr);
+    CbtreeOptions prealloc = o;
+    prealloc.wal_prealloc_bytes = 65536;
+    FAULT_OK(cbtree_open(path, &prealloc, &db));
+    FAULT_OK(cbtree_wal_info(db, &info));
+    FAULT_ASSERT(info.file_size == 65536 && info.committed_txns == 0);
+    cbtree_wal_info_free(&info);
+    check_seeds(db, 1);
+    FAULT_OK(cbtree_backup(db, backup));
+    FAULT_OK(cbtree_close(db));
+    char foreign[352];
+    snprintf(foreign, sizeof(foreign), "%s%s", backup, alternate ? ".wal-old" : ".wal");
+    for (int i = 0; i < 2; i++) {
+        if (i) write_bytes_file(foreign, hdr, sizeof(hdr));
+        tl_fdatasync_count = 0;
+        FAULT_OK(cbtree_open(backup, &append, &db));
+        FAULT_ASSERT(tl_fdatasync_count == 0);
+        check_seeds(db, 1);
+        verify_live(db, "backup reopen");
+        FAULT_OK(cbtree_close(db));
+    }
+    clean_db(backup);
+
+    /* 3. A matching WAL from two checkpoints earlier (salt < epoch) still triggers the DB sync. */
+    clean_db(path);
+    FAULT_OK(cbtree_open(path, &append, &db));
+    put_seeds(db, 1);
+    struct stat st;
+    FAULT_ASSERT(stat(wal, &st) == 0 && st.st_size >= 32);
+    size_t saved_len = (size_t)st.st_size;
+    uint8_t *saved = malloc(saved_len);
+    int fd = open(wal, O_RDONLY);
+    FAULT_ASSERT(saved && fd >= 0 && pread(fd, saved, saved_len, 0) == (ssize_t)saved_len);
+    close(fd);
+    FAULT_OK(cbtree_checkpoint(db));
+    put_seeds(db, 2);
+    FAULT_OK(cbtree_checkpoint(db));
+    FAULT_OK(cbtree_close(db));
+    const char *stale = alternate ? old : wal;
+    write_bytes_file(stale, saved, saved_len);
+    free(saved);
+    uint32_t stale_crc = wal_checksum(stale);
+    tl_fdatasync_count = 0;
+    tl_eio_count = 0;
+    tl_eio_fail_at = 1;
+    tl_eio_sync_only = true;
+    tl_eio_armed = true;
+    FAULT_ASSERT(cbtree_open(path, &append, &db) == CBTREE_ERR_IO && db == NULL);
+    tl_eio_armed = false;
+    FAULT_ASSERT(tl_fdatasync_count == 1 && wal_checksum(stale) == stale_crc);
+    *total_eio += 1;
+    tl_fdatasync_count = 0;
+    FAULT_OK(cbtree_open(path, &append, &db));
+    FAULT_ASSERT(tl_fdatasync_count == 1);
+    check_seeds(db, 2);
+    FAULT_OK(cbtree_close(db));
 }
 
 static void run_eio_sweep(void) {
@@ -728,6 +997,14 @@ static void run_eio_sweep(void) {
     FAULT_OK(cbtree_close(db));
 
     run_dw_recovery_eio_tests(path, &o, &total_eio);
+    check_meta_sync_retry(path, o, false, false);
+    check_meta_sync_retry(path, o, true, true);
+    total_eio += 8; /* two checkpoints, three reopen writes and three reopen syncs */
+
+    char backup[320];
+    snprintf(backup, sizeof(backup), "%s.bak", path);
+    check_live_wal(path, backup, o, false, &total_eio);
+    check_live_wal(path, backup, o, true, &total_eio);
 
     clean_db(path);
     printf("[PASS] Fault 2: Deterministic EIO & fail-stop sweep (%d exact I/O failure points, 0 corruption)\n",

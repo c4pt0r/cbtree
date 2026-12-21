@@ -1139,7 +1139,7 @@ typedef struct {
     bool read_only;
     _Atomic bool io_failed; /* Poisoned on fdatasync failure (fsyncgate protection) */
     uint64_t reset_seq;     /* Bumped whenever the index is cleared (frame offsets may be reused) */
-    bool stale_tail;        /* Preallocated tail past valid_end may hold current-salt frames */
+    bool stale_tail;        /* Tail past valid_end may hold current-salt frames */
     BtMetrics *metrics;     /* Borrowed pointer to parent BtPager::metrics (NULL in standalone unit calls) */
     BtWALIndexSlot *old_slots[48]; /* Arrays replaced by growth: optimistic probes may still read them */
     int n_old_slots;
@@ -1795,19 +1795,19 @@ static CbtreeStatus bt_wal_recover(BtWAL *w, uint32_t expected_page_size, uint32
         w->prealloc_end = file_size;
     }
 
-    /* Truncate trailing uncommitted/torn bytes. A preallocated tail is kept as is: it may hold
-     * frames with the current salt that later appends could make reachable again, so instead of
-     * zeroing it (O(prealloc size) on every open) cbtree_open() checkpoints once, which moves to
-     * a new salt and makes every byte of the old tail permanently invalid. */
-    if (!w->read_only && file_size > w->valid_end) {
-        if (w->prealloc_chunk == 0) {
-            if (ftruncate(w->fd, (off_t)w->valid_end) != 0) return CBTREE_ERR_IO;
-            if (fsync(w->fd) != 0) return CBTREE_ERR_IO;
-        } else {
-            w->stale_tail = true;
-        }
-    }
+    /* Defer truncation until recovery has checked both WAL salts against Page 0. */
+    w->stale_tail = !w->read_only && file_size > w->valid_end;
+    return CBTREE_OK;
+}
 
+/* A preallocated tail may hold frames with the current salt that later appends could make
+ * reachable again. Rather than zeroing it, cbtree_open() checkpoints once to change salt. */
+static CbtreeStatus wal_trim_recovered_tail(BtWAL *w) {
+    if (w->stale_tail && w->prealloc_chunk == 0) {
+        if (ftruncate(w->fd, (off_t)w->valid_end) != 0) return CBTREE_ERR_IO;
+        if (fsync(w->fd) != 0) return CBTREE_ERR_IO;
+        w->stale_tail = false;
+    }
     return CBTREE_OK;
 }
 
@@ -4859,20 +4859,32 @@ static void pager_drop_unadopted_wal(BtPager *p, BtWAL *b) {
     }
 }
 
-static CbtreeStatus pager_recover_wal_pair(BtPager *p, const BtMetaPage *db_meta, uint32_t expected_ps,
-                                           bool *has_wal) {
+static CbtreeStatus pager_recover_wal_pair(BtPager *p, const BtMetaPage *db_meta, bool *has_wal,
+                                           const uint8_t *meta_buf, size_t meta_len) {
     BtWAL *b = p->wal_alt;
-    if (!b || b->fd < 0 || !db_meta) return CBTREE_OK;
-    uint64_t e = db_meta->checkpoint_epoch;
+    uint64_t e = db_meta ? db_meta->checkpoint_epoch : 0;
     uint8_t hdr[CBTREE_WAL_HEADER_SIZE];
-    uint32_t ps = 0;
+    uint32_t ps = 0, alt_db_id = 0;
     uint64_t salt = 0;
-    uint32_t alt_db_id = 0;
-    if (bt_pread_full(b->fd, hdr, CBTREE_WAL_HEADER_SIZE, 0) != (ssize_t)CBTREE_WAL_HEADER_SIZE ||
-        !decode_wal_header(hdr, &ps, &salt, &alt_db_id)) {
-        return CBTREE_OK; /* the spare, or a WAL of a completed checkpoint */
+    bool has_alt = false;
+    if (b && b->fd >= 0 && db_meta) {
+        ssize_t n = bt_pread_full(b->fd, hdr, sizeof(hdr), 0);
+        has_alt = n == (ssize_t)sizeof(hdr) && decode_wal_header(hdr, &ps, &salt, &alt_db_id);
     }
-    if (!bt_db_id_matches(db_meta->db_id, alt_db_id)) {
+    bool matching_alt = has_alt && bt_db_id_matches(db_meta->db_id, alt_db_id);
+
+    /* After a failed Phase 4 writeback Linux can leave the new epoch cached but clean.
+     * Re-dirty the exact metadata bytes we decoded: fdatasync alone can succeed without
+     * writing them. Do this before changing either WAL, even trimming an unused tail. */
+    if (meta_len && !p->opts.read_only && !p->opts.disable_sync &&
+        ((*has_wal && p->wal->salt <= e) || (matching_alt && salt <= e))) {
+        if (bt_pwrite_full(p->db_fd, meta_buf, meta_len, 0) != 0 || fdatasync(p->db_fd) != 0) {
+            return CBTREE_ERR_IO;
+        }
+    }
+    CbtreeStatus st = wal_trim_recovered_tail(p->wal);
+    if (st != CBTREE_OK || !has_alt) return st;
+    if (!matching_alt) {
         /* Foreign <db>.wal-old from another DB / backup timeline: ignore and truncate on RW open. */
         if (!p->opts.read_only && ftruncate(b->fd, 0) == 0) {
             b->prealloc_end = 0;
@@ -4884,7 +4896,8 @@ static CbtreeStatus pager_recover_wal_pair(BtPager *p, const BtMetaPage *db_meta
         return CBTREE_OK; /* the spare, or a WAL of a completed checkpoint */
     }
     bool alt_ok = false;
-    CbtreeStatus st = bt_wal_recover(b, expected_ps, db_meta->db_id, &alt_ok);
+    st = bt_wal_recover(b, db_meta->page_size, db_meta->db_id, &alt_ok);
+    if (st == CBTREE_OK) st = wal_trim_recovered_tail(b);
     if (st != CBTREE_OK) return st;
     bool a1 = *has_wal && p->wal->salt == e + 1;
     bool a2 = *has_wal && p->wal->salt == e + 2;
@@ -4921,7 +4934,13 @@ static CbtreeStatus pager_reset_wal_on_open(BtPager *p, uint32_t page_size, uint
     return bt_wal_reset(w, page_size, new_salt, p->meta.db_id, !p->opts.disable_sync);
 }
 
+static CbtreeStatus pager_recover_doublewrite(BtPager *p, bool read_only, bool *meta_synced);
+
 static CbtreeStatus pager_init_or_recover(BtPager *p, uint32_t explicit_page_size) {
+    bool meta_synced;
+    CbtreeStatus dst = pager_recover_doublewrite(p, p->opts.read_only, &meta_synced);
+    if (dst != CBTREE_OK) return dst;
+
     struct stat st;
     if (fstat(p->db_fd, &st) != 0) return CBTREE_ERR_IO;
 
@@ -4973,7 +4992,9 @@ static CbtreeStatus pager_init_or_recover(BtPager *p, uint32_t explicit_page_siz
     bool has_wal = false;
     CbtreeStatus wst = bt_wal_recover(p->wal, expected_ps, expected_db_id, &has_wal);
     if (wst != CBTREE_OK) return wst;
-    wst = pager_recover_wal_pair(p, db_meta_ok ? &db_meta : NULL, expected_ps, &has_wal);
+    /* No rewrite needed if doublewrite replay already wrote and synced Page 0. */
+    size_t meta_len = db_meta_ok && !meta_synced ? (size_t)rn : 0;
+    wst = pager_recover_wal_pair(p, db_meta_ok ? &db_meta : NULL, &has_wal, meta_buf, meta_len);
     if (wst != CBTREE_OK) return wst;
     const BtWAL *fz = p->wal_frozen;
     bool wal_has_frames = has_wal && (p->wal->index_count > 0 || p->wal->logical_batch_count > 0 ||
@@ -5152,7 +5173,8 @@ static void logical_dirty_drop_frozen(BtPager *p) {
 /* Recovers torn pages from <db>.dw doublewrite file if a previous checkpoint crashed mid-flush. */
 /* With `read_only`, nothing is written or unlinked: a valid doublewrite newer than the db meta
  * (an unfinished checkpoint, so the db may hold torn pages) fails the open instead. */
-static CbtreeStatus pager_recover_doublewrite(BtPager *p, bool read_only) {
+static CbtreeStatus pager_recover_doublewrite(BtPager *p, bool read_only, bool *meta_synced) {
+    *meta_synced = false;
     char dw_path[520];
     snprintf(dw_path, sizeof(dw_path), "%s.dw", p->db_path);
     int dw_fd = open(dw_path, O_RDONLY);
@@ -5248,6 +5270,7 @@ static CbtreeStatus pager_recover_doublewrite(BtPager *p, bool read_only) {
     if (meta_page) {
         if (bt_pwrite_full(p->db_fd, meta_page, ps, 0) != 0) goto io_error;
         if (!p->opts.disable_sync && fdatasync(p->db_fd) != 0) goto io_error;
+        *meta_synced = !p->opts.disable_sync;
     }
     free(body);
     close(dw_fd);
@@ -5379,12 +5402,6 @@ static CbtreeStatus bt_pager_open(const char *db_path, const CbtreeOptions *raw_
     }
 
     st = cache_init(&p->cache, p->opts.cache_size);
-    if (st != CBTREE_OK) {
-        bt_pager_close(p);
-        return st;
-    }
-
-    st = pager_recover_doublewrite(p, norm.read_only);
     if (st != CBTREE_OK) {
         bt_pager_close(p);
         return st;
