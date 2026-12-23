@@ -88,7 +88,7 @@ Comparison against [`XiangpengHao/bbtree`](https://github.com/XiangpengHao/bbtre
 - **Zero-Data-Loss NVMe Persistence & Flat-Combining Writes:** Physical (`WALF`) + compact 59B/entry Logical (`WALL`) WAL, Doublewrite (`<db>.dw`) torn-page guard, flat-combining of contended `cbtree_put()` calls (durable and `--no-sync`, across both physical and logical WAL modes), adaptive Group Commit, `pwritev2(RWF_DSYNC)`, compact used-byte CRC32 with PCLMULQDQ / table-driven GF(2) zero-extension and derived WAL frame CRCs, and native Linux `io_uring` (QD=64) checkpointing & cold reads.
 - **Preallocated WAL by Default:** On Linux, the WAL grows in zero-filled 4 MiB chunks via `fallocate`, so durable `fdatasync` flushes data only with no ext4 `jbd2` `i_size` journal commit (~4x durable write throughput over an appending WAL). Pass `CBTREE_WAL_PREALLOC_NONE` to opt out.
 - **Background Checkpointer:** Automatic checkpoints run on a per-handle background thread. The WAL rotates between `<db>.wal` and `<db>.wal-old` (distinguished on recovery by salt), so writers keep committing while the frozen WAL flushes; `write_mu` is held only for the rotation itself. `cbtree_checkpoint()` remains synchronous, and `disable_background_checkpoint` restores inline auto-checkpoints.
-- **Verified Correctness:** 79 unit/crash/concurrency/API-boundary tests (ASan+UBSan & TSan), 5 chaos fault-injection suites (real `SIGKILL` storm, WAL bit-flip/truncation, Doublewrite crash, 13-thread eviction storm, 5,000-step differential fuzz), 5 deterministic OOM/EIO/`ENOSPC`, `io_uring` checkpoint & out-of-order 512B-sector power-loss suites (`make fault`), 2 libFuzzer harnesses (`make fuzz-smoke`), 23 Lean 4 machine-checked theorems (0 `sorry`), and GitHub Actions CI (Linux x86-64 GCC/Clang + Lean 4 + macOS ARM64).
+- **Verified Correctness:** 80 unit/crash/concurrency/API-boundary tests (ASan+UBSan & TSan), 5 chaos fault-injection suites (real `SIGKILL` storm, WAL bit-flip/truncation, Doublewrite crash, 13-thread eviction storm, 5,000-step differential fuzz), 5 deterministic OOM/EIO/`ENOSPC`, `io_uring` checkpoint & out-of-order 512B-sector power-loss suites (`make fault`), 2 libFuzzer harnesses (`make fuzz-smoke`), 23 Lean 4 machine-checked theorems (0 `sorry`), and GitHub Actions CI (Linux x86-64 GCC/Clang + Lean 4 + macOS ARM64).
 
 ---
 
@@ -98,8 +98,8 @@ Comparison against [`XiangpengHao/bbtree`](https://github.com/XiangpengHao/bbtre
 make             # builds libcbtree.a and libcbtree.so / libcbtree.so.1
 make server      # builds cbtree-redis (RESP2 server example)
 make install     # installs cbtree.h, libcbtree.{a,so}, and cbtree.pc (PREFIX=/usr/local)
-make test        # 79 unit/crash/concurrency/API-boundary tests under ASan + UBSan
-make test-tsan   # 79 tests under ThreadSanitizer (0 data races)
+make test        # 80 unit/crash/concurrency/API-boundary tests under ASan + UBSan
+make test-tsan   # 80 tests under ThreadSanitizer (0 data races)
 make chaos       # 5 chaos fault-injection suites under ASan + UBSan
 make chaos-tsan  # 5 chaos suites under ThreadSanitizer (0 data races)
 make fault       # deterministic OOM, EIO, ENOSPC, io_uring & 512B-sector power-loss suites

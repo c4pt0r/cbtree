@@ -4713,6 +4713,99 @@ static void test_issue24_background_checkpoint_crash_points(void) {
     tests_run++;
 }
 
+/* A batch that dirties at least a cache full of pages is written as WALF frames, which must not follow
+ * a WALL record in the same WAL. The background checkpoint used to publish between the batch's count
+ * of the logical-dirty pages and its re-read of that count: the batch then skipped its own checkpoint,
+ * and recovery replayed the older WALL record over the batch's pages. */
+#define WO_KEYS 680 /* about 40 leaves of 512 bytes, with a 32-page cache */
+static _Atomic int g_wo_rotated, g_wo_armed, g_wo_counted, g_wo_published;
+
+static void wo_wait(_Atomic int *flag) {
+    for (int ms = 0; ms < 10000 && !atomic_load(flag); ms++) {
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    }
+    ASSERT_TRUE(atomic_load(flag));
+}
+
+static void wo_hook(int stage) {
+    if (stage == 1) atomic_store(&g_wo_rotated, 1);
+    if (stage == 2) wo_wait(&g_wo_counted);
+    if (stage == 3) atomic_store(&g_wo_published, 1);
+    if (stage == 6 && atomic_load(&g_wo_armed)) {
+        atomic_store(&g_wo_counted, 1);
+        wo_wait(&g_wo_published);
+    }
+}
+
+static void wo_put(CbtreeDB *db, bool write_batch, int n, const char *val) {
+    char k[WO_KEYS][16];
+    const void *kp[WO_KEYS], *vp[WO_KEYS];
+    size_t kl[WO_KEYS], vl[WO_KEYS];
+    CbtreeWriteBatch *b = cbtree_batch_new();
+    ASSERT_TRUE(b != NULL);
+    for (int i = 0; i < n; i++) {
+        kl[i] = (size_t)snprintf(k[i], sizeof(k[i]), "k%06d", i);
+        kp[i] = k[i];
+        vp[i] = val;
+        vl[i] = 2;
+        ASSERT_OK(cbtree_batch_put(b, kp[i], kl[i], vp[i], vl[i]));
+    }
+    ASSERT_OK(write_batch ? cbtree_batch_commit(db, b) : cbtree_put_batch(db, kp, kl, vp, vl, (size_t)n));
+    cbtree_batch_free(b);
+}
+
+static void test_big_batch_vs_background_publish(void) {
+    for (int write_batch = 0; write_batch < 2; write_batch++) {
+        char path[256], snap[256];
+        make_temp_db_path(path, sizeof(path), "wal_order_src");
+        make_temp_db_path(snap, sizeof(snap), "wal_order_snap");
+        CbtreeOptions o = cbtree_options_default();
+        o.page_size = 512;
+        o.cache_size = 32;
+        o.auto_checkpoint_frames = -1; /* only the logical-dirty pages start a checkpoint */
+        CbtreeDB *db = NULL;
+        ASSERT_OK(cbtree_open(path, &o, &db));
+        wo_put(db, false, WO_KEYS, "v0");
+        ASSERT_OK(cbtree_checkpoint(db));
+
+        atomic_store(&g_wo_rotated, 0);
+        atomic_store(&g_wo_armed, 0);
+        atomic_store(&g_wo_counted, 0);
+        atomic_store(&g_wo_published, 0);
+        atomic_store(&cbtree_test_ckpt_hook, wo_hook);
+        wo_put(db, false, WO_KEYS / 2, "v1"); /* half the cache dirty: rotates the WAL */
+        wo_wait(&g_wo_rotated);
+        wo_put(db, false, 1, "v2"); /* a WALL record in the new active WAL */
+        atomic_store(&g_wo_armed, 1);
+        wo_put(db, write_batch, WO_KEYS, "v3");
+        ASSERT_TRUE(atomic_load(&g_wo_rotated) && atomic_load(&g_wo_counted) && atomic_load(&g_wo_published));
+
+        /* What a crash here leaves. */
+        snap_copy(path, snap, "");
+        snap_copy(path, snap, ".wal-old");
+        snap_copy(path, snap, ".wal");
+        ASSERT_OK(cbtree_close(db));
+        atomic_store(&cbtree_test_ckpt_hook, NULL);
+
+        ASSERT_OK(cbtree_open(snap, &o, &db));
+        for (int i = 0; i < WO_KEYS; i++) {
+            char k[16], got[8] = "";
+            size_t kl = (size_t)snprintf(k, sizeof(k), "k%06d", i), n = 0;
+            ASSERT_OK(cbtree_get_into(db, k, kl, got, sizeof(got), &n));
+            if (n != 2 || memcmp(got, "v3", 2) != 0) {
+                fprintf(stderr, "%s: %s acknowledged as v3, recovered as %.*s\n",
+                        write_batch ? "cbtree_batch_commit" : "cbtree_put_batch", k, (int)n, got);
+                exit(1);
+            }
+        }
+        verify_db(db, "big batch vs background publish");
+        ASSERT_OK(cbtree_close(db));
+        cleanup_db_files(path);
+        cleanup_db_files(snap);
+    }
+    tests_run++;
+}
+
 /* A preallocated WAL keeps its body across resets. Next to a db file of another timeline (the db
  * deleted, or restored from a backup) that body can hold frames with the salt the reset picks:
  * recovery must not chain the new database's frames into them after a crash. */
@@ -6480,6 +6573,7 @@ int main(void) {
     test_get_batch_concurrent_writes_and_compact();
     test_large_batch_stays_on_logical_wal();
     test_issue24_background_checkpoint_crash_points();
+    test_big_batch_vs_background_publish();
     test_prealloc_wal_from_other_timeline();
     test_new_db_ignores_deleted_dbs_wal();
     test_combined_durable_puts();
