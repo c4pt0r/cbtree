@@ -4724,6 +4724,7 @@ static void wo_wait(_Atomic int *flag) {
     for (int ms = 0; ms < 10000 && !atomic_load(flag); ms++) {
         nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
     }
+    ASSERT_TRUE(atomic_load(flag));
 }
 
 static void wo_hook(int stage) {
