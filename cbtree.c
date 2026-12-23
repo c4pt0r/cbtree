@@ -6661,7 +6661,8 @@ typedef struct {
 
 /* Test-only crash points (hidden: not exported from the shared library). The background
  * checkpointer calls the hook after rotating the WAL (1), before writing the meta page (2), and
- * after publishing (3), so a test can snapshot the files a crash there would leave. */
+ * after publishing (3), so a test can snapshot the files a crash there would leave. Batch writers
+ * call it between counting their dirty pages and choosing the WAL record type (6). */
 __attribute__((visibility("hidden"))) void (*_Atomic cbtree_test_ckpt_hook)(int stage);
 
 static inline void ckpt_test_hook(int stage) {
@@ -11447,6 +11448,7 @@ static CbtreeStatus put_batch_impl(CbtreeDB *db,
                 prepared_in_lock = true;
             }
             cache_unlock(p);
+            ckpt_test_hook(6);
 
             if (!prepared_in_lock) {
                 if (p->logical_dirty_count + new_dirty >= (size_t)p->cache.cap && p->logical_dirty_count > 0) {
@@ -13675,6 +13677,7 @@ static CbtreeStatus batch_commit_locked(CbtreeDB *db, const CbtreeWriteBatch *ba
         }
     }
     cache_unlock(p);
+    ckpt_test_hook(6);
     if (p->logical_dirty_count + new_dirty >= (size_t)p->cache.cap && p->logical_dirty_count > 0) {
         st = bt_pager_checkpoint(p);
         if (st != CBTREE_OK) {
