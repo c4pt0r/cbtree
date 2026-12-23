@@ -11451,7 +11451,10 @@ static CbtreeStatus put_batch_impl(CbtreeDB *db,
             ckpt_test_hook(6);
 
             if (!prepared_in_lock) {
-                if (p->logical_dirty_count + new_dirty >= (size_t)p->cache.cap && p->logical_dirty_count > 0) {
+                /* A checkpoint published since cache_unlock() shrinks the count: test the batch alone too. */
+                if (p->logical_dirty_count > 0 &&
+                    (total_dirty_in_ts >= (size_t)p->cache.cap ||
+                     p->logical_dirty_count + new_dirty >= (size_t)p->cache.cap)) {
                     st = bt_pager_checkpoint(p);
                     if (st == CBTREE_OK) {
                         ts.meta.checkpoint_epoch = p->meta.checkpoint_epoch;
@@ -13678,7 +13681,10 @@ static CbtreeStatus batch_commit_locked(CbtreeDB *db, const CbtreeWriteBatch *ba
     }
     cache_unlock(p);
     ckpt_test_hook(6);
-    if (p->logical_dirty_count + new_dirty >= (size_t)p->cache.cap && p->logical_dirty_count > 0) {
+    /* A checkpoint published since cache_unlock() shrinks the count: test the batch alone too. */
+    if (p->logical_dirty_count > 0 &&
+        (total_dirty_in_ts >= (size_t)p->cache.cap ||
+         p->logical_dirty_count + new_dirty >= (size_t)p->cache.cap)) {
         st = bt_pager_checkpoint(p);
         if (st != CBTREE_OK) {
             bt_tx_state_destroy(&ts);
