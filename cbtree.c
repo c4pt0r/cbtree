@@ -1421,20 +1421,24 @@ static void encode_wal_header(uint8_t out[CBTREE_WAL_HEADER_SIZE], uint32_t page
     bt_put_u32(out + 28, sum);
 }
 
-static bool decode_wal_header(const uint8_t buf[CBTREE_WAL_HEADER_SIZE],
-                              uint32_t *out_page_size, uint64_t *out_salt, uint32_t *out_db_id) {
-    if (memcmp(buf, WAL_MAGIC, 8) != 0) return false;
+/* Bad magic or a bad CRC is "no header", not an error: a crash during creation can leave that. An
+ * intact header that this build cannot read is an error: the WAL may hold commits. */
+static CbtreeStatus decode_wal_header(const uint8_t buf[CBTREE_WAL_HEADER_SIZE], bool *out_has_header,
+                                      uint32_t *out_page_size, uint64_t *out_salt, uint32_t *out_db_id) {
+    *out_has_header = false;
+    if (memcmp(buf, WAL_MAGIC, 8) != 0) return CBTREE_OK;
     uint32_t want = bt_get_u32(buf + 28);
     uint32_t got = cbtree_crc32(buf, 28);
-    if (want != got) return false;
+    if (want != got) return CBTREE_OK;
     uint32_t ver = bt_get_u32(buf + 8);
-    if (ver != CBTREE_FORMAT_VERSION) return false;
+    if (ver != CBTREE_FORMAT_VERSION) return CBTREE_ERR_CORRUPT_WAL;
     uint32_t ps = bt_get_u32(buf + 12);
-    if (ps < CBTREE_MIN_PAGE_SIZE || ps > CBTREE_MAX_PAGE_SIZE) return false;
+    if (ps < CBTREE_MIN_PAGE_SIZE || ps > CBTREE_MAX_PAGE_SIZE) return CBTREE_ERR_CORRUPT_WAL;
     *out_page_size = ps;
     *out_salt = bt_get_u64(buf + 16);
     if (out_db_id) *out_db_id = bt_get_u32(buf + 24);
-    return true;
+    *out_has_header = true;
+    return CBTREE_OK;
 }
 
 static uint32_t wal_frame_checksum(const uint8_t *hdr, const uint8_t *payload, uint32_t page_size) {
@@ -1593,9 +1597,9 @@ static CbtreeStatus bt_wal_recover(BtWAL *w, uint32_t expected_page_size, uint32
     uint32_t ps = 0;
     uint64_t salt = 0;
     uint32_t hdr_db_id = 0;
-    if (!decode_wal_header(hdr, &ps, &salt, &hdr_db_id)) {
-        return CBTREE_OK;
-    }
+    bool decoded = false;
+    CbtreeStatus hst = decode_wal_header(hdr, &decoded, &ps, &salt, &hdr_db_id);
+    if (hst != CBTREE_OK || !decoded) return hst;
     w->db_id = hdr_db_id;
     /* A WAL carrying a different database identity belongs to another DB / backup timeline:
      * ignore its frames completely (caller truncates it on read-write open). */
@@ -4891,9 +4895,10 @@ static CbtreeStatus pager_recover_wal_pair(BtPager *p, const BtMetaPage *db_meta
     uint32_t ps = 0, alt_db_id = 0;
     uint64_t salt = 0;
     bool has_alt = false;
-    if (b && b->fd >= 0 && db_meta) {
-        ssize_t n = bt_pread_full(b->fd, hdr, sizeof(hdr), 0);
-        has_alt = n == (ssize_t)sizeof(hdr) && decode_wal_header(hdr, &ps, &salt, &alt_db_id);
+    if (b && b->fd >= 0 && bt_pread_full(b->fd, hdr, sizeof(hdr), 0) == (ssize_t)sizeof(hdr)) {
+        CbtreeStatus hst = decode_wal_header(hdr, &has_alt, &ps, &salt, &alt_db_id);
+        if (hst != CBTREE_OK) return hst;
+        if (!db_meta) has_alt = false; /* no epoch to classify its salt against */
     }
     bool matching_alt = has_alt && bt_db_id_matches(db_meta->db_id, alt_db_id);
 
