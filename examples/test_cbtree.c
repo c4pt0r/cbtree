@@ -5731,7 +5731,7 @@ static void test_unknown_wal_version_not_truncated(void) {
         ASSERT_OK(cbtree_close(db));
 
         bool good = control ? st[0] == CBTREE_OK && st[1] == CBTREE_OK && seen[0] == LIVE && seen[1] == LIVE
-                            : st[0] != CBTREE_OK && st[1] != CBTREE_OK && same;
+                            : st[0] == CBTREE_ERR_CORRUPT_WAL && st[1] == CBTREE_ERR_CORRUPT_WAL && same;
         if (!good || restored != LIVE) {
             fprintf(stderr, "FAIL %s: %s in %s: read-only open -> %s (%d/%d keys), read-write open -> %s "
                     "(%d/%d keys), WAL %s, original header put back -> %d/%d keys\n",
@@ -5741,6 +5741,45 @@ static void test_unknown_wal_version_not_truncated(void) {
         }
         cleanup_db_files(path);
     }
+
+    /* Page 0 is damaged, but .wal alone could still serve the open. An unknown .wal-old must stop it
+     * before recovery trims the torn last frame of .wal. */
+    char path[512], wal[600], alt[600];
+    make_temp_db_path(path, sizeof(path), "unknown_wal_old");
+    snprintf(wal, sizeof(wal), "%s.wal", path);
+    snprintf(alt, sizeof(alt), "%s.wal-old", path);
+    CbtreeOptions o = {.auto_checkpoint_frames = -1, .disable_background_checkpoint = true,
+                       .wal_prealloc_bytes = CBTREE_WAL_PREALLOC_NONE};
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, &o, &db));
+    for (int i = 0; i < LIVE; i++) tl_put(db, "live", i);
+    ASSERT_OK(cbtree_close(db));
+
+    size_t len = 0, wal_len = 0, alt_len = 0;
+    uint8_t *img = i16_read_file(wal, &len);
+    ASSERT_TRUE(img != NULL && len > TEST_WAL_HEADER_SIZE);
+    len--;
+    i16_write_file(wal, img, len);
+    test_put_u32(img + 8, CBTREE_FORMAT_VERSION + 1U);
+    test_put_u32(img + 28, cbtree_crc32(img, 28));
+    i16_write_file(alt, img, len);
+    int fd = open(path, O_WRONLY);
+    uint8_t bad_meta[16] = {0xFF};
+    ASSERT_TRUE(fd >= 0 && test_pwrite_full(fd, bad_meta, sizeof(bad_meta), 0) == 0);
+    close(fd);
+
+    for (int rw = 0; rw < 2; rw++) {
+        o.read_only = !rw;
+        ASSERT_TRUE(cbtree_open(path, &o, &db) == CBTREE_ERR_CORRUPT_WAL);
+    }
+    uint8_t *wal_after = i16_read_file(wal, &wal_len), *alt_after = i16_read_file(alt, &alt_len);
+    ASSERT_TRUE(wal_after != NULL && wal_len == len &&
+                memcmp(wal_after + TEST_WAL_HEADER_SIZE, img + TEST_WAL_HEADER_SIZE, len - TEST_WAL_HEADER_SIZE) == 0);
+    ASSERT_TRUE(alt_after != NULL && alt_len == len && memcmp(alt_after, img, len) == 0);
+    free(wal_after);
+    free(alt_after);
+    free(img);
+    cleanup_db_files(path);
     tests_run++;
 }
 
