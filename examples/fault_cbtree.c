@@ -24,7 +24,7 @@
  *   gcc -std=c11 -Wall -Wextra -Werror -g -O1 -pthread -D_POSIX_C_SOURCE=200809L -I. \
  *       -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=posix_memalign \
  *       -Wl,--wrap=free -Wl,--wrap=pwrite -Wl,--wrap=pwritev2 -Wl,--wrap=fdatasync -Wl,--wrap=fsync \
- *       -Wl,--wrap=syscall -Wl,--wrap=close \
+ *       -Wl,--wrap=syscall -Wl,--wrap=close -Wl,--wrap=unlink \
  *       cbtree.c examples/fault_cbtree.c -o fault_cbtree
  */
 
@@ -72,6 +72,7 @@ int __real_fdatasync(int fd);
 int __real_fsync(int fd);
 long __real_syscall(long number, ...);
 int __real_close(int fd);
+int __real_unlink(const char *path);
 
 /* ==================== Fault Injection Control State ==================== */
 
@@ -89,6 +90,7 @@ static _Thread_local bool tl_force_fallback = false;
 static _Thread_local int tl_eio_errno = EIO;
 static _Thread_local int tl_fdatasync_count = 0;
 static _Thread_local int tl_dir_fsync_count = 0;
+static _Thread_local bool tl_unlink_fail = false;
 
 static bool oom_should_fail(void) {
     if (!tl_oom_armed) return false;
@@ -741,6 +743,11 @@ int __wrap_fsync(int fd) {
     return r;
 }
 
+int __wrap_unlink(const char *path) {
+    if (tl_unlink_fail) { errno = EACCES; return -1; }
+    return __real_unlink(path);
+}
+
 /* ==================== Helpers ==================== */
 
 #define FAULT_ASSERT(cond) do { \
@@ -1125,6 +1132,20 @@ static void run_dw_recovery_eio_tests(const char *path, const CbtreeOptions *o, 
     CbtreeOptions ns = *o;
     ns.disable_sync = true;
     check_dw_recovery(path, dw_path, &ns);
+
+    /* An empty db must stay empty until the leftover <db>.dw is really gone. */
+    stage_pending_dw(path, dw_path, o);
+    FAULT_ASSERT(truncate(path, 0) == 0);
+    tl_unlink_fail = true;
+    FAULT_ASSERT(cbtree_open(path, o, &db) == CBTREE_ERR_IO && db == NULL);
+    tl_unlink_fail = false;
+    struct stat st;
+    FAULT_ASSERT(stat(path, &st) == 0 && st.st_size == 0);
+    FAULT_OK(cbtree_open(path, o, &db));
+    CbtreeStats s;
+    FAULT_OK(cbtree_stats(db, &s));
+    FAULT_ASSERT(s.entry_count == 0 && access(dw_path, F_OK) != 0);
+    FAULT_OK(cbtree_close(db));
 }
 
 /* Fail Phase 4 after Page 0 has reached the page cache. For a background checkpoint

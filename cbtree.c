@@ -5248,7 +5248,8 @@ static CbtreeStatus pager_recover_doublewrite(BtPager *p, bool read_only, bool *
           dw_epoch < db_meta.checkpoint_epoch ||
           (read_only && dw_epoch == db_meta.checkpoint_epoch)))) {
         close(dw_fd);
-        if (!read_only) unlink(dw_path);
+        /* Once a new db has its Meta Page, a legacy .dw (db_id 0) would match it. */
+        if (!read_only && unlink(dw_path) != 0 && mrn == 0) return CBTREE_ERR_IO;
         if (!read_only && !p->opts.disable_sync) sync_parent_dir(dw_path);
         return CBTREE_OK;
     }
