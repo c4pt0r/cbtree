@@ -29,7 +29,7 @@ TSANFLAGS := -std=c11 -Wall -Wextra -Werror -g -O1 $(SIMD_SAN) -pthread -fsaniti
 FAULTFLAGS:= -std=c11 -Wall -Wextra -Werror -g -O1 $(SIMD_SAN) -pthread $(PLAT_DEFS) -I. \
              -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=posix_memalign \
              -Wl,--wrap=free -Wl,--wrap=pwrite -Wl,--wrap=pwritev2 -Wl,--wrap=fdatasync -Wl,--wrap=fsync \
-             -Wl,--wrap=syscall -Wl,--wrap=close
+             -Wl,--wrap=syscall -Wl,--wrap=close -Wl,--wrap=unlink
 FUZZFLAGS := -std=c11 -Wall -Wextra -Werror -g -O1 $(SIMD_SAN) -pthread -fsanitize=fuzzer,address,undefined $(PLAT_DEFS) -I.
 FUZZ_SECONDS ?= 15
 

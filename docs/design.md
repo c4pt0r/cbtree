@@ -20,7 +20,7 @@ cbtree/
 │   ├── redis_server.c       # Multi-threaded RESP2 server (cbtree-redis)
 │   ├── bench_cbtree.c       # Parameterized micro & durability benchmark
 │   ├── soak_cbtree.c        # Multi-worker mixed workload, SIGKILL & RLIMIT_FSIZE soak suite
-│   ├── test_cbtree.c        # 79 unit, crash, concurrency & 56-API boundary tests
+│   ├── test_cbtree.c        # 80 unit, crash, concurrency & 56-API boundary tests
 │   ├── chaos_cbtree.c       # 5 chaos fault-injection suites
 │   ├── fault_cbtree.c       # Deterministic OOM/EIO/ENOSPC/io_uring sweeps & out-of-order 512B-sector power-loss simulator
 │   ├── fuzz_cbtree_decode.c # libFuzzer byte-level parser harness (meta/page/WAL/DW)
@@ -329,8 +329,8 @@ write_mu; cache_mu only in steps 1 and 5):
 Fail-stop: any failed fsync / RWF_DSYNC write (WAL, DB, DW, meta, `cbtree_sync()`, or post-compaction WAL reset) or DB page write poisons the handle (`wal->io_failed`). Every mutating API and checkpoint then returns CBTREE_ERR_IO before touching state, because a later fsync could falsely succeed after the kernel dropped dirty pages. Reads keep working; reopen to recover from the WAL. A rotation that fails after writing the spare header is fail-stop too: otherwise a later in-place reset could give both files the same salt.
 
 Recovery on cbtree_open():
-  1. Validate <db>.dw (magic, size and checksums). If Page 0 decodes, also check db_id
-     (legacy 0 matches) and compare epochs.
+  1. Unless <db> is empty (see the end of this list), validate <db>.dw (magic, size and checksums).
+     If Page 0 decodes, also check db_id (legacy 0 matches) and compare epochs.
      - Read-write: unlink invalid, foreign or older (dw_epoch < db_epoch) files without replay.
        Otherwise replay data pages + fdatasync, then Page 0 + fdatasync. Replay even on equal
        epochs: a failed fdatasync can leave the new Page 0 in the OS page cache.
@@ -365,10 +365,10 @@ Recovery on cbtree_open():
      overlaid in memory (read_only).
   WAL meta frames written while a background checkpoint ran carry an older checkpoint epoch, so the
   db file's epoch is authoritative.
-  An empty <db> is a new database: its Meta Page is written before its WAL is used, so any
-  <db>.wal / <db>.wal-old next to it was left by a deleted database. A read-write open truncates
-  them without replay (there is no db_id to check them against); a read-only open returns
-  CBTREE_ERR_CORRUPT_META.
+  An empty <db> is a new database: its Meta Page is written and synced (even with disable_sync)
+  before its WAL is used, so any <db>.wal / <db>.wal-old / <db>.dw next to it was left by a deleted
+  database. A read-write open truncates the WALs and unlinks <db>.dw without replay (there is no
+  db_id to check them against); a read-only open returns CBTREE_ERR_CORRUPT_META.
 ```
 
 Tests reach each crash point with a hidden hook (`cbtree_test_ckpt_hook`, stages: after rotation, before the meta write, after publish) that copies the files while writers keep running, then recover the copy.

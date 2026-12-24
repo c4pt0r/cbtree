@@ -24,7 +24,7 @@
  *   gcc -std=c11 -Wall -Wextra -Werror -g -O1 -pthread -D_POSIX_C_SOURCE=200809L -I. \
  *       -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=posix_memalign \
  *       -Wl,--wrap=free -Wl,--wrap=pwrite -Wl,--wrap=pwritev2 -Wl,--wrap=fdatasync -Wl,--wrap=fsync \
- *       -Wl,--wrap=syscall -Wl,--wrap=close \
+ *       -Wl,--wrap=syscall -Wl,--wrap=close -Wl,--wrap=unlink \
  *       cbtree.c examples/fault_cbtree.c -o fault_cbtree
  */
 
@@ -72,6 +72,7 @@ int __real_fdatasync(int fd);
 int __real_fsync(int fd);
 long __real_syscall(long number, ...);
 int __real_close(int fd);
+int __real_unlink(const char *path);
 
 /* ==================== Fault Injection Control State ==================== */
 
@@ -89,6 +90,7 @@ static _Thread_local bool tl_force_fallback = false;
 static _Thread_local int tl_eio_errno = EIO;
 static _Thread_local int tl_fdatasync_count = 0;
 static _Thread_local int tl_dir_fsync_count = 0;
+static _Thread_local bool tl_unlink_fail = false;
 
 static bool oom_should_fail(void) {
     if (!tl_oom_armed) return false;
@@ -741,6 +743,11 @@ int __wrap_fsync(int fd) {
     return r;
 }
 
+int __wrap_unlink(const char *path) {
+    if (tl_unlink_fail) { errno = EACCES; return -1; }
+    return __real_unlink(path);
+}
+
 /* ==================== Helpers ==================== */
 
 #define FAULT_ASSERT(cond) do { \
@@ -1125,6 +1132,20 @@ static void run_dw_recovery_eio_tests(const char *path, const CbtreeOptions *o, 
     CbtreeOptions ns = *o;
     ns.disable_sync = true;
     check_dw_recovery(path, dw_path, &ns);
+
+    /* An empty db must stay empty until the leftover <db>.dw is really gone. */
+    stage_pending_dw(path, dw_path, o);
+    FAULT_ASSERT(truncate(path, 0) == 0);
+    tl_unlink_fail = true;
+    FAULT_ASSERT(cbtree_open(path, o, &db) == CBTREE_ERR_IO && db == NULL);
+    tl_unlink_fail = false;
+    struct stat st;
+    FAULT_ASSERT(stat(path, &st) == 0 && st.st_size == 0);
+    FAULT_OK(cbtree_open(path, o, &db));
+    CbtreeStats s;
+    FAULT_OK(cbtree_stats(db, &s));
+    FAULT_ASSERT(s.entry_count == 0 && access(dw_path, F_OK) != 0);
+    FAULT_OK(cbtree_close(db));
 }
 
 /* Fail Phase 4 after Page 0 has reached the page cache. For a background checkpoint
@@ -1616,7 +1637,7 @@ static uint64_t pl_rng(uint64_t *s) {
     return x;
 }
 
-static void run_power_loss_simulator_mode(bool prealloc) {
+static void run_power_loss_simulator_mode(bool prealloc, bool nosync_create) {
     char rec_path[256], sim_path[256];
     snprintf(rec_path, sizeof(rec_path), "/tmp/opencode/fault_pl_%s_rec_%ld.db",
              prealloc ? "pre" : "app", (long)getpid());
@@ -1638,6 +1659,14 @@ static void run_power_loss_simulator_mode(bool prealloc) {
     g_pl_recording = true;
 
     CbtreeDB *db = NULL;
+    if (nosync_create) { /* ACKed writes of a later durable session must still survive */
+        CbtreeOptions ns = o;
+        ns.disable_sync = true;
+        tl_dir_fsync_count = 0;
+        FAULT_OK(cbtree_open(rec_path, &ns, &db));
+        FAULT_OK(cbtree_close(db));
+        FAULT_ASSERT(tl_dir_fsync_count == 1);
+    }
     FAULT_OK(cbtree_open(rec_path, &o, &db));
     pl_record_ack(0);
 
@@ -1722,8 +1751,10 @@ static void run_power_loss_simulator_mode(bool prealloc) {
             continue;
         }
         /* PL_REC_SYNC on rec->file_id: before applying this barrier, test power-loss subsets
-         * of the currently pending unsynced sector writes (once DB has been initialized). */
-        if (durable[PL_FILE_DB].exists && durable[PL_FILE_DB].len >= 512 && pending_cnt > 0) {
+         * of the currently pending unsynced sector writes (once DB has been initialized).
+         * An ACKed write proves that it has been. */
+        if (((durable[PL_FILE_DB].exists && durable[PL_FILE_DB].len >= 512) || durable_acked > 0) &&
+            pending_cnt > 0) {
             /* Test 4 crash patterns per sync window:
              *   0 = 0% of pending landed (drop all unsynced sectors)
              *   1 = random ~50% out-of-order subset of pending 512B sectors
@@ -1772,13 +1803,14 @@ static void run_power_loss_simulator_mode(bool prealloc) {
     pl_reset();
     clean_db(rec_path);
     clean_db(sim_path);
-    printf("[PASS] Fault 3 (%s WAL): Out-of-order 512B-sector power-loss simulator (%d crash images verified, 0 data loss)\n",
-           prealloc ? "prealloc" : "appending", images_tested);
+    printf("[PASS] Fault 3 (%s WAL%s): Out-of-order 512B-sector power-loss simulator (%d crash images verified, 0 data loss)\n",
+           prealloc ? "prealloc" : "appending", nosync_create ? ", created with disable_sync" : "", images_tested);
 }
 
 static void run_power_loss_simulator(void) {
-    run_power_loss_simulator_mode(false);
-    run_power_loss_simulator_mode(true);
+    run_power_loss_simulator_mode(false, false);
+    run_power_loss_simulator_mode(true, false);
+    run_power_loss_simulator_mode(false, true);
 }
 
 static void fault_log_capture(CbtreeLogLevel level, const char *msg, void *ud) {

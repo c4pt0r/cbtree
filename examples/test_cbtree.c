@@ -4849,6 +4849,78 @@ static void test_new_db_ignores_deleted_dbs_wal(void) {
     tests_run++;
 }
 
+static void crash_after_dw_hook(int stage) {
+    if (stage == 5) _exit(42); /* <db>.dw is complete, its pages and meta are not in <db> yet */
+}
+
+/* A db created where an old one was deleted must not adopt the old one's leftover <db>.dw. */
+static void test_fresh_db_ignores_leftover_dw(void) {
+    char path[512], aux[600], dw[600];
+    make_temp_db_path(path, sizeof(path), "fresh_leftover_dw");
+    snprintf(dw, sizeof(dw), "%s.dw", path);
+    unlink(dw);
+
+    /* TRIGGER: a process dies in the middle of a checkpoint, which leaves <db>.dw behind ... */
+    pid_t pid = fork();
+    ASSERT_TRUE(pid >= 0);
+    if (pid == 0) {
+        CbtreeDB *old = NULL;
+        const void *k[1] = {"old"}, *v[1] = {"secret"};
+        size_t kl[1] = {3}, vl[1] = {6};
+        if (cbtree_open(path, NULL, &old) != CBTREE_OK) _exit(3);
+        if (cbtree_put_batch(old, k, kl, v, vl, 1) != CBTREE_OK) _exit(4);
+        atomic_store(&cbtree_test_ckpt_hook, crash_after_dw_hook);
+        (void)cbtree_checkpoint(old);
+        _exit(5);
+    }
+    int ws = 0;
+    ASSERT_TRUE(waitpid(pid, &ws, 0) == pid && WIFEXITED(ws) && WEXITSTATUS(ws) == 42);
+
+    /* ... and the user then deletes the db and its WAL files, but not <db>.dw. */
+    ASSERT_TRUE(unlink(path) == 0);
+    snprintf(aux, sizeof(aux), "%s.wal", path);
+    ASSERT_TRUE(unlink(aux) == 0);
+    snprintf(aux, sizeof(aux), "%s.wal-old", path);
+    unlink(aux);
+    ASSERT_TRUE(access(dw, F_OK) == 0);
+    size_t dw_len = 0;
+    uint8_t *dw_data = i16_read_file(dw, &dw_len);
+    ASSERT_TRUE(dw_data != NULL);
+
+    /* HARNESS: create a new db at the same path. */
+    CbtreeDB *db = NULL;
+    ASSERT_OK(cbtree_open(path, NULL, &db));
+
+    /* ORACLE: it is empty, and the leftover file is gone. */
+    CbtreeStats s;
+    ASSERT_OK(cbtree_stats(db, &s));
+    bool has_old = false;
+    ASSERT_OK(cbtree_exists(db, "old", 3, &has_old));
+    if (s.entry_count != 0 || has_old) {
+        fprintf(stderr, "new db replayed the deleted db's .dw: entry_count=%llu page_count=%llu has_old=%d\n",
+                (unsigned long long)s.entry_count, (unsigned long long)s.page_count, has_old);
+    }
+    ASSERT_TRUE(s.entry_count == 0 && !has_old);
+    ASSERT_TRUE(s.page_count == 1);
+    ASSERT_TRUE(access(dw, F_OK) != 0);
+    verify_db(db, "fresh db next to a leftover .dw");
+
+    ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+
+    /* A read-only open of an empty file finds no database and keeps the leftover file. */
+    i16_write_file(path, dw_data, 0);
+    i16_write_file(dw, dw_data, dw_len);
+    free(dw_data);
+    CbtreeOptions ro = cbtree_options_default();
+    ro.read_only = true;
+    ASSERT_TRUE(cbtree_open(path, &ro, &db) == CBTREE_ERR_CORRUPT_META);
+    ASSERT_TRUE(access(dw, F_OK) == 0);
+    unlink(dw);
+    cleanup_db_files(path);
+    tests_run++;
+}
+
 /* Durable puts from many threads are combined: whichever writer holds write_mu runs the queued
  * puts. Interleaved logical batches (which route queued puts through cbtree_put_batch) and
  * explicit transactions (which hold write_mu) must not lose or reorder any of them. */
@@ -6482,6 +6554,7 @@ int main(void) {
     test_issue24_background_checkpoint_crash_points();
     test_prealloc_wal_from_other_timeline();
     test_new_db_ignores_deleted_dbs_wal();
+    test_fresh_db_ignores_leftover_dw();
     test_combined_durable_puts();
     test_combined_put_returns_while_write_mu_held();
     test_overflow_chain_free_and_runs();
