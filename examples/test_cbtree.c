@@ -5672,6 +5672,78 @@ static void test_symlink_open_uses_target_wal(void) {
     tests_run++;
 }
 
+/* A WAL header with a valid CRC but a version or page size this build does not support is not "no
+ * header": both opens must fail and leave the WAL as it is, as it may hold the only copy of commits. */
+static void test_unknown_wal_version_not_truncated(void) {
+    static const struct { const char *what; int off; uint32_t val; } edits[] = {
+        {"unchanged version (control)", 8, CBTREE_FORMAT_VERSION},
+        {"unknown version", 8, CBTREE_FORMAT_VERSION + 1U},
+        {"unsupported page size", 12, 2U * CBTREE_MAX_PAGE_SIZE},
+    };
+    enum { LIVE = 40 };
+    for (int c = 0; c < 6; c++) {
+        bool control = c / 2 == 0;
+        const char *what = edits[c / 2].what, *suffix = (c % 2) ? ".wal-old" : ".wal";
+        char path[512], wal[600], file[600];
+        make_temp_db_path(path, sizeof(path), "unknown_wal_version");
+        snprintf(wal, sizeof(wal), "%s.wal", path);
+        snprintf(file, sizeof(file), "%s%s", path, suffix);
+        CbtreeOptions o = cbtree_options_default();
+        o.auto_checkpoint_frames = -1;
+        o.disable_background_checkpoint = true;
+
+        CbtreeDB *db = NULL;
+        ASSERT_OK(cbtree_open(path, &o, &db));
+        for (int i = 0; i < LIVE; i++) tl_put(db, "live", i);
+        ASSERT_OK(cbtree_close(db)); /* does not checkpoint: the keys exist only in the WAL */
+        ASSERT_TRUE(rename(wal, file) == 0);
+
+        size_t len = 0, after_len = 0;
+        uint8_t *patched = i16_read_file(file, &len), orig_hdr[TEST_WAL_HEADER_SIZE];
+        ASSERT_TRUE(patched != NULL && len > sizeof(orig_hdr));
+        memcpy(orig_hdr, patched, sizeof(orig_hdr));
+        test_put_u32(patched + edits[c / 2].off, edits[c / 2].val);
+        test_put_u32(patched + 28, cbtree_crc32(patched, 28));
+        ASSERT_TRUE(!control || memcmp(patched, orig_hdr, sizeof(orig_hdr)) == 0);
+        i16_write_file(file, patched, len);
+
+        CbtreeStatus st[2]; /* read-only, then read-write */
+        int seen[2] = {0, 0};
+        for (int rw = 0; rw < 2; rw++) {
+            o.read_only = !rw;
+            st[rw] = cbtree_open(path, &o, &db);
+            if (st[rw] != CBTREE_OK) continue;
+            seen[rw] = tl_count(db, "live", LIVE);
+            ASSERT_OK(cbtree_close(db));
+        }
+        uint8_t *after = i16_read_file(file, &after_len);
+        ASSERT_TRUE(after != NULL);
+        bool same = after_len == len && memcmp(after, patched, len) == 0;
+        free(after);
+        free(patched);
+
+        int fd = open(file, O_WRONLY);
+        ASSERT_TRUE(fd >= 0 && test_pwrite_full(fd, orig_hdr, sizeof(orig_hdr), 0) == 0);
+        close(fd);
+        o.read_only = true;
+        ASSERT_OK(cbtree_open(path, &o, &db));
+        int restored = tl_count(db, "live", LIVE);
+        ASSERT_OK(cbtree_close(db));
+
+        bool good = control ? st[0] == CBTREE_OK && st[1] == CBTREE_OK && seen[0] == LIVE && seen[1] == LIVE
+                            : st[0] != CBTREE_OK && st[1] != CBTREE_OK && same;
+        if (!good || restored != LIVE) {
+            fprintf(stderr, "FAIL %s: %s in %s: read-only open -> %s (%d/%d keys), read-write open -> %s "
+                    "(%d/%d keys), WAL %s, original header put back -> %d/%d keys\n",
+                    __func__, what, suffix, cbtree_status_str(st[0]), seen[0], LIVE, cbtree_status_str(st[1]),
+                    seen[1], LIVE, same ? "unchanged" : "MODIFIED", restored, LIVE);
+            exit(1);
+        }
+        cleanup_db_files(path);
+    }
+    tests_run++;
+}
+
 /* Issue #31: restoring a backup db file next to a later, non-checkpointed WAL (both appending
  * and preallocated, with 0 or multiple intervening checkpoints, and even raw OS copies) must
  * NEVER corrupt the database by overlaying mismatched WAL frames onto the older tree. */
@@ -6493,6 +6565,7 @@ int main(void) {
     test_overflow_mmap_optimistic_and_free_reuse();
     test_issue31_restore_backup_next_to_uncheckpointed_wal();
     test_symlink_open_uses_target_wal();
+    test_unknown_wal_version_not_truncated();
     test_issue24_logical_only_doublewrite_and_crash_points();
     test_null_value_nonzero_len_rejected();
     test_all_56_api_boundaries();

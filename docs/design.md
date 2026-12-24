@@ -20,7 +20,7 @@ cbtree/
 │   ├── redis_server.c       # Multi-threaded RESP2 server (cbtree-redis)
 │   ├── bench_cbtree.c       # Parameterized micro & durability benchmark
 │   ├── soak_cbtree.c        # Multi-worker mixed workload, SIGKILL & RLIMIT_FSIZE soak suite
-│   ├── test_cbtree.c        # 79 unit, crash, concurrency & 56-API boundary tests
+│   ├── test_cbtree.c        # 80 unit, crash, concurrency & 56-API boundary tests
 │   ├── chaos_cbtree.c       # 5 chaos fault-injection suites
 │   ├── fault_cbtree.c       # Deterministic OOM/EIO/ENOSPC/io_uring sweeps & out-of-order 512B-sector power-loss simulator
 │   ├── fuzz_cbtree_decode.c # libFuzzer byte-level parser harness (meta/page/WAL/DW)
