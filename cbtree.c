@@ -4991,13 +4991,10 @@ static CbtreeStatus pager_init_or_recover(BtPager *p, uint32_t explicit_page_siz
         int werr = bt_pwrite_full(p->db_fd, raw, ps, 0);
         free(raw);
         if (werr != 0) return CBTREE_ERR_IO;
-        if (!p->opts.disable_sync) {
-            if (fsync(p->db_fd) != 0) return CBTREE_ERR_IO;
-        }
+        /* Synced even with disable_sync: a later durable session relies on <db> not being empty. */
+        if (fsync(p->db_fd) != 0) return CBTREE_ERR_IO;
         CbtreeStatus rst = pager_reset_wal_on_open(p, ps, p->meta.checkpoint_epoch + 1, false);
-        if (rst == CBTREE_OK && !p->opts.disable_sync) {
-            sync_parent_dir(p->db_path);
-        }
+        if (rst == CBTREE_OK) sync_parent_dir(p->db_path);
         return rst;
     }
 

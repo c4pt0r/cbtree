@@ -1637,7 +1637,7 @@ static uint64_t pl_rng(uint64_t *s) {
     return x;
 }
 
-static void run_power_loss_simulator_mode(bool prealloc) {
+static void run_power_loss_simulator_mode(bool prealloc, bool nosync_create) {
     char rec_path[256], sim_path[256];
     snprintf(rec_path, sizeof(rec_path), "/tmp/opencode/fault_pl_%s_rec_%ld.db",
              prealloc ? "pre" : "app", (long)getpid());
@@ -1659,6 +1659,14 @@ static void run_power_loss_simulator_mode(bool prealloc) {
     g_pl_recording = true;
 
     CbtreeDB *db = NULL;
+    if (nosync_create) { /* ACKed writes of a later durable session must still survive */
+        CbtreeOptions ns = o;
+        ns.disable_sync = true;
+        tl_dir_fsync_count = 0;
+        FAULT_OK(cbtree_open(rec_path, &ns, &db));
+        FAULT_OK(cbtree_close(db));
+        FAULT_ASSERT(tl_dir_fsync_count == 1);
+    }
     FAULT_OK(cbtree_open(rec_path, &o, &db));
     pl_record_ack(0);
 
@@ -1743,8 +1751,10 @@ static void run_power_loss_simulator_mode(bool prealloc) {
             continue;
         }
         /* PL_REC_SYNC on rec->file_id: before applying this barrier, test power-loss subsets
-         * of the currently pending unsynced sector writes (once DB has been initialized). */
-        if (durable[PL_FILE_DB].exists && durable[PL_FILE_DB].len >= 512 && pending_cnt > 0) {
+         * of the currently pending unsynced sector writes (once DB has been initialized).
+         * An ACKed write proves that it has been. */
+        if (((durable[PL_FILE_DB].exists && durable[PL_FILE_DB].len >= 512) || durable_acked > 0) &&
+            pending_cnt > 0) {
             /* Test 4 crash patterns per sync window:
              *   0 = 0% of pending landed (drop all unsynced sectors)
              *   1 = random ~50% out-of-order subset of pending 512B sectors
@@ -1793,13 +1803,14 @@ static void run_power_loss_simulator_mode(bool prealloc) {
     pl_reset();
     clean_db(rec_path);
     clean_db(sim_path);
-    printf("[PASS] Fault 3 (%s WAL): Out-of-order 512B-sector power-loss simulator (%d crash images verified, 0 data loss)\n",
-           prealloc ? "prealloc" : "appending", images_tested);
+    printf("[PASS] Fault 3 (%s WAL%s): Out-of-order 512B-sector power-loss simulator (%d crash images verified, 0 data loss)\n",
+           prealloc ? "prealloc" : "appending", nosync_create ? ", created with disable_sync" : "", images_tested);
 }
 
 static void run_power_loss_simulator(void) {
-    run_power_loss_simulator_mode(false);
-    run_power_loss_simulator_mode(true);
+    run_power_loss_simulator_mode(false, false);
+    run_power_loss_simulator_mode(true, false);
+    run_power_loss_simulator_mode(false, true);
 }
 
 static void fault_log_capture(CbtreeLogLevel level, const char *msg, void *ud) {
