@@ -4883,6 +4883,9 @@ static void test_fresh_db_ignores_leftover_dw(void) {
     snprintf(aux, sizeof(aux), "%s.wal-old", path);
     unlink(aux);
     ASSERT_TRUE(access(dw, F_OK) == 0);
+    size_t dw_len = 0;
+    uint8_t *dw_data = i16_read_file(dw, &dw_len);
+    ASSERT_TRUE(dw_data != NULL);
 
     /* HARNESS: create a new db at the same path. */
     CbtreeDB *db = NULL;
@@ -4903,6 +4906,17 @@ static void test_fresh_db_ignores_leftover_dw(void) {
     verify_db(db, "fresh db next to a leftover .dw");
 
     ASSERT_OK(cbtree_close(db));
+    cleanup_db_files(path);
+
+    /* A read-only open of an empty file finds no database and keeps the leftover file. */
+    i16_write_file(path, dw_data, 0);
+    i16_write_file(dw, dw_data, dw_len);
+    free(dw_data);
+    CbtreeOptions ro = cbtree_options_default();
+    ro.read_only = true;
+    ASSERT_TRUE(cbtree_open(path, &ro, &db) == CBTREE_ERR_CORRUPT_META);
+    ASSERT_TRUE(access(dw, F_OK) == 0);
+    unlink(dw);
     cleanup_db_files(path);
     tests_run++;
 }

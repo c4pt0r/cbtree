@@ -5236,15 +5236,17 @@ static CbtreeStatus pager_recover_doublewrite(BtPager *p, bool read_only, bool *
     /* Check DB identity and epoch monotonicity: never replay a foreign or strictly older .dw!
      * On read-write recovery, an equal-epoch matching .dw may remain after a failed post-Page-0
      * fdatasync (with Page 0 already updated in the OS page cache), so replay and sync it before
-     * unlinking; read-only opens still treat dw_epoch == checkpoint_epoch as complete. */
+     * unlinking; read-only opens still treat dw_epoch == checkpoint_epoch as complete.
+     * An empty db is new, so a deleted database left the .dw next to it. */
     uint8_t meta_buf[CBTREE_META_ENCODED_SIZE];
     BtMetaPage db_meta;
     ssize_t mrn = bt_pread_full(p->db_fd, meta_buf, CBTREE_META_ENCODED_SIZE, 0);
-    if (mrn >= (ssize_t)CBTREE_META_LEGACY_SIZE &&
-        bt_meta_decode(meta_buf, (size_t)mrn, &db_meta) == CBTREE_OK &&
-        (!bt_db_id_matches(db_meta.db_id, dw_db_id) ||
-         dw_epoch < db_meta.checkpoint_epoch ||
-         (read_only && dw_epoch == db_meta.checkpoint_epoch))) {
+    if (mrn == 0 ||
+        (mrn >= (ssize_t)CBTREE_META_LEGACY_SIZE &&
+         bt_meta_decode(meta_buf, (size_t)mrn, &db_meta) == CBTREE_OK &&
+         (!bt_db_id_matches(db_meta.db_id, dw_db_id) ||
+          dw_epoch < db_meta.checkpoint_epoch ||
+          (read_only && dw_epoch == db_meta.checkpoint_epoch)))) {
         close(dw_fd);
         if (!read_only) unlink(dw_path);
         if (!read_only && !p->opts.disable_sync) sync_parent_dir(dw_path);
@@ -14739,8 +14741,6 @@ CbtreeStatus cbtree_compact(CbtreeDB *db) {
     unlink(tmp_db_path);
     unlink(tmp_wal_path);
     unlink(tmp_wal_old_path);
-    /* A crashed earlier compaction may have left the temp DB's doublewrite file: replaying it
-     * into the fresh temp DB would restore that old copy's contents. */
     unlink(tmp_dw_path);
 
     CbtreeOptions copts = p->opts;

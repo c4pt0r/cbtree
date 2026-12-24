@@ -366,9 +366,9 @@ Recovery on cbtree_open():
   WAL meta frames written while a background checkpoint ran carry an older checkpoint epoch, so the
   db file's epoch is authoritative.
   An empty <db> is a new database: its Meta Page is written before its WAL is used, so any
-  <db>.wal / <db>.wal-old next to it was left by a deleted database. A read-write open truncates
-  them without replay (there is no db_id to check them against); a read-only open returns
-  CBTREE_ERR_CORRUPT_META.
+  <db>.wal / <db>.wal-old / <db>.dw next to it was left by a deleted database. A read-write open
+  truncates the WALs and unlinks <db>.dw without replay (there is no db_id to check them against);
+  a read-only open returns CBTREE_ERR_CORRUPT_META.
 ```
 
 Tests reach each crash point with a hidden hook (`cbtree_test_ckpt_hook`, stages: after rotation, before the meta write, after publish) that copies the files while writers keep running, then recover the copy.
